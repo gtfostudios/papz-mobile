@@ -5,6 +5,7 @@ import com.gtfostudios.papzmobile.BuildConfig
 import com.gtfostudios.papzmobile.security.CidrFirewall
 import com.gtfostudios.papzmobile.security.KeystoreVault
 import com.gtfostudios.papzmobile.security.PairedHostRecord
+import com.gtfostudios.papzmobile.security.TlsIdentity
 import com.gtfostudios.papzmobile.service.CompanionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 
 /**
  * Lightweight, zero-dependency LAN HTTP/1.1 server on fixed TCP port 8466 (`Host -> Phone`).
@@ -34,12 +37,19 @@ class CompanionServer(
 ) {
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
+    private var tlsCertSha256: String = ""
     private val rateWindows = ConcurrentHashMap<String, MutableList<Long>>()
 
     fun start() {
         stop()
-        val ss = ServerSocket().apply {
+        val tls = TlsIdentity.loadOrCreate()
+        tlsCertSha256 = tls.certSha256Hex
+        CompanionState.setTlsFingerprint(tls.certSha256Hex)
+
+        val ss = (tls.sslContext.serverSocketFactory.createServerSocket() as SSLServerSocket).apply {
             reuseAddress = true
+            val supported = supportedProtocols.toSet()
+            enabledProtocols = listOf("TLSv1.3", "TLSv1.2").filter { it in supported }.toTypedArray()
             bind(InetSocketAddress("0.0.0.0", port))
         }
         serverSocket = ss
@@ -64,11 +74,16 @@ class CompanionServer(
             val peerAddr = sock.inetAddress
             val peerIp = peerAddr.hostAddress ?: "unknown"
 
-            // 1. Pre-handshake Allowed CIDRs firewall gate before reading a single byte.
+            // 1. Pre-handshake Allowed CIDRs firewall gate BEFORE TLS ClientHello is parsed.
             val current = CompanionState.snapshot()
             if (!CidrFirewall.isAllowed(peerAddr, current.allowedCidrs)) {
                 CompanionState.recordBlockedIp(peerIp)
                 return
+            }
+
+            // 2. Complete TLS 1.3 handshake with hardware-backed ECDSA P-256 certificate.
+            if (sock is SSLSocket) {
+                if (runCatching { sock.startHandshake() }.isFailure) return
             }
 
             val input = BufferedInputStream(sock.getInputStream())
@@ -92,6 +107,8 @@ class CompanionServer(
             put("version", BuildConfig.VERSION_NAME)
             put("device_name", deviceDisplayName())
             put("platform", "android")
+            put("tls", true)
+            put("cert_sha256", tlsCertSha256)
             put("pairing_open", st.isPairingActive())
             put("paused", st.paused)
         }
@@ -144,6 +161,7 @@ class CompanionServer(
             put("device_name", deviceDisplayName())
             put("platform", "android")
             put("client_token", redeemed.plainToken)
+            put("cert_sha256", tlsCertSha256)
             put("adb_connect_port", refreshed.adbConnectPort ?: JSONObject.NULL)
             put("adb_pair_port", refreshed.adbPairPort ?: JSONObject.NULL)
             put("allowed_cidrs", JSONArray(refreshed.allowedCidrs))

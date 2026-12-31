@@ -16,6 +16,7 @@ data class CompanionUiState(
     val running: Boolean = false,
     val paused: Boolean = false,
     val deviceId: String = "",
+    val tlsFingerprint: String = "",
     val wifiIp: String? = null,
     val adbConnectPort: Int? = null,
     val adbPairPort: Int? = null,
@@ -88,6 +89,10 @@ object CompanionState {
     fun setPaused(paused: Boolean) {
         _state.update { it.copy(paused = paused) }
         onNotificationRefresh?.invoke()
+    }
+
+    fun setTlsFingerprint(fpHex: String) {
+        _state.update { it.copy(tlsFingerprint = fpHex) }
     }
 
     fun updateAdbPorts(connectPort: Int?, pairPort: Int?) {

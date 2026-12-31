@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -345,7 +344,8 @@ async fn sweep_fixed_ports(ips: &[Ipv4Addr], companion_port: u16) -> Vec<Discove
                     return;
                 };
                 if is_companion {
-                    if let Some(ep) = probe_companion_hello(ip, port, stream).await {
+                    drop(stream);
+                    if let Some(ep) = probe_companion_hello(ip, port).await {
                         res_ref.lock().await.push(ep);
                     } else {
                         res_ref.lock().await.push(DiscoveredEndpoint {
@@ -383,42 +383,9 @@ async fn sweep_fixed_ports(ips: &[Ipv4Addr], companion_port: u16) -> Vec<Discove
     out
 }
 
-#[derive(Debug, Deserialize)]
-struct CompanionHello {
-    #[serde(default)]
-    service: String,
-    #[serde(default)]
-    device_name: String,
-    #[serde(default)]
-    platform: String,
-    #[serde(default)]
-    adb_connect_port: Option<u16>,
-    #[serde(default)]
-    adb_pair_port: Option<u16>,
-    #[serde(default)]
-    pairing_open: bool,
-}
-
-async fn probe_companion_hello(
-    ip: Ipv4Addr,
-    port: u16,
-    mut stream: TcpStream,
-) -> Option<DiscoveredEndpoint> {
-    let req = format!(
-        "GET /hello HTTP/1.1\r\nHost: {ip}:{port}\r\nConnection: close\r\nUser-Agent: papz-mobile\r\n\r\n"
-    );
-    timeout(Duration::from_millis(350), stream.write_all(req.as_bytes()))
-        .await
-        .ok()?
-        .ok()?;
-    let mut buf = vec![0u8; 4096];
-    let n = timeout(Duration::from_millis(350), stream.read(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    let text = std::str::from_utf8(&buf[..n]).ok()?;
-    let (_, body) = text.split_once("\r\n\r\n")?;
-    let hello: CompanionHello = serde_json::from_str(body.trim()).ok()?;
+async fn probe_companion_hello(ip: Ipv4Addr, port: u16) -> Option<DiscoveredEndpoint> {
+    let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+    let hello = crate::companion::probe_hello_addr(addr).await?;
     if !hello.service.contains("papz-mobile") {
         return None;
     }
@@ -436,8 +403,8 @@ async fn probe_companion_hello(
         } else {
             hello.platform
         },
-        adb_connect_port: hello.adb_connect_port,
-        adb_pair_port: hello.adb_pair_port,
+        adb_connect_port: None,
+        adb_pair_port: None,
         pairing_open: hello.pairing_open,
     })
 }

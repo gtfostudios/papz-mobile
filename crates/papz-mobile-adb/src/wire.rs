@@ -205,18 +205,47 @@ impl AdbWire {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// Pushes a local file to `remote_path` on the device using the native ADB `sync:SEND` protocol.
-    pub async fn sync_push_file(
+    /// Opens an abstract UNIX socket (`localabstract:<socket_name>`) on `serial`, sends `request`,
+    /// and reads the framed helper reply: 1-byte status (`0`=OK, `1`=ERR) + 4-byte BE length + body.
+    pub async fn device_abstract_exchange(
         &self,
         serial: &str,
-        local_path: &Path,
+        socket_name: &str,
+        request: &[u8],
+        max_bytes: usize,
+    ) -> Result<(bool, Vec<u8>), AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, &format!("localabstract:{socket_name}")).await?;
+            read_status(&mut stream).await?;
+            stream.write_all(request).await?;
+            stream.flush().await?;
+
+            let mut hdr = [0u8; 5];
+            stream.read_exact(&mut hdr).await?;
+            let ok = hdr[0] == 0;
+            let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            if len > max_bytes {
+                return Err(AdbError::PayloadTooLarge { limit: max_bytes });
+            }
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                stream.read_exact(&mut body).await?;
+            }
+            Ok((ok, body))
+        })
+        .await
+    }
+
+    /// Pushes in-memory bytes to `remote_path` on the device using native ADB `sync:SEND`.
+    pub async fn sync_push_bytes(
+        &self,
+        serial: &str,
+        data: &[u8],
         remote_path: &str,
         mode: u32,
     ) -> Result<u64, AdbError> {
-        // 1. Validate local file metadata before opening the ADB transport.
-        let data = tokio::fs::read(local_path)
-            .await
-            .map_err(|e| AdbError::LocalFile(format!("{}: {e}", local_path.display())))?;
         let total = data.len() as u64;
         let mtime = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -224,15 +253,12 @@ impl AdbWire {
             .unwrap_or(0);
 
         let mut stream = self.connect_stream().await?;
-        // Allow extra time for large APK pushes (up to 4x normal command timeout).
         let push_timeout = self.command_timeout.saturating_mul(4);
         timeout(push_timeout, async {
-            // 2. Switch transport to target device and enter `sync:` mode.
             select_transport(&mut stream, serial).await?;
             send_command(&mut stream, "sync:").await?;
             read_status(&mut stream).await?;
 
-            // 3. Emit SEND header: `SEND` + u32_le(len) + `<remote_path>,<mode_decimal>`.
             let spec = format!("{remote_path},{mode}");
             let spec_bytes = spec.as_bytes();
             let mut header = Vec::with_capacity(8 + spec_bytes.len());
@@ -241,7 +267,6 @@ impl AdbWire {
             header.extend_from_slice(spec_bytes);
             stream.write_all(&header).await?;
 
-            // 4. Stream file in <=64 KiB `DATA` chunks.
             for chunk in data.chunks(SYNC_CHUNK_MAX) {
                 stream.write_all(b"DATA").await?;
                 stream
@@ -250,7 +275,6 @@ impl AdbWire {
                 stream.write_all(chunk).await?;
             }
 
-            // 5. Finalize with `DONE` + mtime and verify `OKAY`.
             stream.write_all(b"DONE").await?;
             stream.write_all(&mtime.to_le_bytes()).await?;
             stream.flush().await?;
@@ -280,6 +304,20 @@ impl AdbWire {
         .map_err(|_| AdbError::Timeout {
             timeout_ms: push_timeout.as_millis() as u64,
         })?
+    }
+
+    /// Pushes a local file to `remote_path` on the device using the native ADB `sync:SEND` protocol.
+    pub async fn sync_push_file(
+        &self,
+        serial: &str,
+        local_path: &Path,
+        remote_path: &str,
+        mode: u32,
+    ) -> Result<u64, AdbError> {
+        let data = tokio::fs::read(local_path)
+            .await
+            .map_err(|e| AdbError::LocalFile(format!("{}: {e}", local_path.display())))?;
+        self.sync_push_bytes(serial, &data, remote_path, mode).await
     }
 
     /// Pulls a remote file from the device using the native ADB `sync:RECV` protocol.

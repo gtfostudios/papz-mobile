@@ -130,8 +130,9 @@ fun CompanionScreen() {
                             else -> MaterialTheme.colorScheme.onSurface
                         },
                     )
+                    val fpShort = ui.tlsFingerprint.take(12).ifEmpty { "-" }
                     Text(
-                        "Device ID: ${ui.deviceId} · Wireless ADB Port: ${ui.adbConnectPort?.toString() ?: "not detected yet"}",
+                        "Device ID: ${ui.deviceId} · TLS: $fpShort · ADB: ${ui.adbConnectPort?.toString() ?: "waiting"}",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                     )

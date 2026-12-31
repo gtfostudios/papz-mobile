@@ -30,16 +30,21 @@
   - Persistent Foreground Service (`connectedDevice`) + 1-tap `[Pause]`/`[Disconnect]` Kill Switch (`HTTP 423 Locked`)
   - On-device `NsdManager` `_papz-mobile._tcp` advertiser & self-filtered Wireless ADB port beacon
 
-## Phase 4 — Transport Hardening, Fast `app_process` Helper & `lemmein` Uplink (`v0.1.3` – `v0.1.4`)
-- [ ] Pinned mutual-TLS (`gtfo-net::mtls`) upgrade on companion transport + QR scanner/display polish
-- [ ] Tiny (~100 KB) `app_process` Kotlin/Java DEX helper pushed to `/data/local/tmp` (`shell` UID, zero APK install):
-  - `<40 ms` frame capture + H.264/dirty-tile stream
-  - Direct `UiAutomation` tree (immune to `uiautomator dump` animation idle stalls)
-  - Direct `InputManager.injectInputEvent` (multi-touch, pinch, true Unicode text)
-- [ ] Upstream `lemmein` gateway WebSocket uplink (register Android phone directly as a remote agent inside `lemmein`'s `/ws/watch` dashboard)
-- [ ] Optional `dinkydb` run history & visual-regression baseline store
+## Phase 4 — AI Test-Suite Runner, Fast `app_process` Helper & Pinned TLS 1.3 (`v0.1.3`) — Complete
+- [x] AI Test-Suite CLI superpowers: cross-process `0600` ref cache (`tap e11`, `type --ref e19`), `wait-for`, `assert-text`, `assert-audit`, single-call `batch --ai`, and declarative TOML v1.1 `papz-mobile test <suite.toml> --ai`
+- [x] Tiny (~13 KB) embedded `app_process` DEX helper (`helper/`, `localabstract:papz_mobile_helper`, zero network ports):
+  - Fast `InputManager.injectInputEvent` taps & swipes + true UTF-8/Unicode text injection
+  - Direct `UiAutomation.getRootInActiveWindow()` tree (immune to `uiautomator dump` animation stalls)
+  - Direct `UiAutomation.takeScreenshot()` fast capture with automatic fallback
+- [x] Hardware-backed AndroidKeyStore ECDSA P-256 TLS 1.3 on `:8466` + `rustls` constant-time SHA-256 certificate fingerprint pinning (`pinned_cert_sha256`, no plaintext downgrade)
 
-## Phase 5 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
+## Phase 5 — Biometric Session Leases, Controller/Approver Mode & `lemmein` Uplink (`v0.1.4`)
+- [ ] Dual-mode Companion App: **Controller / Approver Mode** for personal everyday phones (`BiometricPrompt` + `setUserAuthenticationRequired(true)` hardware ECDSA signing key)
+- [ ] Time-boxed & package-scoped cryptographically signed Session Leases (`15m`/`30m`/`2h`, step-up biometric approval for `install` & CIDR edits) + remote Kill Switch & CIDR management
+- [ ] Optional Workstation Passkey / WebAuthn local biometric approval fallback
+- [ ] Upstream `lemmein` gateway WebSocket uplink & optional `dinkydb` run history / visual-regression baseline store
+
+## Phase 6 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
 - [ ] `papz-mobile-ios`: iOS Simulator (`xcrun simctl` / `IDB`) + physical iPhone/iPad (`usbmuxd` / `CoreDevice` / `WebDriverAgent`) behind the shared `UiSnapshot` / `DeviceInfo` contract
 - [ ] Fleet device pool integration via `~/.config/gtfo/fleet.toml` (USB hubs + Wireless dev phones + Emulators)
 - [ ] `lemmein-mate` mobile target adapter

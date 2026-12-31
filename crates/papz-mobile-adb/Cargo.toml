@@ -7,8 +7,11 @@ publish.workspace = true
 description = "Pure-Rust async ADB smart-socket wire protocol client (USB, Wireless ADB, Emulators) for papz-mobile"
 
 [dependencies]
+base64.workspace = true
 gtfo-os.workspace = true
 gtfo-sec.workspace = true
 papz-mobile-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

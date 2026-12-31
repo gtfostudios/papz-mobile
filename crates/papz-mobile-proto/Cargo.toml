@@ -12,8 +12,11 @@ gtfo-os = { workspace = true }
 gtfo-sec = { workspace = true }
 axum = { workspace = true }
 futures-util = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 toml = { workspace = true }

@@ -201,7 +201,108 @@ impl MobileSession {
             format_snapshot(&snap, limit)
         };
         self.last_snapshot = Some(snap.clone());
+        save_cached_snapshot(dev.serial(), &snap);
         Ok((snap, formatted))
+    }
+
+    /// Resolves a semantic ref (`e12` / `12`) from memory or from the cross-process CLI ref cache.
+    fn resolve_cached_ref(&mut self, serial: &str, ref_id: &str) -> Result<(i32, i32)> {
+        if self.last_snapshot.is_none() {
+            if let Some(cached) = load_cached_snapshot(serial) {
+                self.last_snapshot = Some(cached);
+            }
+        }
+        let snap = self.last_snapshot.as_ref().ok_or_else(|| {
+            anyhow!("no cached snapshot; run `papz-mobile snap` or `annotate` before targeting ref '{ref_id}'")
+        })?;
+        let node = snap
+            .find_ref(ref_id)
+            .ok_or_else(|| anyhow!("ref '{ref_id}' not found in last snapshot (run `papz-mobile snap` to refresh)"))?;
+        Ok(node.bounds.center())
+    }
+
+    /// Polls semantic snapshots until a node matching `query` appears (or timeout expires).
+    pub async fn wait_for(
+        &mut self,
+        serial_override: Option<&str>,
+        query: &str,
+        timeout_ms: u64,
+        poll_ms: u64,
+    ) -> Result<WaitMatch> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            bail!("wait-for query cannot be empty");
+        }
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(timeout_ms.clamp(250, 120_000));
+        let poll = Duration::from_millis(poll_ms.clamp(100, 5_000));
+        let mut attempts = 0usize;
+
+        loop {
+            attempts += 1;
+            let (snap, _) = self.snapshot(serial_override, false, true, None).await?;
+            if let Some(node) = snap.nodes.iter().find(|n| {
+                n.ref_id.eq_ignore_ascii_case(&needle)
+                    || n.label.to_ascii_lowercase().contains(&needle)
+                    || n.resource_id.to_ascii_lowercase().contains(&needle)
+            }) {
+                let (cx, cy) = node.bounds.center();
+                return Ok(WaitMatch {
+                    ref_id: node.ref_id.clone(),
+                    role: node.role.clone(),
+                    label: node.label.clone(),
+                    center_x: cx,
+                    center_y: cy,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    attempts,
+                });
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out after {}ms ({attempts} polls) waiting for {query:?}",
+                    t0.elapsed().as_millis()
+                );
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
+    /// Deterministic assertion that `text` is present (or absent when `absent == true`) on screen.
+    pub async fn assert_text(
+        &mut self,
+        serial_override: Option<&str>,
+        text: &str,
+        absent: bool,
+    ) -> Result<String> {
+        let needle = text.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            bail!("assert-text target cannot be empty");
+        }
+        let (snap, _) = self.snapshot(serial_override, false, true, None).await?;
+        let found = snap.nodes.iter().find(|n| {
+            n.label.to_ascii_lowercase().contains(&needle)
+                || n.resource_id.to_ascii_lowercase().contains(&needle)
+        });
+
+        match (absent, found) {
+            (false, Some(node)) => Ok(format!(
+                "found {} ({:?}) matching {:?}",
+                node.ref_id, node.label, text
+            )),
+            (false, None) => bail!(
+                "assertion failed: expected text {text:?} not found across {} UI nodes",
+                snap.nodes.len()
+            ),
+            (true, None) => Ok(format!(
+                "confirmed absent: {text:?} not in {} UI nodes",
+                snap.nodes.len()
+            )),
+            (true, Some(node)) => bail!(
+                "assertion failed: expected {text:?} to be absent, but found {} ({:?})",
+                node.ref_id,
+                node.label
+            ),
+        }
     }
 
     /// Captures a raw PNG screenshot, optionally waiting until `dHash` settles across frames.
@@ -290,13 +391,7 @@ impl MobileSession {
         self.enforce_mutation_policy("tap", &dev).await?;
 
         let (x, y) = if let Some(r) = ref_id {
-            let snap = self.last_snapshot.as_ref().ok_or_else(|| {
-                anyhow!("no cached snapshot; call mobile_snapshot or mobile_annotate before tapping by ref '{r}'")
-            })?;
-            let node = snap
-                .find_ref(r)
-                .ok_or_else(|| anyhow!("ref '{r}' not found in last snapshot"))?;
-            node.bounds.center()
+            self.resolve_cached_ref(dev.serial(), r)?
         } else if let Some((x, y)) = coords {
             (x, y)
         } else {
@@ -323,13 +418,7 @@ impl MobileSession {
         self.enforce_mutation_policy("type", &dev).await?;
 
         if let Some(r) = ref_id {
-            let snap = self.last_snapshot.as_ref().ok_or_else(|| {
-                anyhow!("no cached snapshot; call mobile_snapshot before typing into ref '{r}'")
-            })?;
-            let node = snap
-                .find_ref(r)
-                .ok_or_else(|| anyhow!("ref '{r}' not found in last snapshot"))?;
-            let (x, y) = node.bounds.center();
+            let (x, y) = self.resolve_cached_ref(dev.serial(), r)?;
             dev.tap(x, y).await?;
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
@@ -692,6 +781,58 @@ pub struct VisualRegressionOutcome {
     pub total_blocks: u32,
     pub heatmap_path: Option<PathBuf>,
     pub heatmap_png: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WaitMatch {
+    pub ref_id: String,
+    pub role: String,
+    pub label: String,
+    pub center_x: i32,
+    pub center_y: i32,
+    pub elapsed_ms: u64,
+    pub attempts: usize,
+}
+
+fn snapshot_cache_path(serial: &str) -> PathBuf {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let safe: String = serial
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    base.join("papz-mobile").join(format!("snap_{safe}.json"))
+}
+
+fn save_cached_snapshot(serial: &str, snap: &UiSnapshot) {
+    let path = snapshot_cache_path(serial);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(snap) {
+        let _ = atomic_write_file(&path, &bytes, 0o600);
+    }
+}
+
+fn load_cached_snapshot(serial: &str) -> Option<UiSnapshot> {
+    let path = snapshot_cache_path(serial);
+    let meta = std::fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    // Expire stale ref caches after 10 minutes so agents never tap stale UI positions.
+    if modified.elapsed().ok()? > Duration::from_secs(600) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Safely writes output artifacts using `gtfo-sec`'s symlink-refusing atomic writer.

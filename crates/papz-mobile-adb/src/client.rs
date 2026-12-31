@@ -182,14 +182,23 @@ impl AndroidDevice {
         &self.serial
     }
 
+    pub(crate) fn wire(&self) -> &AdbWire {
+        &self.wire
+    }
+
     /// Executes a shell command on the device via `exec:` (raw stdout, no PTY CR/LF mangling).
     pub async fn exec_text(&self, cmd: &str) -> Result<String, AdbError> {
         let service = format!("exec:{cmd}");
         self.wire.device_service_string(&self.serial, &service).await
     }
 
-    /// Captures a lossless PNG screenshot directly over the ADB TCP stream (`exec:screencap -p`).
+    /// Captures a lossless PNG screenshot (fast `app_process` UiAutomation path with `screencap -p` fallback).
     pub async fn screencap_png(&self) -> Result<Vec<u8>, AdbError> {
+        if self.ensure_helper().await.is_ok() {
+            if let Ok(png) = self.helper_screencap_png().await {
+                return Ok(png);
+            }
+        }
         let bytes = self
             .wire
             .device_service_bytes(&self.serial, "exec:screencap -p", MAX_BINARY_PAYLOAD_BYTES)
@@ -205,10 +214,16 @@ impl AndroidDevice {
         Ok(bytes)
     }
 
-    /// Dumps the live Android Accessibility XML hierarchy via `uiautomator`.
-    /// Tries zero-disk `/dev/tty` streaming first, then falls back to `/data/local/tmp/` with one retry.
+    /// Dumps the live Android Accessibility XML hierarchy (fast stall-free `app_process` UiAutomation
+    /// path with `uiautomator dump` fallback).
     pub async fn dump_ui_xml(&self) -> Result<String, AdbError> {
-        // 1. Fast path: stream XML straight to stdout with zero flash writes.
+        // 0. Fast path: stall-free UiAutomation tree via persistent `papz-helper.dex`.
+        if self.ensure_helper().await.is_ok() {
+            if let Ok(xml) = self.helper_ui_xml().await {
+                return Ok(xml);
+            }
+        }
+        // 1. Secondary fast path: stream XML straight to stdout with zero flash writes.
         if let Ok(raw) = self.exec_text("uiautomator dump /dev/tty").await {
             if let Some(xml) = extract_hierarchy_xml(&raw) {
                 return Ok(xml);
@@ -314,12 +329,18 @@ impl AndroidDevice {
     }
 
     pub async fn tap(&self, x: i32, y: i32) -> Result<(), AdbError> {
+        if self.ensure_helper().await.is_ok() && self.helper_tap(x, y, 25).await.is_ok() {
+            return Ok(());
+        }
         self.exec_text(&format!("input tap {x} {y}")).await?;
         Ok(())
     }
 
     pub async fn long_press(&self, x: i32, y: i32, duration_ms: u32) -> Result<(), AdbError> {
         let dur = duration_ms.clamp(250, 10_000);
+        if self.ensure_helper().await.is_ok() && self.helper_tap(x, y, dur).await.is_ok() {
+            return Ok(());
+        }
         self.exec_text(&format!("input swipe {x} {y} {x} {y} {dur}"))
             .await?;
         Ok(())
@@ -334,6 +355,11 @@ impl AndroidDevice {
         duration_ms: u32,
     ) -> Result<(), AdbError> {
         let dur = duration_ms.clamp(50, 5_000);
+        if self.ensure_helper().await.is_ok()
+            && self.helper_swipe(x1, y1, x2, y2, dur).await.is_ok()
+        {
+            return Ok(());
+        }
         self.exec_text(&format!("input swipe {x1} {y1} {x2} {y2} {dur}"))
             .await?;
         Ok(())
@@ -345,9 +371,12 @@ impl AndroidDevice {
         Ok(())
     }
 
-    /// Types ASCII text into the focused Android input field via `input text` with safe escaping.
+    /// Types UTF-8 text into the focused field (uses fast `papz-helper` Unicode path with `input text` fallback).
     pub async fn input_text(&self, text: &str) -> Result<(), AdbError> {
         if text.is_empty() {
+            return Ok(());
+        }
+        if self.ensure_helper().await.is_ok() && self.helper_type_utf8(text).await.is_ok() {
             return Ok(());
         }
         let escaped = escape_android_input_text(text);

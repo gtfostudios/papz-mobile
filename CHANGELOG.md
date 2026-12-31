@@ -3,6 +3,20 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows GTFO SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation approval).
 
+## [0.1.3] - 2026-12-31 (Alpha)
+
+### Added
+- **AI Test-Suite CLI Superpowers (`crates/papz-mobile`):**
+  - Cross-process `0600` last-snapshot ref cache (`~/.cache/papz-mobile/snap_<serial>.json`) enabling `papz-mobile tap e11 --ai` and `papz-mobile type "text" --ref e19 --submit --ai` directly from shell scripts and CI.
+  - `papz-mobile wait-for <query> [--timeout-ms] [--poll-ms]`, `assert-text <text> [--absent]`, and `assert-audit [--max-errors 0]`.
+  - Single-call CLI batch runner (`papz-mobile batch <json_or_@file> --ai`) and declarative TOML v1.1 test suite runner (`papz-mobile test <suite.toml> --ai`).
+- **Fast On-Device `app_process` DEX Helper (`helper/`, embedded ~13 KB `papz-helper.dex` in `papz-mobile-adb`):**
+  - Pushed on demand via pure-Rust ADB `sync:SEND` to `/data/local/tmp/papz-helper.dex` (`shell` UID, `localabstract:papz_mobile_helper`, zero network ports, zero APK install).
+  - Accelerates `tap`/`swipe` (`InputManager.injectInputEvent`), true UTF-8/Unicode text input (`TYPE <base64>`), stall-free `UiAutomation` accessibility XML (`UI_XML`), and fast `UiAutomation.takeScreenshot()` (`SCREENCAP`) with automatic fallback to stock ADB commands.
+- **Pinned TLS 1.3 Transport Hardening (`:8466`, Android Companion `versionCode = 2` + `papz-mobile-proto`):**
+  - Hardware-backed `AndroidKeyStore` ECDSA P-256 self-signed X.509 certificate served over `SSLServerSocket` (`TLSv1.3`/`TLSv1.2`) AFTER the pre-handshake Allowed CIDRs socket gate.
+  - Constant-time `rustls` SHA-256 DER certificate fingerprint pinning (`pinned_cert_sha256` in `paired_devices.toml`) forbidding silent plaintext downgrade and blocking LAN MITM impersonation.
+
 ## [0.1.2] - 2026-12-31 (Alpha)
 
 ### Added

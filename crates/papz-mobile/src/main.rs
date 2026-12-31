@@ -5,6 +5,7 @@
 
 mod mcp;
 mod session;
+mod suite;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -200,18 +201,64 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         max_marks: usize,
     },
-    /// Tap raw (x, y) pixel coordinates (optional --long-press-ms)
+    /// Tap by semantic ref (`tap e11`) OR raw pixel coordinates (`tap 540 1077`)
     Tap {
-        x: i32,
-        y: i32,
+        /// Snapshot ref (e.g. `e11`) or raw X pixel coordinate
+        target: String,
+        /// Optional Y pixel coordinate (required when `target` is an X coordinate)
+        y: Option<i32>,
         #[arg(long)]
         long_press_ms: Option<u32>,
     },
-    /// Type text into the currently focused field
+    /// Type text into the focused field (optionally tapping `--ref e19` first)
     Type {
         text: String,
+        /// Optional snapshot ref (e.g. `e19`) to tap before typing
+        #[arg(long = "ref")]
+        ref_id: Option<String>,
         #[arg(long)]
         submit: bool,
+    },
+    /// Poll UI snapshots until a node matching `query` appears (returns matched ref & coords)
+    WaitFor {
+        /// Case-insensitive substring on label/id or exact ref (e.g. "Listening on")
+        query: String,
+        /// Timeout in milliseconds (default 10000)
+        #[arg(long, default_value_t = 10_000)]
+        timeout_ms: u64,
+        /// Poll interval in milliseconds (default 350)
+        #[arg(long, default_value_t = 350)]
+        poll_ms: u64,
+    },
+    /// Assert that `text` is present (or --absent) on the live screen
+    AssertText {
+        text: String,
+        /// Assert the text is NOT present on screen
+        #[arg(long)]
+        absent: bool,
+    },
+    /// Assert UI/accessibility audit passes within error/warning ceilings
+    AssertAudit {
+        #[arg(long, default_value_t = 0)]
+        max_errors: usize,
+        #[arg(long)]
+        max_warnings: Option<usize>,
+    },
+    /// Execute a JSON array of mobile steps in a single CLI invocation (or @steps.json)
+    Batch {
+        /// JSON array of step objects, or @path/to/steps.json
+        steps: String,
+        /// Continue executing remaining steps after a failure
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+    /// Run a declarative TOML v1.1 AI test suite file
+    Test {
+        /// Path to a TOML test suite file
+        file: PathBuf,
+        /// Continue executing remaining steps after a failure
+        #[arg(long)]
+        continue_on_error: bool,
     },
     /// Swipe by direction (up|down|left|right)
     Swipe {
@@ -651,18 +698,139 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 }
             }
         }
-        Commands::Tap { x, y, long_press_ms } => {
-            let (tx, ty) = sess.tap(None, None, Some((x, y)), long_press_ms).await?;
-            print_simple(mode, "tap", &format!("tapped ({tx},{ty})"), json!({ "x": tx, "y": ty }))?;
+        Commands::Tap {
+            target,
+            y,
+            long_press_ms,
+        } => {
+            let (tx, ty) = if let Some(y_coord) = y {
+                let x_coord = target.parse::<i32>().map_err(|_| {
+                    anyhow::anyhow!("expected numeric X coordinate before Y ({y_coord}), got {target:?}")
+                })?;
+                sess.tap(None, None, Some((x_coord, y_coord)), long_press_ms)
+                    .await?
+            } else {
+                sess.tap(None, Some(&target), None, long_press_ms).await?
+            };
+            print_simple(
+                mode,
+                "tap",
+                &format!("tapped ({tx},{ty})"),
+                json!({ "target": target, "x": tx, "y": ty }),
+            )?;
         }
-        Commands::Type { text, submit } => {
-            sess.type_text(None, None, &text, submit).await?;
+        Commands::Type {
+            text,
+            ref_id,
+            submit,
+        } => {
+            sess.type_text(None, ref_id.as_deref(), &text, submit)
+                .await?;
             print_simple(
                 mode,
                 "type",
                 &format!("typed {} chars", text.chars().count()),
-                json!({ "chars": text.chars().count(), "submit": submit }),
+                json!({ "ref": ref_id, "chars": text.chars().count(), "submit": submit }),
             )?;
+        }
+        Commands::WaitFor {
+            query,
+            timeout_ms,
+            poll_ms,
+        } => {
+            let m = sess.wait_for(None, &query, timeout_ms, poll_ms).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&m)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=wait-for ok=true ref={} role={} x={} y={} elapsed_ms={} attempts={} label={}",
+                    m.ref_id,
+                    m.role,
+                    m.center_x,
+                    m.center_y,
+                    m.elapsed_ms,
+                    m.attempts,
+                    sanitize_field(&m.label)
+                ),
+                OutputMode::Human => println!(
+                    "Matched {} ({} {:?}) @({},{}) in {} ms ({} polls)",
+                    m.ref_id, m.role, m.label, m.center_x, m.center_y, m.elapsed_ms, m.attempts
+                ),
+            }
+        }
+        Commands::AssertText { text, absent } => {
+            let detail = sess.assert_text(None, &text, absent).await?;
+            print_simple(
+                mode,
+                "assert-text",
+                &detail,
+                json!({ "ok": true, "text": text, "absent": absent, "detail": detail }),
+            )?;
+        }
+        Commands::AssertAudit {
+            max_errors,
+            max_warnings,
+        } => {
+            let report = sess.audit(None).await?;
+            let pass_err = report.errors <= max_errors;
+            let pass_warn = max_warnings.map(|mw| report.warnings <= mw).unwrap_or(true);
+            let pass = pass_err && pass_warn;
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "pass": pass,
+                        "errors": report.errors,
+                        "warnings": report.warnings,
+                        "max_errors": max_errors,
+                        "max_warnings": max_warnings,
+                        "findings": report.findings
+                    }))?
+                ),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=assert-audit pass={} errors={} warnings={} max_errors={}",
+                    pass, report.errors, report.warnings, max_errors
+                ),
+                OutputMode::Human => println!(
+                    "Audit assertion: pass={} (errors={} max={}, warnings={})",
+                    pass, report.errors, max_errors, report.warnings
+                ),
+            }
+            if !pass {
+                bail!(
+                    "audit assertion failed (errors={} max_errors={}, warnings={} max_warnings={:?})",
+                    report.errors,
+                    max_errors,
+                    report.warnings,
+                    max_warnings
+                );
+            }
+        }
+        Commands::Batch {
+            steps,
+            continue_on_error,
+        } => {
+            let parsed = suite::parse_batch_steps(&steps)?;
+            let report = suite::run_batch_steps(&mut sess, "cli-batch", &parsed, continue_on_error).await?;
+            print_suite_report(mode, "batch", &report)?;
+            if !report.ok {
+                bail!("batch failed ({}/{} steps failed)", report.failed, report.steps.len());
+            }
+        }
+        Commands::Test {
+            file,
+            continue_on_error,
+        } => {
+            let loaded_suite = suite::load_toml_suite(&file)?;
+            let report = suite::run_test_suite(&mut sess, &loaded_suite, continue_on_error).await?;
+            print_suite_report(mode, "test", &report)?;
+            if !report.ok {
+                bail!(
+                    "test suite {:?} failed ({}/{} steps failed)",
+                    report.name,
+                    report.failed,
+                    report.steps.len()
+                );
+            }
         }
         Commands::Swipe {
             direction,
@@ -1468,6 +1636,58 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         Commands::Mcp { .. } | Commands::DumpConfig => unreachable!(),
     }
 
+    Ok(())
+}
+
+fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) -> Result<()> {
+    match mode {
+        OutputMode::Json => println!("{}", serde_json::to_string_pretty(report)?),
+        OutputMode::Ai => {
+            println!(
+                "@papz-mobile cmd={cmd} suite={} ok={} passed={} failed={} elapsed_ms={}",
+                sanitize_field(&report.name),
+                report.ok,
+                report.passed,
+                report.failed,
+                report.elapsed_ms
+            );
+            println!(
+                "#steps[{}/{}]\tidx\taction\tok\tms\tdetail",
+                report.steps.len(),
+                report.steps.len()
+            );
+            for s in &report.steps {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    s.index,
+                    s.action,
+                    s.ok,
+                    s.elapsed_ms,
+                    sanitize_field(&s.detail)
+                );
+            }
+        }
+        OutputMode::Human => {
+            println!(
+                "Suite {:?}: {} ({} passed, {} failed, {} ms)",
+                report.name,
+                if report.ok { "PASS" } else { "FAIL" },
+                report.passed,
+                report.failed,
+                report.elapsed_ms
+            );
+            for s in &report.steps {
+                println!(
+                    "  [{}] #{:<2} {:<12} ({:>4} ms) {}",
+                    if s.ok { "OK" } else { "FAIL" },
+                    s.index,
+                    s.action,
+                    s.elapsed_ms,
+                    s.detail
+                );
+            }
+        }
+    }
     Ok(())
 }
 

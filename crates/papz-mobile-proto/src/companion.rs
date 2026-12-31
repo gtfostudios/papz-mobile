@@ -1,22 +1,31 @@
-//! Host-to-Phone (`Host -> Phone:8466`) companion client for public-ready LAN & USB pairing.
+//! Host-to-Phone (`Host -> Phone:8466`) companion client with pinned TLS 1.3 certificate
+//! verification (`rustls` + `gtfo-sec` constant-time SHA-256 fingerprint pinning).
 //!
 //! Why Host -> Phone is the default public flow:
 //! - Works natively across WSL2 NAT, macOS Application Firewall, Windows Defender Firewall,
 //!   and Docker containers with zero inbound port-forwarding (`netsh portproxy`) required.
-//! - The phone enforces Allowed IP/CIDR lockdown at socket accept and gates Wireless ADB port
-//!   disclosure behind constant-time Bearer token auth + the user's on-device Kill Switch.
+//! - The phone enforces Allowed IP/CIDR lockdown at socket accept BEFORE TLS handshake,
+//!   serves a hardware-backed AndroidKeyStore ECDSA P-256 cert pinned during 6-digit pairing,
+//!   and gates Wireless ADB port disclosure behind constant-time Bearer auth + Kill Switch.
 
 use crate::discover::COMPANION_DEFAULT_PORT;
 use crate::pairing::{PairedDeviceRecord, PairedDeviceStore};
 use gtfo_net::CidrSet;
-use gtfo_sec::sha256_hex;
+use gtfo_sec::{ct_eq_str, sha256_hex};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{
+    aws_lc_rs, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms,
+};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
 
 #[derive(Debug, Error)]
 pub enum CompanionError {
@@ -24,6 +33,8 @@ pub enum CompanionError {
     Network { addr: String, detail: String },
     #[error("target IP {0} is outside allowed LAN CIDRs (or loopback)")]
     DisallowedHost(String),
+    #[error("TLS certificate pin mismatch for {addr}: {detail}")]
+    TlsPinMismatch { addr: String, detail: String },
     #[error("companion returned HTTP {status}: {body}")]
     Http { status: u16, body: String },
     #[error("device is paused by the on-device Kill Switch")]
@@ -46,6 +57,10 @@ pub struct CompanionHelloInfo {
     #[serde(default)]
     pub platform: String,
     #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub cert_sha256: String,
+    #[serde(default)]
     pub pairing_open: bool,
     #[serde(default)]
     pub paused: bool,
@@ -59,6 +74,8 @@ pub struct CompanionPairResult {
     #[serde(default = "default_android")]
     pub platform: String,
     pub client_token: String,
+    #[serde(default)]
+    pub cert_sha256: String,
     #[serde(default)]
     pub adb_connect_port: Option<u16>,
     #[serde(default)]
@@ -122,22 +139,50 @@ pub fn resolve_companion_addr(
     Err(CompanionError::DisallowedHost(trimmed.to_string()))
 }
 
-/// Queries unauthenticated `GET /hello` on a phone's Companion App (`:8466`).
+/// Queries unauthenticated `GET /hello` on a phone's Companion App (`:8466`, TLS preferred).
 pub async fn fetch_companion_hello(
     host: &str,
     port: u16,
     allowed_cidrs: &CidrSet,
 ) -> Result<CompanionHelloInfo, CompanionError> {
     let addr = resolve_companion_addr(host, port, allowed_cidrs)?;
-    let (status, body) = http_json_request(addr, "GET", "/hello", &[], None).await?;
+    let (status, body, observed_fp) =
+        http_json_request(addr, "GET", "/hello", &[], None, None).await?;
     if status != 200 {
         return Err(CompanionError::Http { status, body });
     }
-    serde_json::from_str(&body).map_err(|e| CompanionError::Protocol(e.to_string()))
+    let mut info: CompanionHelloInfo =
+        serde_json::from_str(&body).map_err(|e| CompanionError::Protocol(e.to_string()))?;
+    if let Some(fp) = observed_fp {
+        info.tls = true;
+        if info.cert_sha256.is_empty() {
+            info.cert_sha256 = fp;
+        }
+    }
+    Ok(info)
+}
+
+/// Fast internal `/hello` probe for `discover.rs` over an already-validated SocketAddr.
+pub(crate) async fn probe_hello_addr(addr: SocketAddr) -> Option<CompanionHelloInfo> {
+    let (status, body, observed_fp) =
+        http_json_request(addr, "GET", "/hello", &[], None, None)
+            .await
+            .ok()?;
+    if status != 200 {
+        return None;
+    }
+    let mut info: CompanionHelloInfo = serde_json::from_str(&body).ok()?;
+    if let Some(fp) = observed_fp {
+        info.tls = true;
+        if info.cert_sha256.is_empty() {
+            info.cert_sha256 = fp;
+        }
+    }
+    Some(info)
 }
 
 /// Pairs the host with a phone Companion App (`POST /api/pair/redeem`) using the 6-digit code
-/// displayed on the phone, and saves the paired record in `store` (`0600`).
+/// displayed on the phone, pins its hardware TLS cert SHA-256 fingerprint, and saves to `store` (`0600`).
 pub async fn pair_with_companion(
     host: &str,
     port: u16,
@@ -153,8 +198,8 @@ pub async fn pair_with_companion(
     })
     .to_string();
 
-    let (status, body) =
-        http_json_request(addr, "POST", "/api/pair/redeem", &[], Some(&payload)).await?;
+    let (status, body, observed_fp) =
+        http_json_request(addr, "POST", "/api/pair/redeem", &[], Some(&payload), None).await?;
     if status == 423 {
         return Err(CompanionError::Paused);
     }
@@ -164,6 +209,22 @@ pub async fn pair_with_companion(
 
     let res: CompanionPairResult =
         serde_json::from_str(&body).map_err(|e| CompanionError::Protocol(e.to_string()))?;
+
+    // If TLS was used AND the phone reported a cert_sha256, verify constant-time agreement.
+    let pinned_fp = match (&observed_fp, res.cert_sha256.trim()) {
+        (Some(obs), claimed) if !claimed.is_empty() => {
+            if !ct_eq_str(obs, &claimed.to_ascii_lowercase()) {
+                return Err(CompanionError::TlsPinMismatch {
+                    addr: addr.to_string(),
+                    detail: "observed TLS certificate SHA-256 did not match pairing payload"
+                        .to_string(),
+                });
+            }
+            obs.clone()
+        }
+        (Some(obs), _) => obs.clone(),
+        (None, claimed) => claimed.to_ascii_lowercase(),
+    };
 
     let now = now_unix();
     let record = PairedDeviceRecord {
@@ -177,7 +238,7 @@ pub async fn pair_with_companion(
         token_sha256: sha256_hex(res.client_token.as_bytes()),
         client_token: Some(res.client_token.clone()),
         companion_port: port,
-        pinned_cert_sha256: String::new(),
+        pinned_cert_sha256: pinned_fp,
         last_ip: addr.ip().to_string(),
         allowed_cidrs: res.allowed_cidrs.clone(),
         adb_connect_port: res.adb_connect_port,
@@ -189,8 +250,8 @@ pub async fn pair_with_companion(
     Ok((record, res))
 }
 
-/// Fetches authenticated `GET /api/status` from a paired Companion App, refreshing `adb_connect_port`
-/// and updating `store` on success.
+/// Fetches authenticated `GET /api/status` from a paired Companion App, enforcing pinned TLS
+/// when `record.pinned_cert_sha256` is present (forbidding downgrade to plaintext HTTP).
 pub async fn fetch_companion_status(
     record: &PairedDeviceRecord,
     allowed_cidrs: &CidrSet,
@@ -208,13 +269,18 @@ pub async fn fetch_companion_status(
         record.companion_port
     };
     let addr = resolve_companion_addr(&record.last_ip, port, allowed_cidrs)?;
+    let auth_val = format!("Bearer {token}");
     let headers = [
         ("X-Papz-Device-Id", record.device_id.as_str()),
-        ("Authorization", &format!("Bearer {token}")),
+        ("Authorization", auth_val.as_str()),
     ];
-    let header_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, *v)).collect();
-    let (status, body) =
-        http_json_request(addr, "GET", "/api/status", &header_refs, None).await?;
+    let pinned = if record.pinned_cert_sha256.trim().is_empty() {
+        None
+    } else {
+        Some(record.pinned_cert_sha256.trim())
+    };
+    let (status, body, observed_fp) =
+        http_json_request(addr, "GET", "/api/status", &headers, None, pinned).await?;
     if status == 423 {
         return Err(CompanionError::Paused);
     }
@@ -226,6 +292,11 @@ pub async fn fetch_companion_status(
 
     let mut updated = record.clone();
     updated.last_seen_unix = now_unix();
+    if updated.pinned_cert_sha256.is_empty() {
+        if let Some(fp) = observed_fp {
+            updated.pinned_cert_sha256 = fp;
+        }
+    }
     if !info.device_name.is_empty() {
         updated.device_name = info.device_name.clone();
     }
@@ -241,14 +312,148 @@ pub async fn fetch_companion_status(
     Ok(info)
 }
 
+type ObservedFp = Arc<Mutex<Option<String>>>;
+
+#[derive(Debug)]
+struct PinnedOrCaptureVerifier {
+    expected_fp: Option<String>,
+    observed_fp: ObservedFp,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for PinnedOrCaptureVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let got = sha256_hex(end_entity.as_ref());
+        if let Ok(mut guard) = self.observed_fp.lock() {
+            *guard = Some(got.clone());
+        }
+        if let Some(expected) = self.expected_fp.as_deref() {
+            if !ct_eq_str(&got, expected) {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                ));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+fn build_tls_connector(
+    expected_fp: Option<&str>,
+) -> Result<(TlsConnector, ObservedFp), CompanionError> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let observed = Arc::new(Mutex::new(None));
+    let verifier = Arc::new(PinnedOrCaptureVerifier {
+        expected_fp: expected_fp.map(|s| s.trim().to_ascii_lowercase()),
+        observed_fp: Arc::clone(&observed),
+        algs: provider.signature_verification_algorithms,
+    });
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CompanionError::Protocol(format!("tls config: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok((TlsConnector::from(Arc::new(cfg)), observed))
+}
+
 async fn http_json_request(
     addr: SocketAddr,
     method: &str,
     path: &str,
     extra_headers: &[(&str, &str)],
     body: Option<&str>,
-) -> Result<(u16, String), CompanionError> {
-    let mut stream = timeout(Duration::from_secs(3), TcpStream::connect(addr))
+    pinned_cert_sha256: Option<&str>,
+) -> Result<(u16, String, Option<String>), CompanionError> {
+    // 1. Try TLS 1.3/1.2 first (mandatory whenever `pinned_cert_sha256` is configured).
+    let tls_attempt = http_json_over_tls(addr, method, path, extra_headers, body, pinned_cert_sha256).await;
+    match tls_attempt {
+        Ok(res) => return Ok(res),
+        Err(err) => {
+            if pinned_cert_sha256.is_some() {
+                // Never silently downgrade a pinned TLS device to plaintext HTTP.
+                return Err(err);
+            }
+        }
+    }
+
+    // 2. Plain HTTP fallback ONLY for unpinned legacy v0.1.2 / loopback mock servers.
+    let mut stream = connect_tcp(addr).await?;
+    let (status, resp_body) =
+        exchange_http11(&mut stream, addr, method, path, extra_headers, body).await?;
+    Ok((status, resp_body, None))
+}
+
+async fn http_json_over_tls(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+    pinned_cert_sha256: Option<&str>,
+) -> Result<(u16, String, Option<String>), CompanionError> {
+    let tcp = connect_tcp(addr).await?;
+    let (connector, observed) = build_tls_connector(pinned_cert_sha256)?;
+    let server_name = ServerName::try_from("papz-mobile-companion".to_string())
+        .map_err(|e| CompanionError::Protocol(e.to_string()))?;
+
+    let mut tls_stream = timeout(Duration::from_secs(3), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| CompanionError::Network {
+            addr: addr.to_string(),
+            detail: "TLS handshake timed out".to_string(),
+        })?
+        .map_err(|e| {
+            if pinned_cert_sha256.is_some() {
+                CompanionError::TlsPinMismatch {
+                    addr: addr.to_string(),
+                    detail: e.to_string(),
+                }
+            } else {
+                CompanionError::Network {
+                    addr: addr.to_string(),
+                    detail: format!("TLS handshake failed: {e}"),
+                }
+            }
+        })?;
+
+    let (status, resp_body) =
+        exchange_http11(&mut tls_stream, addr, method, path, extra_headers, body).await?;
+    let fp = observed.lock().ok().and_then(|g| g.clone());
+    Ok((status, resp_body, fp))
+}
+
+async fn connect_tcp(addr: SocketAddr) -> Result<TcpStream, CompanionError> {
+    timeout(Duration::from_secs(3), TcpStream::connect(addr))
         .await
         .map_err(|_| CompanionError::Network {
             addr: addr.to_string(),
@@ -257,8 +462,20 @@ async fn http_json_request(
         .map_err(|e| CompanionError::Network {
             addr: addr.to_string(),
             detail: e.to_string(),
-        })?;
+        })
+}
 
+async fn exchange_http11<S>(
+    stream: &mut S,
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<(u16, String), CompanionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nUser-Agent: papz-mobile/{}\r\n",
         env!("CARGO_PKG_VERSION")
@@ -283,6 +500,7 @@ async fn http_json_request(
             addr: addr.to_string(),
             detail: e.to_string(),
         })?;
+    let _ = timeout(Duration::from_secs(1), stream.flush()).await;
 
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
@@ -296,6 +514,10 @@ async fn http_json_request(
                 }
             }
             Ok(Err(e)) => {
+                // Some TLS servers close TCP without TLS close_notify after sending Content-Length.
+                if !raw.is_empty() && e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
                 return Err(CompanionError::Network {
                     addr: addr.to_string(),
                     detail: e.to_string(),
@@ -343,34 +565,34 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
 
         let server = tokio::spawn(async move {
-            // 1. Handle POST /api/pair/redeem
-            if let Ok((mut s, _)) = listener.accept().await {
+            // Note: client probes TLS first (fails cleanly on plain TCP mock), then sends plain HTTP.
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
                 let mut buf = [0u8; 2048];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(req.contains("POST /api/pair/redeem"));
-                assert!(req.contains("654321"));
-                let body = r#"{"device_id":"mob-test01","device_name":"Pixel Test","platform":"android","client_token":"tok_abc123","adb_connect_port":41234,"allowed_cidrs":["127.0.0.1/32"],"paused":false}"#;
-                let resp = format!(
-                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-            }
-            // 2. Handle GET /api/status
-            if let Ok((mut s, _)) = listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let n = s.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(req.contains("Bearer tok_abc123"));
-                let body = r#"{"device_id":"mob-test01","device_name":"Pixel Test","platform":"android","version":"0.1.2","paused":false,"adb_connect_port":42999,"allowed_cidrs":["127.0.0.1/32"],"wifi_ip":"127.0.0.1"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
+                if req.starts_with("POST /api/pair/redeem") {
+                    assert!(req.contains("654321"));
+                    let body = r#"{"device_id":"mob-test01","device_name":"Pixel Test","platform":"android","client_token":"tok_abc123","adb_connect_port":41234,"allowed_cidrs":["127.0.0.1/32"],"paused":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if req.starts_with("GET /api/status") {
+                    assert!(req.contains("Bearer tok_abc123"));
+                    let body = r#"{"device_id":"mob-test01","device_name":"Pixel Test","platform":"android","version":"0.1.3","paused":false,"adb_connect_port":42999,"allowed_cidrs":["127.0.0.1/32"],"wifi_ip":"127.0.0.1"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    break;
+                }
             }
         });
 
