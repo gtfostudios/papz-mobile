@@ -6,7 +6,12 @@
 use crate::session::MobileSession;
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
+use gtfo_net::CidrSet;
 use papz_mobile_core::SwipeDirection;
+use papz_mobile_proto::{
+    default_paired_store_path, discover_devices, DiscoverOptions, PairedDeviceStore,
+    COMPANION_DEFAULT_PORT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -254,6 +259,15 @@ fn list_tools(mode: McpMode) -> Vec<Value> {
 fn standard_tool_defs() -> Vec<Value> {
     vec![
         tool_def("mobile_devices", "List connected USB, Wireless ADB, and Emulator mobile devices.", json!({ "type": "object", "properties": {} })),
+        tool_def("mobile_discover", "Auto-discover LAN mobile devices & ports via mDNS, fixed-port 8466/5555 sweep, stickybeak, or single-host --probe-adb.", json!({
+            "type": "object",
+            "properties": {
+                "subnet": { "type": "string", "description": "Optional IPv4 /24 CIDR to sweep (e.g. 192.168.1.0/24)" },
+                "probe_adb": { "type": "string", "description": "Optional single private LAN IP/hostname to probe for randomized Wireless ADB ports" },
+                "connect": { "type": "boolean", "description": "Automatically adb-connect any discovered Wireless ADB endpoints" }
+            }
+        })),
+        tool_def("mobile_paired_devices", "List paired companion devices from the local paired_devices.toml ledger.", json!({ "type": "object", "properties": {} })),
         tool_def("mobile_connect", "Connect or pair a Wireless ADB dev phone (restricted to private LAN CIDRs).", json!({
             "type": "object",
             "required": ["address"],
@@ -795,6 +809,46 @@ async fn dispatch_tool(
                 .await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&info)?)])
         }
+        "mobile_discover" => {
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let opts = DiscoverOptions {
+                subnet: args.get("subnet").and_then(Value::as_str).map(String::from),
+                probe_adb_host: args
+                    .get("probe_adb")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                companion_port: COMPANION_DEFAULT_PORT,
+                ..DiscoverOptions::default()
+            };
+            let report = discover_devices(&opts, &sess.policy, &allowed)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            let auto_connect = args
+                .get("connect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut connected = Vec::new();
+            if auto_connect {
+                for ep in &report.endpoints {
+                    if let Some(adb_port) = ep.adb_connect_port {
+                        let target = format!("{}:{}", ep.ip, adb_port);
+                        if let Ok(msg) = sess.connect_wireless(&target).await {
+                            connected.push(json!({ "target": target, "message": msg }));
+                        }
+                    }
+                }
+            }
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "report": report,
+                "auto_connected": connected
+            }))?)])
+        }
+        "mobile_paired_devices" => {
+            let store = PairedDeviceStore::open(default_paired_store_path());
+            let devices = store.list()?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&devices)?)])
+        }
         other => Err(anyhow!("unknown MCP tool: {other}")),
     }
 }
@@ -838,7 +892,7 @@ mod tests {
         )
         .await
         .expect("std tools");
-        assert_eq!(std_list.result.unwrap()["tools"].as_array().unwrap().len(), 22);
+        assert_eq!(std_list.result.unwrap()["tools"].as_array().unwrap().len(), 24);
 
         let code_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,

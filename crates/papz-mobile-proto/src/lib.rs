@@ -1,0 +1,15 @@
+//! `papz-mobile-proto`: 3-tier LAN/port discovery (mDNS + fixed-port/stickybeak + paced single-host
+//! Wireless ADB port probe) and mutual-auth companion pairing protocol (`pair-host` + reverse WS).
+#![forbid(unsafe_code)]
+
+pub mod discover;
+pub mod pairing;
+
+pub use discover::{
+    discover_devices, probe_single_host_adb_ports, DiscoverOptions, DiscoverReport,
+    DiscoveredEndpoint, DiscoverySource, COMPANION_DEFAULT_PORT,
+};
+pub use pairing::{
+    default_paired_store_path, generate_six_digit_code, run_pair_host_server, PairHostOptions,
+    PairSessionInfo, PairedDeviceRecord, PairedDeviceStore, PairingError,
+};

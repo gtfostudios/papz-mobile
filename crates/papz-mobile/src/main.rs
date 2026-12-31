@@ -8,9 +8,14 @@ mod session;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use gtfo_net::CidrSet;
 use mcp::{run_stdio_server, McpMode};
 use papz_mobile_core::{MobileConfig, SwipeDirection};
 use papz_mobile_media::{inspect_lmirec, run_watch_server, WatchOptions};
+use papz_mobile_proto::{
+    default_paired_store_path, discover_devices, run_pair_host_server, DiscoverOptions,
+    PairHostOptions, PairedDeviceStore, COMPANION_DEFAULT_PORT,
+};
 use serde_json::json;
 use session::MobileSession;
 use std::path::PathBuf;
@@ -67,6 +72,57 @@ enum Commands {
     Doctor,
     /// List connected USB, Wireless ADB, and Emulator devices
     Devices,
+    /// Auto-discover LAN phones & ports (mDNS + fixed-port 8466/5555 + stickybeak + opt-in --probe-adb)
+    Discover {
+        /// Optional explicit IPv4 /24 subnet CIDR to sweep (e.g. 192.168.1.0/24)
+        #[arg(long)]
+        subnet: Option<String>,
+        /// Optional single private LAN IP or hostname to probe for randomized Wireless ADB ports
+        #[arg(long)]
+        probe_adb: Option<String>,
+        /// Lower bound for --probe-adb port scan
+        #[arg(long, default_value_t = 30_000)]
+        port_min: u16,
+        /// Upper bound for --probe-adb port scan
+        #[arg(long, default_value_t = 49_151)]
+        port_max: u16,
+        /// Automatically run `adb connect` on discovered Wireless ADB endpoints
+        #[arg(long)]
+        connect: bool,
+        /// Skip mDNS wait
+        #[arg(long)]
+        skip_mdns: bool,
+        /// Skip optional stickybeak LAN inventory lookup
+        #[arg(long)]
+        skip_stickybeak: bool,
+        /// Max rows displayed in --ai mode (emits `> omitted=N` if clipped)
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    /// Start LAN-locked host pairing server (6-digit code + QR URI + companion reverse WebSocket)
+    PairHost {
+        /// Listen bind address (default 0.0.0.0:8466)
+        #[arg(long, default_value = "0.0.0.0:8466")]
+        bind: String,
+        /// Explicit LAN IP to advertise in the pairing URI (auto-detected if omitted)
+        #[arg(long)]
+        advertise_ip: Option<String>,
+        /// Pairing code TTL in seconds (default 300)
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        /// Exit cleanly once a single device finishes pairing
+        #[arg(long)]
+        once: bool,
+    },
+    /// List or revoke paired mobile companion devices
+    PairedDevices {
+        /// Revoke a paired device by device_id
+        #[arg(long)]
+        revoke: Option<String>,
+        /// Max rows displayed in --ai mode
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
     /// Connect to a Wireless ADB dev phone (LAN CIDRs only)
     Connect {
         /// Target LAN host:port (e.g. 192.168.1.50:41889)
@@ -165,7 +221,11 @@ enum Commands {
         level: Option<String>,
     },
     /// Audit screen for <48dp touch targets, unlabeled controls, clipped bounds, and overlaps
-    Audit,
+    Audit {
+        /// Max findings shown in --ai mode (emits `> omitted=N` receipt if clipped)
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+    },
     /// Compare live screen against a baseline PNG using 8x8 SSIM heatmaps
     VisualRegression {
         #[arg(long)]
@@ -629,11 +689,13 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 OutputMode::Ai | OutputMode::Human => print!("{text}"),
             }
         }
-        Commands::Audit => {
+        Commands::Audit { top } => {
             let report = sess.audit(None).await?;
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputMode::Ai => {
+                    let total = report.findings.len();
+                    let shown = total.min(top.max(1));
                     println!(
                         "@papz-mobile cmd=audit dpi={} interactive={} errors={} warnings={}",
                         report.density_dpi,
@@ -641,18 +703,21 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                         report.errors,
                         report.warnings
                     );
-                    println!(
-                        "#findings[{}/{}]\tseverity\trule\tref\tdetail",
-                        report.findings.len(),
-                        report.findings.len()
-                    );
-                    for f in &report.findings {
+                    println!("#findings[{shown}/{total}]\tseverity\trule\tref\tdetail");
+                    for f in report.findings.iter().take(shown) {
                         println!(
                             "{:?}\t{}\t{}\t{}",
                             f.severity,
                             f.rule,
                             f.ref_id,
                             sanitize_field(&f.detail)
+                        );
+                    }
+                    if total > shown {
+                        println!(
+                            "> omitted={} next=\"papz-mobile audit --top {} --ai\"",
+                            total - shown,
+                            total
                         );
                     }
                 }
@@ -906,6 +971,213 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                             e.errors,
                             e.warnings
                         );
+                    }
+                }
+            }
+        }
+        Commands::Discover {
+            subnet,
+            probe_adb,
+            port_min,
+            port_max,
+            connect,
+            skip_mdns,
+            skip_stickybeak,
+            top,
+        } => {
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let opts = DiscoverOptions {
+                subnet,
+                probe_adb_host: probe_adb,
+                adb_port_min: port_min,
+                adb_port_max: port_max,
+                skip_mdns,
+                skip_stickybeak,
+                companion_port: COMPANION_DEFAULT_PORT,
+            };
+            let report = discover_devices(&opts, &sess.policy, &allowed)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let mut auto_connected = Vec::new();
+            if connect {
+                for ep in &report.endpoints {
+                    if let Some(adb_port) = ep.adb_connect_port {
+                        let target = format!("{}:{}", ep.ip, adb_port);
+                        if let Ok(msg) = sess.connect_wireless(&target).await {
+                            auto_connected.push(format!("{target} ({msg})"));
+                        }
+                    }
+                }
+            }
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "report": report,
+                        "auto_connected": auto_connected
+                    }))?
+                ),
+                OutputMode::Ai => {
+                    let total = report.endpoints.len();
+                    let shown = total.min(top.max(1));
+                    println!(
+                        "@papz-mobile cmd=discover elapsed_ms={} found={} stickybeak={} connected={} tiers={}",
+                        report.elapsed_ms,
+                        total,
+                        report.stickybeak_used,
+                        auto_connected.len(),
+                        sanitize_field(&report.tiers_run.join(","))
+                    );
+                    println!("#endpoints[{shown}/{total}]\tip\tport\tsource\tname\tadb_port");
+                    for ep in report.endpoints.iter().take(shown) {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}",
+                            ep.ip,
+                            ep.port,
+                            ep.source.as_str(),
+                            sanitize_field(&ep.device_name),
+                            ep.adb_connect_port
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "-".to_string())
+                        );
+                    }
+                    if total > shown {
+                        println!(
+                            "> omitted={} next=\"papz-mobile discover --top {} --ai\"",
+                            total - shown,
+                            total
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    println!(
+                        "Discovery complete in {} ms (tiers: {}, found {}):",
+                        report.elapsed_ms,
+                        report.tiers_run.join(", "),
+                        report.endpoints.len()
+                    );
+                    for ep in &report.endpoints {
+                        let adb_hint = ep
+                            .adb_connect_port
+                            .map(|p| format!(" [adb:{p}]"))
+                            .unwrap_or_default();
+                        println!(
+                            "  {}:{}  [{}]  {}{}",
+                            ep.ip,
+                            ep.port,
+                            ep.source.as_str(),
+                            ep.device_name,
+                            adb_hint
+                        );
+                    }
+                    for c in &auto_connected {
+                        println!("  auto-connected: {c}");
+                    }
+                }
+            }
+        }
+        Commands::PairHost {
+            bind,
+            advertise_ip,
+            ttl,
+            once,
+        } => {
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let opts = PairHostOptions {
+                bind,
+                advertise_ip,
+                ttl_secs: ttl,
+                once,
+                store_path: default_paired_store_path(),
+                allowed_cidrs: allowed,
+            };
+            run_pair_host_server(opts, |info| match mode {
+                OutputMode::Json => {
+                    if let Ok(s) = serde_json::to_string_pretty(info) {
+                        println!("{s}");
+                    }
+                }
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=pair-host bind={} host={} port={} code={} expires={} uri={}",
+                        info.bind, info.host_ip, info.port, info.code, info.expires_at_unix, info.pair_uri
+                    );
+                }
+                OutputMode::Human => {
+                    println!("papz-mobile pairing host listening on {}", info.bind);
+                    println!("  6-digit code : {}", info.code);
+                    println!("  Pair URI     : {}", info.pair_uri);
+                    println!("  LAN lockdown : enforced via allowed_wireless_cidrs");
+                }
+            })
+            .await?;
+        }
+        Commands::PairedDevices { revoke, top } => {
+            let store = PairedDeviceStore::open(default_paired_store_path());
+            if let Some(id) = revoke {
+                let removed = store.revoke(&id)?;
+                print_simple(
+                    mode,
+                    "paired-devices",
+                    if removed {
+                        "revoked"
+                    } else {
+                        "device_id not found"
+                    },
+                    json!({ "device_id": id, "revoked": removed }),
+                )?;
+                return Ok(());
+            }
+            let devices = store.list()?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&devices)?),
+                OutputMode::Ai => {
+                    let total = devices.len();
+                    let shown = total.min(top.max(1));
+                    println!(
+                        "@papz-mobile cmd=paired-devices total={} store={}",
+                        total,
+                        sanitize_field(&store.path().display().to_string())
+                    );
+                    println!("#paired[{shown}/{total}]\tid\tname\tplatform\tlast_ip\tadb_port\tallowed_cidrs");
+                    for d in devices.iter().take(shown) {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}",
+                            d.device_id,
+                            sanitize_field(&d.device_name),
+                            d.platform,
+                            d.last_ip,
+                            d.adb_connect_port
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            sanitize_field(&d.allowed_cidrs.join(","))
+                        );
+                    }
+                    if total > shown {
+                        println!(
+                            "> omitted={} next=\"papz-mobile paired-devices --top {} --ai\"",
+                            total - shown,
+                            total
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    if devices.is_empty() {
+                        println!("No paired companion devices (run `papz-mobile pair-host`).");
+                    } else {
+                        for d in &devices {
+                            println!(
+                                "  {}  {} ({})  ip={}  adb={:?}  cidrs={}",
+                                d.device_id,
+                                d.device_name,
+                                d.platform,
+                                d.last_ip,
+                                d.adb_connect_port,
+                                d.allowed_cidrs.join(",")
+                            );
+                        }
                     }
                 }
             }
