@@ -3,6 +3,15 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows GTFO SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation approval).
 
+## [0.1.6] - 2026-12-31 (Alpha)
+
+### Changed
+- **Android Companion UI Redesign — Stitch Option B (Security Console) & Dev Target Companion (`versionCode = 5`, `versionName = "0.1.6"`):**
+  - Replaced nested cards and single-column scroll clutter with a modular Tactical M3 Jetpack Compose architecture (`Theme.kt`, `ControllerConsole.kt`, `DevTargetConsole.kt`, `BetaUpdaterSection.kt`, `ApprovalActions.kt`) anchored in deep slate-obsidian (`#0F1418`), 1dp hairline dividers, emerald active/safe states, crimson Kill Switch, and electric cyan approvals (zero brown/yellow accents).
+  - **Controller / Approver Console (Option B):** Tactical header with `Pair` pill + guarded mode-switch button (confirmation dialog before opening `:8466` on a personal phone), top device selector pill dropdown (`● Device ▾` + Refresh/Remove), balanced 2-row telemetry (`Endpoint`, `TLS Pin`, `Wireless ADB`, `Lease Gate`), non-wrapping `Kill Switch` + `Require Lease` buttons, inline `Overview | Firewall (N) | Hosts (N)` segmented pill tabs, a `ModalBottomSheet` for QR/link/code pairing, and a compact flat hairline `Beta Self-Updater` footer.
+  - **Dev Target Companion:** Listening status card (`ACTIVE` pill, `TLS`/`ADB` chips, full-width `Kill Switch`), centered high-contrast white QR pairing frame + large spaced cyan 6-digit code + side-by-side `Copy CLI` / `Copy Link`, and compact `Firewall · N ›` & `Hosts · N ›` bottom-sheet drill-down pills.
+  - Enabled edge-to-edge dark system bars in `MainActivity.kt` so status and navigation bars blend seamlessly with the obsidian surface.
+
 ## [0.1.5] - 2026-12-31 (Alpha)
 
 ### Added

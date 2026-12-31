@@ -3,13 +3,14 @@ package com.gtfostudios.papzmobile
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.gtfostudios.papzmobile.security.AppMode
@@ -17,6 +18,7 @@ import com.gtfostudios.papzmobile.service.CompanionService
 import com.gtfostudios.papzmobile.service.CompanionState
 import com.gtfostudios.papzmobile.ui.CompanionScreen
 import com.gtfostudios.papzmobile.ui.PairDeepLink
+import com.gtfostudios.papzmobile.ui.PapzDarkColorScheme
 import com.gtfostudios.papzmobile.update.AppUpdater
 
 class MainActivity : FragmentActivity() {
@@ -30,6 +32,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+        )
         CompanionState.init(this)
         AppUpdater.pruneCachedApks(this)
         handleIncomingPairIntent(intent)
@@ -45,16 +51,8 @@ class MainActivity : FragmentActivity() {
             }
         }
 
-        val scheme = darkColorScheme(
-            primary = Color(0xFF38BDF8),
-            secondary = Color(0xFF22C55E),
-            background = Color(0xFF0B1120),
-            surface = Color(0xFF111827),
-            surfaceVariant = Color(0xFF1E293B),
-        )
-
         setContent {
-            MaterialTheme(colorScheme = scheme) {
+            MaterialTheme(colorScheme = PapzDarkColorScheme) {
                 CompanionScreen(activity = this)
             }
         }
