@@ -258,7 +258,7 @@ fn standard_tool_defs() -> Vec<Value> {
             "type": "object",
             "required": ["address"],
             "properties": {
-                "address": { "type": "string", "description": "LAN host:port (e.g. 192.168.86.42:41889)" },
+                "address": { "type": "string", "description": "LAN host:port (e.g. 192.168.1.50:41889)" },
                 "pairing_code": { "type": "string", "description": "Optional 6-digit Android Wireless Debugging pairing code" },
                 "disconnect": { "type": "boolean", "description": "Disconnect instead of connecting" }
             }

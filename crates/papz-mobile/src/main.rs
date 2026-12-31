@@ -69,7 +69,7 @@ enum Commands {
     Devices,
     /// Connect to a Wireless ADB dev phone (LAN CIDRs only)
     Connect {
-        /// Target LAN host:port (e.g. 192.168.86.42:41889)
+        /// Target LAN host:port (e.g. 192.168.1.50:41889)
         address: String,
     },
     /// Disconnect a Wireless ADB dev phone
@@ -247,10 +247,13 @@ enum Commands {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let mode = if cli.ai {
-        OutputMode::Ai
-    } else if cli.json {
+    let env_ai = std::env::var("GTFO_OUTPUT")
+        .map(|v| v.eq_ignore_ascii_case("ai"))
+        .unwrap_or(false);
+    let mode = if cli.json {
         OutputMode::Json
+    } else if cli.ai || env_ai {
+        OutputMode::Ai
     } else {
         OutputMode::Human
     };

@@ -47,7 +47,7 @@ impl DeviceLease {
 }
 
 fn lock_file_path(lock_dir: &Path, serial: &str) -> PathBuf {
-    // Sanitize serial (e.g. Wireless ADB `192.168.86.42:5555`) into a safe flat filename.
+    // Sanitize serial (e.g. Wireless ADB `192.168.1.50:5555`) into a safe flat filename.
     let safe: String = serial
         .chars()
         .map(|c| {
@@ -71,12 +71,12 @@ mod tests {
             "papz-mobile-lease-test-{}",
             std::process::id()
         ));
-        let first = DeviceLease::try_acquire(&dir, "192.168.86.42:5555").expect("first lease");
-        assert_eq!(first.serial(), "192.168.86.42:5555");
-        let second = DeviceLease::try_acquire(&dir, "192.168.86.42:5555");
+        let first = DeviceLease::try_acquire(&dir, "192.168.1.50:5555").expect("first lease");
+        assert_eq!(first.serial(), "192.168.1.50:5555");
+        let second = DeviceLease::try_acquire(&dir, "192.168.1.50:5555");
         assert!(matches!(second, Err(LeaseError::Busy { .. })));
         drop(first);
-        let third = DeviceLease::try_acquire(&dir, "192.168.86.42:5555").expect("re-acquired");
+        let third = DeviceLease::try_acquire(&dir, "192.168.1.50:5555").expect("re-acquired");
         drop(third);
         let _ = std::fs::remove_dir_all(&dir);
     }

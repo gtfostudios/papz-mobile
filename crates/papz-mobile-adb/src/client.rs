@@ -747,7 +747,7 @@ mod tests {
     fn parse_devices_long_classifies_usb_wireless_and_emulator() {
         let sample = "\
 R5CW30ABCDE            device usb:1-2 product:panther model:Pixel_7 device:panther transport_id:1
-192.168.86.42:41889    device product:husky model:Pixel_8_Pro device:husky transport_id:2
+192.168.1.50:41889    device product:husky model:Pixel_8_Pro device:husky transport_id:2
 emulator-5554          offline transport_id:3
 ";
         let devs = parse_devices_long(sample);
@@ -789,7 +789,7 @@ emulator-5554          offline transport_id:3
                         sock.write_all(b"OKAY00040029").await.unwrap();
                     }
                     "host:devices-l" => {
-                        let body = "192.168.86.42:5555 device model:Pixel_8 transport_id:7\n";
+                        let body = "192.168.1.50:5555 device model:Pixel_8 transport_id:7\n";
                         let reply = format!("OKAY{:04x}{body}", body.len());
                         sock.write_all(reply.as_bytes()).await.unwrap();
                     }

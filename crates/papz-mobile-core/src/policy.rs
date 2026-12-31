@@ -92,7 +92,7 @@ impl PolicyGuard {
         let (host, port_str) =
             split_host_port(trimmed).ok_or_else(|| PolicyError::WirelessTargetDenied {
                 target: trimmed.to_string(),
-                reason: "expected host:port (e.g. 192.168.86.42:5555)".to_string(),
+                reason: "expected host:port (e.g. 192.168.1.50:5555)".to_string(),
             })?;
         let port: u16 = port_str
             .parse()
@@ -193,15 +193,15 @@ mod tests {
         let guard = PolicyGuard::new(&PolicyConfig::default(), &NetworkConfig::default())
             .expect("guard");
         assert_eq!(
-            guard.validate_wireless_target("192.168.86.42:5555").expect("lan"),
-            "192.168.86.42:5555"
+            guard.validate_wireless_target("192.168.1.50:5555").expect("lan"),
+            "192.168.1.50:5555"
         );
         assert_eq!(
             guard.validate_wireless_target("127.0.0.1:5555").expect("loopback"),
             "127.0.0.1:5555"
         );
         assert!(guard.validate_wireless_target("8.8.8.8:5555").is_err());
-        assert!(guard.validate_wireless_target("192.168.86.42:0").is_err());
+        assert!(guard.validate_wireless_target("192.168.1.50:0").is_err());
     }
 
     #[test]

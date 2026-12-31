@@ -50,7 +50,7 @@ Practical setup instructions for preparing a dedicated Android development phone
 
 ## 3. Recommended: Give the Phone a Static LAN IP & DNS Name
 
-Giving your dev phone a fixed LAN IP (e.g. `192.168.86.6` / `pixel-8a.lan`) prevents DHCP churn from breaking scripts or bookmarks.
+Giving your dev phone a fixed LAN IP (e.g. `192.168.1.50` / `dev-phone.lan`) prevents DHCP churn from breaking scripts or bookmarks.
 
 1. **Find the phone's Wi-Fi MAC address:**
    - Check your DHCP server's active leases, or on the phone open **Settings → Network & internet → Internet → tap your Wi-Fi gear icon → Wi-Fi MAC address**.
@@ -59,12 +59,12 @@ Giving your dev phone a fixed LAN IP (e.g. `192.168.86.6` / `pixel-8a.lan`) prev
    - That randomized MAC stays stable across normal Wi-Fi disconnects/reconnects on the same SSID, **unless** you forget the network, factory reset, or change Wi-Fi **Privacy** to **Use device MAC**.
    - **Best practice for permanent lab phones:** Set Wi-Fi **Privacy → Use device MAC** *before* creating your DHCP reservation, or note that changing Privacy later requires updating the reserved MAC.
 3. **Add a static DHCP reservation + local DNS record** on your DNS/DHCP server (e.g. `bunyip-dns` / router):
-   - Reserve the MAC → your chosen static IP (e.g. `192.168.86.6`).
-   - Add an A/PTR host record (e.g. `192.168.86.6 pixel-8a.lan`).
+   - Reserve the MAC → your chosen static IP (e.g. `192.168.1.50`).
+   - Add an A/PTR host record (e.g. `192.168.1.50 dev-phone.lan`).
 4. **Toggle Wi-Fi off and back on** on the phone to pick up the new static IP (the DHCP server will `DHCPNAK` the old lease and issue the static IP immediately).
 5. **Confirm reachability from your host:**
    ```bash
-   ping -c 1 192.168.86.6
+   ping -c 1 192.168.1.50
    ```
 
 > **Security guardrail:** By default, `papz-mobile` only allows Wireless ADB `pair` and `connect` targets inside RFC-1918 / loopback CIDRs (`127.0.0.0/8`, `::1/128`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Public IPs are rejected automatically.
@@ -82,11 +82,11 @@ Android Wireless Debugging uses **two different ports**:
 2. **CRITICAL:** Keep that popup open on screen! Android closes the temporary pairing port the instant the dialog is dismissed or the screen sleeps, and **generates a brand-new random port** every time you reopen the popup.
 3. Run `papz-mobile pair` with the **pairing** `IP:port` and 6-digit code shown in the popup:
    ```bash
-   papz-mobile pair 192.168.86.6:38651 724236
+   papz-mobile pair 192.168.1.50:38651 724236
    ```
    Expected output:
    ```text
-   Successfully paired to 192.168.86.6:38651 [guid=adb-...]
+   Successfully paired to 192.168.1.50:38651 [guid=adb-...]
    ```
    The popup on the phone closes automatically and your host appears under **Paired devices**.
 
@@ -94,7 +94,7 @@ Android Wireless Debugging uses **two different ports**:
 1. Look at the main **Wireless debugging** screen under **IP address & Port** (or **Device addresses & Port** on newer Android versions) and note the **connection port** (this is *different* from the pairing port!).
 2. Run `papz-mobile connect`:
    ```bash
-   papz-mobile connect 192.168.86.6:45115
+   papz-mobile connect 192.168.1.50:45115
    ```
 3. Verify the live connection:
    ```bash
@@ -104,7 +104,7 @@ Android Wireless Debugging uses **two different ports**:
 
 > **WSL2 Note:** Because WSL2 NAT does not forward LAN mDNS multicast (`224.0.0.251:5353`), `adb mdns services` will be empty inside WSL2 even when the phone is right next to you. Direct TCP `papz-mobile pair <ip>:<pair_port> <code>` and `papz-mobile connect <ip>:<port>` work reliably across WSL2 NAT.
 
-> **When does the connection port change?** Android keeps the main Wireless Debugging port steady while Wireless Debugging stays enabled, but toggling Wireless Debugging off/on or rebooting the phone assigns a new random high port. You do **not** need to re-pair — just re-run `papz-mobile connect 192.168.86.6:<new_port>`.
+> **When does the connection port change?** Android keeps the main Wireless Debugging port steady while Wireless Debugging stays enabled, but toggling Wireless Debugging off/on or rebooting the phone assigns a new random high port. You do **not** need to re-pair — just re-run `papz-mobile connect 192.168.1.50:<new_port>`.
 
 ---
 
@@ -119,7 +119,7 @@ Android Wireless Debugging uses **two different ports**:
    ```bash
    adb tcpip 5555
    # Unplug USB, then:
-   papz-mobile connect 192.168.86.6:5555
+   papz-mobile connect 192.168.1.50:5555
    ```
 
 ---

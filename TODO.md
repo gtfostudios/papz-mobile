@@ -13,7 +13,7 @@
 - [x] Stdio MCP server (18 `mobile_*` tools + opt-in `--mode code` 2-tool batch profile)
 - [x] QA CLI with Human / `--json` / `--ai` (`AGENT_CLI_OUTPUT_STANDARD`) modes + WebView DevTools socket discovery
 
-## Phase 2 — Flutter / Dart VM Service, Video & Compose Dev Superpowers (`v0.2.0`) — Complete
+## Phase 2 — Flutter / Dart VM Service, Video & Compose Dev Superpowers (`v0.1.0` alpha) — Complete
 - [x] `papz-mobile-flutter`: Direct Dart VM Service WebSocket JSON-RPC client over ADB port forwarding
 - [x] `mobile_flutter_tree` (Flutter Widget summary tree with source file/line) and `mobile_flutter_reload` (`reloadSources` + `ext.flutter.reassemble`)
 - [x] Pure-Rust ADB `sync:RECV` file pull + hardware H.264 `.mp4` screen recording (`record-video` / `mobile_record_video`)

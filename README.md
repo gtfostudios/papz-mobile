@@ -4,7 +4,7 @@ A fast, `#![forbid(unsafe_code)]` Rust mobile automation MCP server and QA CLI f
 
 Sister project to [`papz`](../papz) (web) and [`lemmein`](../lemmein) / [`lemmein-mate`](../lemmein-mate) (desktop).
 
-## Highlights (`v0.2.0`)
+## Highlights (`v0.1.0` alpha)
 
 - **Pure-Rust ADB Smart-Socket Wire Client:** Talks directly to `127.0.0.1:5037` over async TCP (USB + Wireless ADB + Emulators) — zero per-action `adb` CLI subprocess spam, pure-Rust `sync:SEND`/`sync:RECV` file transfer, hardware H.264 `.mp4` screen recording, and direct `exec:screencap -p` streaming.
 - **Flutter / Dart VM Service Fast-Path (`papz-mobile-flutter`):** Auto-discovers running Flutter VM Service URIs via `logcat`, forwards the port over ADB, inspects live Flutter Widget trees, and triggers `hot_reload` / `hot_restart` directly from MCP or CLI.
@@ -25,8 +25,8 @@ papz-mobile doctor --ai
 papz-mobile devices --ai
 
 # Pair & connect a Wireless ADB dev phone (LAN CIDRs only)
-papz-mobile pair 192.168.86.42:37123 482910
-papz-mobile connect 192.168.86.42:41889
+papz-mobile pair 192.168.1.50:37123 482910
+papz-mobile connect 192.168.1.50:41889
 
 # Capture semantic snapshot, annotated Set-of-Mark screenshot, or run UI audit
 papz-mobile snap --ai
