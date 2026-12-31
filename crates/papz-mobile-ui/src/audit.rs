@@ -67,8 +67,23 @@ pub fn audit_mobile_ui(snapshot: &UiSnapshot, density_dpi: u32) -> MobileAuditRe
         }
 
         // 2. Unlabeled interactive control (hurts TalkBack / VoiceOver and AI grounding).
+        // Skip leaf switches/checkboxes nested inside a labeled clickable row container
+        // (standard Android Preference / Compose toggleable row semantics).
+        let enclosed_by_labeled_row = node.checkable
+            && !node.clickable
+            && snapshot.nodes.iter().any(|p| {
+                p.depth < node.depth
+                    && p.clickable
+                    && !p.scrollable
+                    && !p.label.is_empty()
+                    && p.bounds.left <= node.bounds.left
+                    && p.bounds.top <= node.bounds.top
+                    && p.bounds.right >= node.bounds.right
+                    && p.bounds.bottom >= node.bounds.bottom
+            });
         if (node.clickable || node.editable || node.checkable)
             && !node.scrollable
+            && !enclosed_by_labeled_row
             && node.label.is_empty()
             && node.content_desc.is_empty()
         {

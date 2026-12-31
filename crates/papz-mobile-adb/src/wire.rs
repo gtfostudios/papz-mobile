@@ -41,6 +41,29 @@ pub enum AdbError {
     HelperFailed(String),
 }
 
+/// Resolves the preferred `adb` binary, prioritizing Android SDK `platform-tools/adb`
+/// over older distro `/usr/bin/adb` packages (which often break Wireless ADB pairing).
+#[must_use]
+pub fn resolve_adb_binary() -> String {
+    let mut candidates = Vec::new();
+    for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(sdk) = std::env::var(env_key) {
+            if !sdk.trim().is_empty() {
+                candidates.push(std::path::PathBuf::from(sdk).join("platform-tools/adb"));
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(std::path::PathBuf::from(home).join("Android/Sdk/platform-tools/adb"));
+    }
+    for path in candidates {
+        if path.is_file() {
+            return path.to_string_lossy().into_owned();
+        }
+    }
+    "adb".to_string()
+}
+
 /// Low-level connection factory for the local ADB smart-socket server.
 #[derive(Debug, Clone)]
 pub struct AdbWire {
@@ -88,7 +111,8 @@ impl AdbWire {
             {
                 // Best-effort bounded start of local ADB server, then retry TCP connect once.
                 let _ = tokio::task::spawn_blocking(|| {
-                    gtfo_os::run_cmd("adb", &["start-server"], None, 10)
+                    let adb_bin = resolve_adb_binary();
+                    gtfo_os::run_cmd(&adb_bin, &["start-server"], None, 10)
                 })
                 .await;
                 match timeout(self.connect_timeout, TcpStream::connect(&addr)).await {

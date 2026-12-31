@@ -120,7 +120,7 @@ fn walk_node(
         let clean_desc = collapse_whitespace(&policy.sanitize_untrusted(raw_desc));
         let short_id = shorten_resource_id(raw_id);
 
-        let (label, content_desc) = if !clean_text.is_empty() {
+        let (mut label, content_desc) = if !clean_text.is_empty() {
             let secondary = if clean_desc.is_empty() || clean_desc == clean_text {
                 String::new()
             } else {
@@ -130,6 +130,12 @@ fn walk_node(
         } else {
             (clean_desc, String::new())
         };
+
+        // Android TalkBack aggregates child TextView labels onto clickable non-scrollable
+        // row containers (e.g. RecyclerView / Material Preference rows).
+        if label.is_empty() && (clickable || checkable) && !scrollable {
+            label = collect_descendant_label(node, policy);
+        }
 
         let role = normalize_android_role(class_name, clickable, editable, checkable, scrollable);
         let meaningful = visible
@@ -203,6 +209,51 @@ pub fn parse_android_bounds(raw: &str) -> Option<Rect> {
 
 fn attr_bool(node: Node<'_, '_>, name: &str) -> bool {
     node.attribute(name) == Some("true")
+}
+
+/// Collects up to 3 visible descendant text/content-desc strings for clickable Android row
+/// containers, mirroring TalkBack's label aggregation while respecting password scrubbing.
+fn collect_descendant_label(container: Node<'_, '_>, policy: &PolicyGuard) -> String {
+    let mut parts = Vec::new();
+    collect_descendant_parts(container, policy, &mut parts, 0);
+    parts.join(" · ")
+}
+
+fn collect_descendant_parts(
+    node: Node<'_, '_>,
+    policy: &PolicyGuard,
+    parts: &mut Vec<String>,
+    depth: u8,
+) {
+    if parts.len() >= 3 || depth > 5 {
+        return;
+    }
+    for child in node.children() {
+        if !child.is_element() || child.tag_name() != "node" {
+            continue;
+        }
+        if child.attribute("visible-to-user") == Some("false") {
+            continue;
+        }
+        let is_pw = attr_bool(child, "password");
+        if is_pw && policy.scrub_passwords {
+            continue;
+        }
+        let raw = child
+            .attribute("text")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| child.attribute("content-desc").filter(|s| !s.trim().is_empty()));
+        if let Some(val) = raw {
+            let clean = collapse_whitespace(&policy.sanitize_untrusted(val.trim()));
+            if !clean.is_empty() && !parts.contains(&clean) {
+                parts.push(clean);
+                if parts.len() >= 3 {
+                    return;
+                }
+            }
+        }
+        collect_descendant_parts(child, policy, parts, depth + 1);
+    }
 }
 
 fn is_editable_class(class_name: &str) -> bool {

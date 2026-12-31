@@ -38,4 +38,4 @@ papz-mobile mcp
 papz-mobile mcp --mode code
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) and [TODO.md](TODO.md) for the full design and roadmap.
+See [SETUP.md](SETUP.md) for step-by-step device onboarding (USB, Wireless ADB, static IP/DNS, WSL2 tips, and troubleshooting), [ARCHITECTURE.md](ARCHITECTURE.md), and [TODO.md](TODO.md) for the full design and roadmap.

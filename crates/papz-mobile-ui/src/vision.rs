@@ -167,15 +167,16 @@ pub fn annotate_set_of_mark(
         fill_rect(&mut rgba, width, height, bx0, by0, bx1, by1, color);
 
         if let Some(ttf) = font {
-            let px_size = (badge_h as f32) * 0.70;
-            let text_x = (bx0 as f32) + (badge_h as f32) * 0.18;
-            let baseline_y = (by0 as f32) + (badge_h as f32) * 0.78;
+            // `gtfo-font::draw_truetype_text` takes top-left `y` and adds font ascender internally.
+            let px_size = (badge_h as f32) * 0.72;
+            let text_x = (bx0 as f32) + (badge_h as f32) * 0.16;
+            let text_y = (by0 as f32) + (badge_h as f32) * 0.14;
             draw_truetype_text(
                 &mut rgba,
                 width,
                 height,
                 text_x,
-                baseline_y,
+                text_y,
                 px_size,
                 &badge_text,
                 [255, 255, 255, 255],

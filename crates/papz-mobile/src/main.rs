@@ -256,17 +256,18 @@ async fn main() {
     };
 
     if let Err(err) = run(cli, mode).await {
+        let full = format!("{err:#}");
         match mode {
             OutputMode::Ai => {
-                let single = sanitize_field(&err.to_string());
+                let single = sanitize_field(&full);
                 eprintln!("!err runtime_error: {single}");
             }
             OutputMode::Json => {
-                let payload = json!({ "error": err.to_string() });
+                let payload = json!({ "error": full });
                 eprintln!("{}", payload);
             }
             OutputMode::Human => {
-                eprintln!("error: {err}");
+                eprintln!("error: {full}");
             }
         }
         std::process::exit(1);

@@ -1,6 +1,6 @@
 //! High-level Android device operations built on `AdbWire` (USB + Wireless ADB + Emulators).
 
-use crate::wire::{AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES};
+use crate::wire::{resolve_adb_binary, AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES};
 use papz_mobile_core::{
     AdbConfig, DeviceDetails, DeviceInfo, DeviceState, MobileKey, Platform, Transport,
 };
@@ -78,6 +78,33 @@ impl AdbClient {
                 "pairing code must be non-empty alphanumeric digits".to_string(),
             ));
         }
+        // 1. Pre-check TCP reachability so closed pairing dialogs yield a clear actionable error
+        //    instead of ADB's cryptic `protocol fault (couldn't read status message): Success`.
+        match tokio::time::timeout(
+            Duration::from_millis(1_500),
+            tokio::net::TcpStream::connect(validated_host_port),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return Err(AdbError::ProtocolFail(format!(
+                    "pairing port {validated_host_port} refused connection — keep Android's 'Pair device with pairing code' dialog open on screen and double-check the port (it changes every time the dialog reopens)"
+                )));
+            }
+            Ok(Err(e)) => {
+                return Err(AdbError::ProtocolFail(format!(
+                    "cannot reach pairing endpoint {validated_host_port}: {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(AdbError::ProtocolFail(format!(
+                    "timed out reaching pairing endpoint {validated_host_port} (check Wi-Fi/LAN reachability)"
+                )));
+            }
+        }
+
+        // 2. Pair via direct `host:pair:<code:host:port>` with SDK `adb pair` fallback.
         let wire_cmd = format!("host:pair:{code}:{validated_host_port}");
         match self.wire.host_query(&wire_cmd).await {
             Ok(reply) if !reply.trim().is_empty() => Ok(reply.trim().to_string()),
@@ -85,7 +112,8 @@ impl AdbClient {
                 let target = validated_host_port.to_string();
                 let code_owned = code.to_string();
                 let res = tokio::task::spawn_blocking(move || {
-                    gtfo_os::run_cmd("adb", &["pair", &target, &code_owned], None, 15)
+                    let adb_bin = resolve_adb_binary();
+                    gtfo_os::run_cmd(&adb_bin, &["pair", &target, &code_owned], None, 15)
                 })
                 .await
                 .map_err(|e| AdbError::HelperFailed(e.to_string()))?
