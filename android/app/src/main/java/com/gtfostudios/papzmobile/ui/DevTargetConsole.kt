@@ -50,7 +50,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import com.gtfostudios.papzmobile.net.CompanionServer
 import com.gtfostudios.papzmobile.security.AppMode
@@ -127,8 +126,8 @@ fun DevTargetConsole(
                 ) {
                     Text(
                         text = "Papz",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
                         color = ZincColors.TextPrimary,
                     )
                     if (com.gtfostudios.papzmobile.BuildConfig.UPDATER_ENABLED) {
@@ -250,7 +249,7 @@ fun DevTargetConsole(
                             containerColor = if (ui.paused) ZincColors.PrimaryBlue else ZincColors.DestructiveRed,
                             contentColor = ZincColors.OnDestructive,
                         ),
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
                     ) {
                         Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
@@ -269,7 +268,7 @@ fun DevTargetConsole(
                             containerColor = ZincColors.PrimaryBlue,
                             contentColor = ZincColors.OnPrimary,
                         ),
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
                     ) {
                         Text("Start Service", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                     }
@@ -314,7 +313,7 @@ fun DevTargetConsole(
                                 containerColor = ZincColors.PrimaryBlue,
                                 contentColor = ZincColors.OnPrimary,
                             ),
-                            modifier = Modifier.weight(1f).height(44.dp),
+                            modifier = Modifier.weight(1f).height(48.dp),
                         ) {
                             Text("Approve ${req.ttlSecs / 60}m", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                         }
@@ -326,7 +325,7 @@ fun DevTargetConsole(
                                 containerColor = ZincColors.ButtonNeutral,
                                 contentColor = ZincColors.TextPrimary,
                             ),
-                            modifier = Modifier.height(44.dp),
+                            modifier = Modifier.height(48.dp),
                         ) {
                             Text("Deny", maxLines = 1, softWrap = false)
                         }
@@ -425,8 +424,8 @@ fun DevTargetConsole(
                             label = {
                                 Text(
                                     text = if (isUsb) "$cidr (USB)" else "$cidr ✕",
+                                    style = MaterialTheme.typography.labelMedium,
                                     fontFamily = ZincCodeFamily,
-                                    fontSize = 12.sp,
                                 )
                             },
                             colors = AssistChipDefaults.assistChipColors(
@@ -510,7 +509,13 @@ fun DevTargetConsole(
                         for (ip in ui.blockedIps) {
                             AssistChip(
                                 onClick = { CompanionState.addAllowedCidr("$ip/32") },
-                                label = { Text("+ Allow $ip", fontFamily = ZincCodeFamily, fontSize = 12.sp) },
+                                label = {
+                                    Text(
+                                        text = "+ Allow $ip",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontFamily = ZincCodeFamily,
+                                    )
+                                },
                             )
                         }
                     }

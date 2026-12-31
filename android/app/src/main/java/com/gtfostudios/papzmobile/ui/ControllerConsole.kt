@@ -70,7 +70,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import com.gtfostudios.papzmobile.BuildConfig
 import com.gtfostudios.papzmobile.net.CompanionServer
@@ -379,7 +378,7 @@ fun ControllerConsole(
                             containerColor = ZincColors.PrimaryBlue,
                             contentColor = ZincColors.OnPrimary,
                         ),
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
                     ) {
                         Text("Generate 6-Digit Pairing Code", maxLines = 1, softWrap = false)
                     }
@@ -593,8 +592,8 @@ private fun ControllerHomeScreen(
                 ) {
                     Text(
                         text = "Papz",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
                         color = ZincColors.TextPrimary,
                     )
                     if (BuildConfig.UPDATER_ENABLED) {
@@ -707,7 +706,7 @@ private fun ControllerHomeScreen(
                                 containerColor = ZincColors.PrimaryBlue,
                                 contentColor = ZincColors.OnPrimary,
                             ),
-                            modifier = Modifier.weight(1f).height(46.dp),
+                            modifier = Modifier.weight(1f).height(48.dp),
                         ) {
                             Text("Approve (Biometric)", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                         }
@@ -727,7 +726,7 @@ private fun ControllerHomeScreen(
                                 containerColor = ZincColors.ButtonNeutral,
                                 contentColor = ZincColors.TextPrimary,
                             ),
-                            modifier = Modifier.height(46.dp),
+                            modifier = Modifier.height(48.dp),
                         ) {
                             Text("Deny", maxLines = 1, softWrap = false, fontWeight = FontWeight.Medium)
                         }
@@ -757,7 +756,7 @@ private fun ControllerHomeScreen(
                                 ZincStatusDot(color = ZincColors.AccentBlue)
                                 Text(
                                     text = "Local test active",
-                                    style = MaterialTheme.typography.titleSmall,
+                                    style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = ZincColors.TextPrimary,
                                 )
@@ -790,7 +789,7 @@ private fun ControllerHomeScreen(
                                     contentColor = ZincColors.OnDestructive,
                                 ),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                                modifier = Modifier.weight(1f).height(46.dp),
+                                modifier = Modifier.weight(1f).height(48.dp),
                             ) {
                                 Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -805,7 +804,7 @@ private fun ControllerHomeScreen(
                                     contentColor = ZincColors.TextPrimary,
                                 ),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                                modifier = Modifier.height(46.dp),
+                                modifier = Modifier.height(48.dp),
                             ) {
                                 Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -820,7 +819,7 @@ private fun ControllerHomeScreen(
                                     contentColor = ZincColors.TextPrimary,
                                 ),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                                modifier = Modifier.height(46.dp),
+                                modifier = Modifier.height(48.dp),
                             ) {
                                 Text("Extend", maxLines = 1, softWrap = false)
                             }
@@ -873,7 +872,7 @@ private fun ControllerHomeScreen(
                             )
                             Text(
                                 text = "Safe for personal phone",
-                                style = MaterialTheme.typography.titleSmall,
+                                style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = ZincColors.TextPrimary,
                             )
@@ -890,7 +889,7 @@ private fun ControllerHomeScreen(
                                 containerColor = ZincColors.PrimaryBlue,
                                 contentColor = ZincColors.OnPrimary,
                             ),
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
                         ) {
                             Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
@@ -992,7 +991,7 @@ private fun ControllerHomeScreen(
                         containerColor = if (isPaused) ZincColors.PrimaryBlue else ZincColors.DestructiveRed,
                         contentColor = ZincColors.OnDestructive,
                     ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
                     modifier = Modifier.weight(1f).height(48.dp),
                 ) {
                     Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1002,7 +1001,6 @@ private fun ControllerHomeScreen(
                         maxLines = 1,
                         softWrap = false,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
                     )
                 }
 
@@ -1026,7 +1024,7 @@ private fun ControllerHomeScreen(
                         containerColor = ZincColors.ButtonNeutral,
                         contentColor = if (leaseRequired) ZincColors.AccentBlue else ZincColors.TextPrimary,
                     ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
                     modifier = Modifier.weight(1f).height(48.dp),
                 ) {
                     Icon(Icons.Outlined.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1036,7 +1034,6 @@ private fun ControllerHomeScreen(
                         maxLines = 1,
                         softWrap = false,
                         fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
                     )
                 }
             }

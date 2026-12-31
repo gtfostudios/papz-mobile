@@ -185,7 +185,7 @@ fun ZincRow(
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium,
                 color = if (destructive) ZincColors.DestructiveText else ZincColors.TextPrimary,
                 maxLines = 1,
@@ -287,7 +287,7 @@ fun ZincToggleRow(
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium,
                 color = ZincColors.TextPrimary,
                 modifier = Modifier.weight(1f),
@@ -312,7 +312,6 @@ fun ZincToggleRow(
                 text = description,
                 style = MaterialTheme.typography.bodySmall,
                 color = ZincColors.TextMuted,
-                lineHeight = 18.sp,
             )
         }
     }
@@ -352,12 +351,18 @@ fun ZincQrPairCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = ZincColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = statusRight,
                     style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
                     fontFamily = ZincSansFamily,
                     color = if (statusHighlight) ZincColors.AccentBlue else ZincColors.TextMuted,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
 
@@ -386,7 +391,7 @@ fun ZincQrPairCard(
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = codeSpaced,
-                        fontSize = 30.sp,
+                        fontSize = 32.sp,
                         letterSpacing = 4.sp,
                         fontFamily = ZincCodeFamily,
                         fontWeight = FontWeight.Bold,
@@ -406,8 +411,8 @@ fun ZincQrPairCard(
                             containerColor = ZincColors.ButtonNeutral,
                             contentColor = ZincColors.TextPrimary,
                         ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                        modifier = Modifier.weight(1f).height(46.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                        modifier = Modifier.weight(1f).height(48.dp),
                     ) {
                         Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -422,8 +427,8 @@ fun ZincQrPairCard(
                             containerColor = ZincColors.PrimaryBlue,
                             contentColor = ZincColors.OnPrimary,
                         ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                        modifier = Modifier.weight(1f).height(46.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                        modifier = Modifier.weight(1f).height(48.dp),
                     ) {
                         Icon(Icons.Outlined.Link, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -433,9 +438,13 @@ fun ZincQrPairCard(
 
                 TextButton(
                     onClick = onCancel,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 ) {
-                    Text("Cancel Code", color = ZincColors.TextMuted, fontSize = 12.sp)
+                    Text(
+                        text = "Cancel Code",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ZincColors.TextMuted,
+                    )
                 }
             } else {
                 Text(

@@ -125,7 +125,7 @@ val ZincSansFamily: FontFamily = zincSansFamily(opticalSizeSp = 16f, roundness =
 private val ZincDisplaySansFamily: FontFamily = zincSansFamily(opticalSizeSp = 40f, roundness = 0f)
 private val ZincHeadlineSansFamily: FontFamily = zincSansFamily(opticalSizeSp = 28f, roundness = 0f)
 private val ZincTitleSansFamily: FontFamily = zincSansFamily(opticalSizeSp = 18f, roundness = 0f)
-private val ZincLabelSansFamily: FontFamily = zincSansFamily(opticalSizeSp = 12f, roundness = 0f)
+private val ZincLabelSansFamily: FontFamily = zincSansFamily(opticalSizeSp = 14f, roundness = 0f)
 
 /**
  * Monospace technical font family (Google Sans Code, MONO=1 across weights 300..800).
@@ -202,14 +202,14 @@ val ZincTypography: Typography = Typography(
     titleMedium = TextStyle(
         fontFamily = ZincTitleSansFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
+        fontSize = 17.sp,
+        lineHeight = 24.sp,
         letterSpacing = (-0.2).sp,
     ),
     titleSmall = TextStyle(
         fontFamily = ZincTitleSansFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 14.sp,
+        fontSize = 15.sp,
         lineHeight = 20.sp,
         letterSpacing = (-0.15).sp,
     ),
@@ -223,36 +223,36 @@ val ZincTypography: Typography = Typography(
     bodyMedium = TextStyle(
         fontFamily = ZincSansFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
+        fontSize = 15.sp,
+        lineHeight = 22.sp,
         letterSpacing = 0.sp,
     ),
     bodySmall = TextStyle(
         fontFamily = ZincSansFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
         letterSpacing = 0.1.sp,
     ),
     labelLarge = TextStyle(
         fontFamily = ZincLabelSansFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
+        fontSize = 15.sp,
         lineHeight = 20.sp,
         letterSpacing = 0.1.sp,
     ),
     labelMedium = TextStyle(
         fontFamily = ZincLabelSansFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.2.sp,
+        fontSize = 14.sp,
+        lineHeight = 19.sp,
+        letterSpacing = 0.15.sp,
     ),
     labelSmall = TextStyle(
         fontFamily = ZincLabelSansFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.25.sp,
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 0.15.sp,
     ),
 )
