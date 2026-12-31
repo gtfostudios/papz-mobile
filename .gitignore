@@ -1,0 +1,10 @@
+/target
+/dist
+*.png
+*.webp
+*.jpg
+*.mp4
+*.lmirec
+*.lock.d
+.DS_Store
+papz-mobile.toml

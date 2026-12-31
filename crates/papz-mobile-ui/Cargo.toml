@@ -1,0 +1,17 @@
+[package]
+name = "papz-mobile-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "yabby-xml semantic accessibility snapshots + diffing, piccy WebP/dHash/SSIM pipeline, gtfo-font Set-of-Mark overlays, and mobile UI audits"
+
+[dependencies]
+gtfo-font.workspace = true
+gtfo-sec.workspace = true
+image.workspace = true
+papz-mobile-core.workspace = true
+piccy.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+yabby-xml.workspace = true

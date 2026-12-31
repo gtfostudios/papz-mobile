@@ -1,0 +1,316 @@
+//! Pure-Rust async ADB smart-socket wire protocol (`127.0.0.1:5037`).
+//!
+//! Reference: Android `platform/packages/modules/adb/OVERVIEW.TXT` & `SERVICES.TXT`.
+//! Framing: 4-hex-digit ASCII length prefix + command bytes -> `OKAY` or `FAIL<4-hex-len><msg>`.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+/// Hard ceiling on single binary ADB payloads such as raw PNG screencaps (32 MiB).
+pub const MAX_BINARY_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+/// Hard ceiling on text shell/XML/logcat responses (8 MiB).
+pub const MAX_TEXT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+/// ADB `sync:SEND` chunk limit (64 KiB per protocol spec).
+const SYNC_CHUNK_MAX: usize = 64 * 1024;
+
+#[derive(Debug, Error)]
+pub enum AdbError {
+    #[error("could not connect to ADB server at {addr}: {source}")]
+    Connect {
+        addr: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("ADB I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ADB command timed out after {timeout_ms} ms")]
+    Timeout { timeout_ms: u64 },
+    #[error("ADB server rejected command: {0}")]
+    ProtocolFail(String),
+    #[error("malformed ADB wire response: {0}")]
+    MalformedResponse(String),
+    #[error("ADB payload exceeded safety cap of {limit} bytes")]
+    PayloadTooLarge { limit: usize },
+    #[error("local file error: {0}")]
+    LocalFile(String),
+    #[error("ADB helper command failed: {0}")]
+    HelperFailed(String),
+}
+
+/// Low-level connection factory for the local ADB smart-socket server.
+#[derive(Debug, Clone)]
+pub struct AdbWire {
+    pub host: String,
+    pub port: u16,
+    pub connect_timeout: Duration,
+    pub command_timeout: Duration,
+    pub auto_start_server: bool,
+}
+
+impl AdbWire {
+    #[must_use]
+    pub fn new(
+        host: impl Into<String>,
+        port: u16,
+        connect_timeout: Duration,
+        command_timeout: Duration,
+        auto_start_server: bool,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            connect_timeout,
+            command_timeout,
+            auto_start_server,
+        }
+    }
+
+    #[must_use]
+    pub fn addr(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    /// Opens a fresh TCP connection to the ADB server (auto-starting local `adb` once if enabled).
+    pub async fn connect_stream(&self) -> Result<TcpStream, AdbError> {
+        let addr = self.addr();
+        match timeout(self.connect_timeout, TcpStream::connect(&addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                Ok(stream)
+            }
+            Ok(Err(err))
+                if self.auto_start_server
+                    && (self.host == "127.0.0.1" || self.host == "localhost") =>
+            {
+                // Best-effort bounded start of local ADB server, then retry TCP connect once.
+                let _ = tokio::task::spawn_blocking(|| {
+                    gtfo_os::run_cmd("adb", &["start-server"], None, 10)
+                })
+                .await;
+                match timeout(self.connect_timeout, TcpStream::connect(&addr)).await {
+                    Ok(Ok(stream)) => {
+                        let _ = stream.set_nodelay(true);
+                        Ok(stream)
+                    }
+                    Ok(Err(e2)) => Err(AdbError::Connect { addr, source: e2 }),
+                    Err(_) => Err(AdbError::Connect { addr, source: err }),
+                }
+            }
+            Ok(Err(source)) => Err(AdbError::Connect { addr, source }),
+            Err(_) => Err(AdbError::Timeout {
+                timeout_ms: self.connect_timeout.as_millis() as u64,
+            }),
+        }
+    }
+
+    /// Sends a `host:*` query that returns a 4-hex-length-prefixed UTF-8 payload.
+    pub async fn host_query(&self, cmd: &str) -> Result<String, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            send_command(&mut stream, cmd).await?;
+            read_status(&mut stream).await?;
+            read_length_prefixed_string(&mut stream, MAX_TEXT_PAYLOAD_BYTES).await
+        })
+        .await
+    }
+
+    /// Sends a `host:*` command that returns only `OKAY` (no trailing length-prefixed payload).
+    pub async fn host_command_ok(&self, cmd: &str) -> Result<(), AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            send_command(&mut stream, cmd).await?;
+            read_status(&mut stream).await
+        })
+        .await
+    }
+
+    /// Opens a transport stream switched to `serial`, sends `service`, and reads raw bytes until EOF.
+    pub async fn device_service_bytes(
+        &self,
+        serial: &str,
+        service: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, service).await?;
+            read_status(&mut stream).await?;
+            read_to_end_capped(&mut stream, max_bytes).await
+        })
+        .await
+    }
+
+    /// Opens a transport stream switched to `serial`, runs `service`, and decodes UTF-8 output.
+    pub async fn device_service_string(
+        &self,
+        serial: &str,
+        service: &str,
+    ) -> Result<String, AdbError> {
+        let bytes = self
+            .device_service_bytes(serial, service, MAX_TEXT_PAYLOAD_BYTES)
+            .await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Pushes a local file to `remote_path` on the device using the native ADB `sync:SEND` protocol.
+    pub async fn sync_push_file(
+        &self,
+        serial: &str,
+        local_path: &Path,
+        remote_path: &str,
+        mode: u32,
+    ) -> Result<u64, AdbError> {
+        // 1. Validate local file metadata before opening the ADB transport.
+        let data = tokio::fs::read(local_path)
+            .await
+            .map_err(|e| AdbError::LocalFile(format!("{}: {e}", local_path.display())))?;
+        let total = data.len() as u64;
+        let mtime = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+
+        let mut stream = self.connect_stream().await?;
+        // Allow extra time for large APK pushes (up to 4x normal command timeout).
+        let push_timeout = self.command_timeout.saturating_mul(4);
+        timeout(push_timeout, async {
+            // 2. Switch transport to target device and enter `sync:` mode.
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, "sync:").await?;
+            read_status(&mut stream).await?;
+
+            // 3. Emit SEND header: `SEND` + u32_le(len) + `<remote_path>,<mode_decimal>`.
+            let spec = format!("{remote_path},{mode}");
+            let spec_bytes = spec.as_bytes();
+            let mut header = Vec::with_capacity(8 + spec_bytes.len());
+            header.extend_from_slice(b"SEND");
+            header.extend_from_slice(&(spec_bytes.len() as u32).to_le_bytes());
+            header.extend_from_slice(spec_bytes);
+            stream.write_all(&header).await?;
+
+            // 4. Stream file in <=64 KiB `DATA` chunks.
+            for chunk in data.chunks(SYNC_CHUNK_MAX) {
+                stream.write_all(b"DATA").await?;
+                stream
+                    .write_all(&(chunk.len() as u32).to_le_bytes())
+                    .await?;
+                stream.write_all(chunk).await?;
+            }
+
+            // 5. Finalize with `DONE` + mtime and verify `OKAY`.
+            stream.write_all(b"DONE").await?;
+            stream.write_all(&mtime.to_le_bytes()).await?;
+            stream.flush().await?;
+
+            let mut resp = [0u8; 4];
+            stream.read_exact(&mut resp).await?;
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await?;
+            let msg_len = u32::from_le_bytes(len_buf) as usize;
+            if &resp == b"OKAY" {
+                Ok(total)
+            } else if &resp == b"FAIL" {
+                let capped = msg_len.min(4096);
+                let mut err_buf = vec![0u8; capped];
+                stream.read_exact(&mut err_buf).await?;
+                Err(AdbError::ProtocolFail(
+                    String::from_utf8_lossy(&err_buf).into_owned(),
+                ))
+            } else {
+                Err(AdbError::MalformedResponse(format!(
+                    "unexpected sync reply: {:?}",
+                    String::from_utf8_lossy(&resp)
+                )))
+            }
+        })
+        .await
+        .map_err(|_| AdbError::Timeout {
+            timeout_ms: push_timeout.as_millis() as u64,
+        })?
+    }
+
+    async fn with_timeout<F, T>(&self, fut: F) -> Result<T, AdbError>
+    where
+        F: std::future::Future<Output = Result<T, AdbError>>,
+    {
+        timeout(self.command_timeout, fut)
+            .await
+            .map_err(|_| AdbError::Timeout {
+                timeout_ms: self.command_timeout.as_millis() as u64,
+            })?
+    }
+}
+
+async fn select_transport(stream: &mut TcpStream, serial: &str) -> Result<(), AdbError> {
+    let cmd = format!("host:transport:{serial}");
+    send_command(stream, &cmd).await?;
+    read_status(stream).await
+}
+
+async fn send_command(stream: &mut TcpStream, cmd: &str) -> Result<(), AdbError> {
+    let len = cmd.len();
+    if len > 0xFFFF {
+        return Err(AdbError::MalformedResponse(
+            "ADB command exceeds 65535-byte smart-socket frame limit".to_string(),
+        ));
+    }
+    let framed = format!("{len:04x}{cmd}");
+    stream.write_all(framed.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_status(stream: &mut TcpStream) -> Result<(), AdbError> {
+    let mut status = [0u8; 4];
+    stream.read_exact(&mut status).await?;
+    match &status {
+        b"OKAY" => Ok(()),
+        b"FAIL" => {
+            let msg = read_length_prefixed_string(stream, 16 * 1024).await?;
+            Err(AdbError::ProtocolFail(msg))
+        }
+        other => Err(AdbError::MalformedResponse(format!(
+            "expected OKAY/FAIL, got {:?}",
+            String::from_utf8_lossy(other)
+        ))),
+    }
+}
+
+async fn read_length_prefixed_string(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+) -> Result<String, AdbError> {
+    let mut len_hex = [0u8; 4];
+    stream.read_exact(&mut len_hex).await?;
+    let hex_str = std::str::from_utf8(&len_hex)
+        .map_err(|_| AdbError::MalformedResponse("non-UTF8 hex length".to_string()))?;
+    let len = usize::from_str_radix(hex_str, 16)
+        .map_err(|_| AdbError::MalformedResponse(format!("invalid hex length: {hex_str:?}")))?;
+    if len > max_bytes {
+        return Err(AdbError::PayloadTooLarge { limit: max_bytes });
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await?;
+    Ok(String::from_utf8_lossy(&payload).into_owned())
+}
+
+async fn read_to_end_capped(stream: &mut TcpStream, max_bytes: usize) -> Result<Vec<u8>, AdbError> {
+    let mut out = Vec::with_capacity(4096);
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > max_bytes {
+            return Err(AdbError::PayloadTooLarge { limit: max_bytes });
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}

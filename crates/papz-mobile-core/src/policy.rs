@@ -1,0 +1,239 @@
+//! Dev-phone safety policy: Read-Only lock, LAN-only Wireless ADB CIDR guard,
+//! package allowlist matching, and untrusted text/logcat secret scrubbing.
+
+use crate::config::{NetworkConfig, PolicyConfig};
+use gtfo_net::{normalize_ip, parse_ip, CidrSet};
+use gtfo_sec::{redact_secrets, scrub_untrusted_text};
+use std::net::{IpAddr, ToSocketAddrs};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PolicyError {
+    #[error("mutating action '{action}' blocked: papz-mobile is in read-only mode")]
+    ReadOnly { action: String },
+    #[error("mutating action '{action}' blocked: foreground package '{package}' is not in policy.allowed_packages")]
+    PackageNotAllowed { action: String, package: String },
+    #[error("mutating action '{action}' blocked: could not verify foreground package while enforce_package_allowlist is enabled")]
+    UnknownForegroundPackage { action: String },
+    #[error("wireless target '{target}' rejected: {reason}")]
+    WirelessTargetDenied { target: String, reason: String },
+}
+
+/// Runtime policy enforcer constructed from `MobileConfig`.
+#[derive(Debug, Clone)]
+pub struct PolicyGuard {
+    pub read_only: bool,
+    pub enforce_package_allowlist: bool,
+    pub allowed_packages: Vec<String>,
+    pub scrub_passwords: bool,
+    pub redact_secrets: bool,
+    wireless_cidrs: CidrSet,
+}
+
+impl PolicyGuard {
+    pub fn new(policy: &PolicyConfig, network: &NetworkConfig) -> Result<Self, PolicyError> {
+        let wireless_cidrs = CidrSet::from_entries(&network.allowed_wireless_cidrs).map_err(
+            |reason| PolicyError::WirelessTargetDenied {
+                target: "network.allowed_wireless_cidrs".to_string(),
+                reason,
+            },
+        )?;
+        Ok(Self {
+            read_only: policy.read_only,
+            enforce_package_allowlist: policy.enforce_package_allowlist,
+            allowed_packages: policy.allowed_packages.clone(),
+            scrub_passwords: policy.scrub_passwords,
+            redact_secrets: policy.redact_secrets,
+            wireless_cidrs,
+        })
+    }
+
+    /// Checks whether a mutating device action is allowed under Read-Only and package policy.
+    pub fn check_mutation(
+        &self,
+        action: &str,
+        foreground_package: Option<&str>,
+    ) -> Result<(), PolicyError> {
+        if self.read_only {
+            return Err(PolicyError::ReadOnly {
+                action: action.to_string(),
+            });
+        }
+        if self.enforce_package_allowlist {
+            let pkg = foreground_package.ok_or_else(|| PolicyError::UnknownForegroundPackage {
+                action: action.to_string(),
+            })?;
+            if !self.is_package_allowed(pkg) {
+                return Err(PolicyError::PackageNotAllowed {
+                    action: action.to_string(),
+                    package: pkg.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Matches a package name against simple glob patterns (`com.gtfostudios.*`, exact match, or `*`).
+    #[must_use]
+    pub fn is_package_allowed(&self, package: &str) -> bool {
+        let pkg = package.trim();
+        if pkg.is_empty() {
+            return false;
+        }
+        self.allowed_packages
+            .iter()
+            .any(|pattern| wildcard_match(pattern.trim(), pkg))
+    }
+
+    /// Validates a Wireless ADB `host:port` endpoint against the configured LAN/loopback `CidrSet`.
+    /// Prevents accidentally pairing or connecting to public internet addresses.
+    pub fn validate_wireless_target(&self, host_port: &str) -> Result<String, PolicyError> {
+        let trimmed = host_port.trim();
+        let (host, port_str) =
+            split_host_port(trimmed).ok_or_else(|| PolicyError::WirelessTargetDenied {
+                target: trimmed.to_string(),
+                reason: "expected host:port (e.g. 192.168.86.42:5555)".to_string(),
+            })?;
+        let port: u16 = port_str
+            .parse()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| PolicyError::WirelessTargetDenied {
+                target: trimmed.to_string(),
+                reason: "invalid TCP port (must be 1..=65535)".to_string(),
+            })?;
+
+        // Fast-path direct IP literals, otherwise resolve and verify EVERY resolved IP is in CidrSet.
+        if let Some(ip) = parse_ip(host) {
+            self.check_ip_allowed(trimmed, ip)?;
+            return Ok(format_host_port(ip, port));
+        }
+
+        let resolved: Vec<IpAddr> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| PolicyError::WirelessTargetDenied {
+                target: trimmed.to_string(),
+                reason: format!("DNS resolution failed: {e}"),
+            })?
+            .map(|sa| normalize_ip(sa.ip()))
+            .collect();
+
+        if resolved.is_empty() {
+            return Err(PolicyError::WirelessTargetDenied {
+                target: trimmed.to_string(),
+                reason: "hostname resolved to zero addresses".to_string(),
+            });
+        }
+        for ip in &resolved {
+            self.check_ip_allowed(trimmed, *ip)?;
+        }
+        // Pin to the first verified IP so ADB never re-resolves to a different address (TOCTOU guard).
+        Ok(format_host_port(resolved[0], port))
+    }
+
+    fn check_ip_allowed(&self, target: &str, ip: IpAddr) -> Result<(), PolicyError> {
+        let norm = normalize_ip(ip);
+        if !self.wireless_cidrs.contains(norm) {
+            return Err(PolicyError::WirelessTargetDenied {
+                target: target.to_string(),
+                reason: format!("IP {norm} is outside allowed_wireless_cidrs"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Scrubs Trojan-Source bidi/zero-width/tag characters and optionally redacts secrets.
+    #[must_use]
+    pub fn sanitize_untrusted(&self, raw: &str) -> String {
+        let scrubbed = scrub_untrusted_text(raw, raw.len().max(1));
+        if self.redact_secrets {
+            redact_secrets(&scrubbed)
+        } else {
+            scrubbed
+        }
+    }
+}
+
+fn split_host_port(s: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, after) = rest.split_once("]:")?;
+        Some((host, after))
+    } else {
+        let (host, port) = s.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        Some((host, port))
+    }
+}
+
+fn format_host_port(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return text.starts_with(prefix);
+    }
+    pattern == text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wireless_cidr_guard_allows_lan_and_blocks_public_ips() {
+        let guard = PolicyGuard::new(&PolicyConfig::default(), &NetworkConfig::default())
+            .expect("guard");
+        assert_eq!(
+            guard.validate_wireless_target("192.168.86.42:5555").expect("lan"),
+            "192.168.86.42:5555"
+        );
+        assert_eq!(
+            guard.validate_wireless_target("127.0.0.1:5555").expect("loopback"),
+            "127.0.0.1:5555"
+        );
+        assert!(guard.validate_wireless_target("8.8.8.8:5555").is_err());
+        assert!(guard.validate_wireless_target("192.168.86.42:0").is_err());
+    }
+
+    #[test]
+    fn read_only_and_package_allowlist_enforce_mutations() {
+        let mut policy = PolicyConfig {
+            enforce_package_allowlist: true,
+            ..PolicyConfig::default()
+        };
+        let guard = PolicyGuard::new(&policy, &NetworkConfig::default()).expect("guard");
+
+        guard
+            .check_mutation("tap", Some("com.gtfostudios.radio"))
+            .expect("allowed prefix");
+        assert!(guard
+            .check_mutation("tap", Some("com.android.vending"))
+            .is_err());
+        assert!(guard.check_mutation("tap", None).is_err());
+
+        policy.read_only = true;
+        let ro_guard = PolicyGuard::new(&policy, &NetworkConfig::default()).expect("ro guard");
+        assert!(ro_guard
+            .check_mutation("tap", Some("com.gtfostudios.radio"))
+            .is_err());
+    }
+
+    #[test]
+    fn sanitize_untrusted_strips_bidi_and_redacts_tokens() {
+        let guard = PolicyGuard::new(&PolicyConfig::default(), &NetworkConfig::default())
+            .expect("guard");
+        let dirty = "hello\u{202E}world Authorization: Bearer supersecrettoken123456";
+        let clean = guard.sanitize_untrusted(dirty);
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains("supersecrettoken123456"));
+    }
+}

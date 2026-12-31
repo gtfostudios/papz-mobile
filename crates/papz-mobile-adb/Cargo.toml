@@ -1,0 +1,14 @@
+[package]
+name = "papz-mobile-adb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-Rust async ADB smart-socket wire protocol client (USB, Wireless ADB, Emulators) for papz-mobile"
+
+[dependencies]
+gtfo-os.workspace = true
+gtfo-sec.workspace = true
+papz-mobile-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

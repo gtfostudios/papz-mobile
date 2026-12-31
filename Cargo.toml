@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/papz-mobile-core",
+    "crates/papz-mobile-adb",
+    "crates/papz-mobile-ui",
+    "crates/papz-mobile",
+]
+default-members = ["crates/papz-mobile"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+publish = false
+
+[workspace.dependencies]
+# GTFO Studios reusable crates (Tier-1 Public + Tier-2 Private)
+gtfo-config = { path = "../gtfo-config" }
+gtfo-font = { path = "../gtfo-font" }
+gtfo-net = { path = "../gtfo-services/crates/gtfo-net", default-features = false, features = ["cidr", "ssrf"] }
+gtfo-os = { path = "../gtfo-services/crates/gtfo-os", default-features = false, features = ["cmd", "lock"] }
+gtfo-sec = { path = "../gtfo-services/crates/gtfo-sec", default-features = false, features = ["ct", "path", "fs", "redact", "hash"] }
+piccy = { path = "../piccy", default-features = false }
+yabby-xml = { path = "../yabby-xml", default-features = false, features = ["dom"] }
+
+# Core Rust dependencies
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal", "fs"] }
+toml = "0.8"
+
+# Workspace crates
+papz-mobile-core = { path = "crates/papz-mobile-core" }
+papz-mobile-adb = { path = "crates/papz-mobile-adb" }
+papz-mobile-ui = { path = "crates/papz-mobile-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

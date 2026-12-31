@@ -1,0 +1,546 @@
+//! Stateful mobile automation session shared by both the MCP server and the QA CLI.
+//!
+//! Manages device selection, exclusive RAII `flock` leases, PolicyGuard checks, previous
+//! `UiSnapshot` state (for `diff: true` and `tap(ref_id)`), and `dHash` settle waits.
+
+use anyhow::{anyhow, bail, Context, Result};
+use gtfo_sec::{atomic_write_file, ensure_confined_output_path};
+use papz_mobile_adb::{AdbClient, AndroidDevice};
+use papz_mobile_core::{
+    DeviceDetails, DeviceInfo, DeviceLease, DeviceState, MobileConfig, MobileKey, PolicyGuard,
+    SwipeDirection, UiSnapshot,
+};
+use papz_mobile_ui::{
+    annotate_set_of_mark, audit_mobile_ui, compare_visual_regression, compute_dhash,
+    dhash_distance, encode_for_agent, format_snapshot, format_snapshot_diff, parse_android_ui_xml,
+    AnnotatedScreen, EncodedImage, MobileAuditReport, ParseUiOptions,
+};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub struct MobileSession {
+    pub config: MobileConfig,
+    pub policy: PolicyGuard,
+    pub adb: AdbClient,
+    active_serial: Option<String>,
+    active_lease: Option<DeviceLease>,
+    last_snapshot: Option<UiSnapshot>,
+    last_density_dpi: Option<u32>,
+}
+
+impl MobileSession {
+    pub fn new(config: MobileConfig, preferred_serial: Option<String>) -> Result<Self> {
+        let policy = PolicyGuard::new(&config.policy, &config.network)
+            .context("invalid security/network policy")?;
+        let adb = AdbClient::from_config(&config.adb);
+        Ok(Self {
+            config,
+            policy,
+            adb,
+            active_serial: preferred_serial,
+            active_lease: None,
+            last_snapshot: None,
+            last_density_dpi: None,
+        })
+    }
+
+    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
+        self.adb
+            .list_devices()
+            .await
+            .context("failed to query ADB device list")
+    }
+
+    /// Selects a device serial (or auto-selects when exactly one online device is attached)
+    /// and acquires its exclusive advisory `flock` lease.
+    pub async fn select_device(&mut self, serial: Option<&str>) -> Result<DeviceInfo> {
+        let devices = self.list_devices().await?;
+        let chosen = if let Some(target) = serial.or(self.active_serial.as_deref()) {
+            devices
+                .into_iter()
+                .find(|d| d.serial == target)
+                .ok_or_else(|| anyhow!("device '{target}' not found in ADB device list"))?
+        } else {
+            let online: Vec<DeviceInfo> = devices
+                .into_iter()
+                .filter(|d| d.state == DeviceState::Online)
+                .collect();
+            match online.len() {
+                0 => bail!(
+                    "no online Android devices connected (connect USB or run `papz-mobile connect <lan-ip>:<port>`)"
+                ),
+                1 => online.into_iter().next().expect("checked len == 1"),
+                n => {
+                    let list = online
+                        .iter()
+                        .map(|d| d.serial.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    bail!("{n} online devices connected ({list}); specify --serial / serial")
+                }
+            }
+        };
+
+        if chosen.state != DeviceState::Online {
+            bail!(
+                "device '{}' is in state '{}' (unlock phone and approve USB/Wireless debugging)",
+                chosen.serial,
+                chosen.state
+            );
+        }
+
+        // Acquire exclusive lease only when switching to a different serial.
+        if self.active_lease.as_ref().map(|l| l.serial()) != Some(chosen.serial.as_str()) {
+            self.active_lease = None;
+            let lock_dir = self.config.resolved_lock_dir();
+            let lease = DeviceLease::try_acquire(&lock_dir, &chosen.serial)?;
+            self.active_lease = Some(lease);
+            self.last_snapshot = None;
+            self.last_density_dpi = None;
+        }
+        self.active_serial = Some(chosen.serial.clone());
+        Ok(chosen)
+    }
+
+    pub async fn active_device(&mut self, serial_override: Option<&str>) -> Result<AndroidDevice> {
+        if let Some(s) = serial_override {
+            self.select_device(Some(s)).await?;
+        } else if self.active_lease.is_none() {
+            self.select_device(None).await?;
+        }
+        let serial = self
+            .active_serial
+            .as_deref()
+            .ok_or_else(|| anyhow!("no active device selected"))?;
+        Ok(self.adb.device(serial))
+    }
+
+    /// Validates a LAN target and connects Wireless ADB.
+    pub async fn connect_wireless(&self, host_port: &str) -> Result<String> {
+        let verified = self.policy.validate_wireless_target(host_port)?;
+        self.adb
+            .connect_wireless(&verified)
+            .await
+            .context("wireless ADB connect failed")
+    }
+
+    /// Validates a LAN target and pairs Android 11+ Wireless Debugging.
+    pub async fn pair_wireless(&self, host_port: &str, code: &str) -> Result<String> {
+        let verified = self.policy.validate_wireless_target(host_port)?;
+        self.adb
+            .pair_wireless(&verified, code)
+            .await
+            .context("wireless ADB pair failed")
+    }
+
+    pub async fn disconnect_wireless(&self, host_port: &str) -> Result<String> {
+        self.adb
+            .disconnect_wireless(host_port)
+            .await
+            .context("wireless ADB disconnect failed")
+    }
+
+    pub async fn probe_details(&mut self, serial_override: Option<&str>) -> Result<DeviceDetails> {
+        let info = self.select_device(serial_override).await?;
+        let dev = self.adb.device(&info.serial);
+        let details = dev.probe_details(info).await?;
+        if let Some(dpi) = details.density_dpi {
+            self.last_density_dpi = Some(dpi);
+        }
+        Ok(details)
+    }
+
+    /// Enforces Read-Only and optional Foreground Package Allowlist before mutating actions.
+    async fn enforce_mutation_policy(&mut self, action: &str, dev: &AndroidDevice) -> Result<()> {
+        let fg = if self.policy.enforce_package_allowlist {
+            dev.foreground_app()
+                .await
+                .ok()
+                .flatten()
+                .map(|(pkg, _)| pkg)
+        } else {
+            None
+        };
+        self.policy
+            .check_mutation(action, fg.as_deref())
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Captures a semantic UI snapshot (parsed via `yabby-xml`) and returns `(snapshot, formatted)`.
+    pub async fn snapshot(
+        &mut self,
+        serial_override: Option<&str>,
+        diff: bool,
+        include_all: bool,
+        max_chars: Option<usize>,
+    ) -> Result<(UiSnapshot, String)> {
+        let dev = self.active_device(serial_override).await?;
+        let (sw, sh) = dev.screen_size().await.unwrap_or((0, 0));
+        let xml = dev.dump_ui_xml().await?;
+        let snap = parse_android_ui_xml(
+            &xml,
+            &self.policy,
+            ParseUiOptions {
+                screen_width: sw,
+                screen_height: sh,
+                include_all,
+            },
+        )?;
+
+        let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
+        let formatted = if diff {
+            if let Some(prev) = &self.last_snapshot {
+                format_snapshot_diff(prev, &snap, limit)
+            } else {
+                format_snapshot(&snap, limit)
+            }
+        } else {
+            format_snapshot(&snap, limit)
+        };
+        self.last_snapshot = Some(snap.clone());
+        Ok((snap, formatted))
+    }
+
+    /// Captures a raw PNG screenshot, optionally waiting until `dHash` settles across frames.
+    pub async fn capture_raw_png(
+        &mut self,
+        serial_override: Option<&str>,
+        wait_settle: bool,
+    ) -> Result<Vec<u8>> {
+        let dev = self.active_device(serial_override).await?;
+        if !wait_settle {
+            return dev.screencap_png().await.context("screencap failed");
+        }
+
+        let quiet = Duration::from_millis(self.config.capture.settle_quiet_ms);
+        let deadline = Instant::now() + Duration::from_millis(self.config.capture.settle_timeout_ms);
+        let max_hamming = self.config.capture.settle_max_hamming;
+
+        let mut latest = dev.screencap_png().await.context("screencap failed")?;
+        let mut prev_hash = compute_dhash(&latest).unwrap_or_default();
+        while Instant::now() < deadline {
+            tokio::time::sleep(quiet).await;
+            let next = dev.screencap_png().await.context("screencap failed")?;
+            let next_hash = compute_dhash(&next).unwrap_or_default();
+            let dist = dhash_distance(&prev_hash, &next_hash);
+            latest = next;
+            if dist <= max_hamming {
+                break;
+            }
+            prev_hash = next_hash;
+        }
+        Ok(latest)
+    }
+
+    /// Captures and encodes a screenshot via `piccy`, optionally writing safely to disk.
+    pub async fn screenshot(
+        &mut self,
+        serial_override: Option<&str>,
+        format: Option<&str>,
+        quality: Option<u8>,
+        max_dimension: Option<u32>,
+        wait_settle: bool,
+        save_path: Option<&Path>,
+    ) -> Result<EncodedImage> {
+        let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
+        let fmt = format.unwrap_or(&self.config.capture.default_format);
+        let qual = quality.unwrap_or(self.config.capture.default_quality);
+        let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
+        let encoded = encode_for_agent(&raw_png, fmt, qual, max_dim)?;
+        if let Some(path) = save_path {
+            save_output_bytes(path, &encoded.bytes)?;
+        }
+        Ok(encoded)
+    }
+
+    /// Captures both screenshot and UI hierarchy, drawing Set-of-Mark `[1]..[N]` badges.
+    pub async fn annotate(
+        &mut self,
+        serial_override: Option<&str>,
+        format: Option<&str>,
+        quality: Option<u8>,
+        max_dimension: Option<u32>,
+        max_marks: usize,
+        save_path: Option<&Path>,
+    ) -> Result<(UiSnapshot, AnnotatedScreen)> {
+        let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
+        let raw_png = self.capture_raw_png(serial_override, false).await?;
+        let fmt = format.unwrap_or(&self.config.capture.default_format);
+        let qual = quality.unwrap_or(self.config.capture.default_quality);
+        let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
+        let annotated = annotate_set_of_mark(&raw_png, &snap.nodes, fmt, qual, max_dim, max_marks)?;
+        if let Some(path) = save_path {
+            save_output_bytes(path, &annotated.image.bytes)?;
+        }
+        Ok((snap, annotated))
+    }
+
+    /// Taps by snapshot ref (`e5` / `5`) OR raw `(x, y)` pixels, optionally as a long-press.
+    pub async fn tap(
+        &mut self,
+        serial_override: Option<&str>,
+        ref_id: Option<&str>,
+        coords: Option<(i32, i32)>,
+        long_press_ms: Option<u32>,
+    ) -> Result<(i32, i32)> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("tap", &dev).await?;
+
+        let (x, y) = if let Some(r) = ref_id {
+            let snap = self.last_snapshot.as_ref().ok_or_else(|| {
+                anyhow!("no cached snapshot; call mobile_snapshot or mobile_annotate before tapping by ref '{r}'")
+            })?;
+            let node = snap
+                .find_ref(r)
+                .ok_or_else(|| anyhow!("ref '{r}' not found in last snapshot"))?;
+            node.bounds.center()
+        } else if let Some((x, y)) = coords {
+            (x, y)
+        } else {
+            bail!("tap requires either ref_id or (x, y) coordinates");
+        };
+
+        if let Some(ms) = long_press_ms {
+            dev.long_press(x, y, ms).await?;
+        } else {
+            dev.tap(x, y).await?;
+        }
+        Ok((x, y))
+    }
+
+    /// Types text into the focused input (optionally tapping `ref_id` first and pressing Enter).
+    pub async fn type_text(
+        &mut self,
+        serial_override: Option<&str>,
+        ref_id: Option<&str>,
+        text: &str,
+        submit: bool,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("type", &dev).await?;
+
+        if let Some(r) = ref_id {
+            let snap = self.last_snapshot.as_ref().ok_or_else(|| {
+                anyhow!("no cached snapshot; call mobile_snapshot before typing into ref '{r}'")
+            })?;
+            let node = snap
+                .find_ref(r)
+                .ok_or_else(|| anyhow!("ref '{r}' not found in last snapshot"))?;
+            let (x, y) = node.bounds.center();
+            dev.tap(x, y).await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        dev.input_text(text).await?;
+        if submit {
+            dev.key_event(MobileKey::Enter).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn swipe(
+        &mut self,
+        serial_override: Option<&str>,
+        direction: Option<SwipeDirection>,
+        coords: Option<(i32, i32, i32, i32)>,
+        duration_ms: u32,
+    ) -> Result<(i32, i32, i32, i32)> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("swipe", &dev).await?;
+
+        let (x1, y1, x2, y2) = if let Some(c) = coords {
+            c
+        } else if let Some(dir) = direction {
+            let (w, h) = dev.screen_size().await.unwrap_or((1080, 2400));
+            dir.endpoints(w, h)
+        } else {
+            bail!("swipe requires either direction (up|down|left|right) or explicit x1,y1,x2,y2");
+        };
+        dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+        Ok((x1, y1, x2, y2))
+    }
+
+    pub async fn press_key(
+        &mut self,
+        serial_override: Option<&str>,
+        key_name: &str,
+    ) -> Result<MobileKey> {
+        let key = MobileKey::parse(key_name)
+            .ok_or_else(|| anyhow!("unknown key '{key_name}' (try back, home, recents, enter, del, power, or numeric keycode)"))?;
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("key", &dev).await?;
+        dev.key_event(key).await?;
+        Ok(key)
+    }
+
+    pub async fn launch(
+        &mut self,
+        serial_override: Option<&str>,
+        package: Option<&str>,
+        activity: Option<&str>,
+        uri: Option<&str>,
+    ) -> Result<String> {
+        let dev = self.active_device(serial_override).await?;
+        if self.policy.read_only {
+            bail!("mutating action 'launch' blocked: papz-mobile is in read-only mode");
+        }
+        if let Some(pkg) = package {
+            if self.policy.enforce_package_allowlist && !self.policy.is_package_allowed(pkg) {
+                bail!("package '{pkg}' is not in policy.allowed_packages");
+            }
+            return Ok(dev.launch_app(pkg, activity).await?.trim().to_string());
+        }
+        if let Some(link) = uri {
+            return Ok(dev.open_uri(link).await?.trim().to_string());
+        }
+        bail!("launch requires either package or uri")
+    }
+
+    pub async fn stop_app(&mut self, serial_override: Option<&str>, package: &str) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        if self.policy.read_only {
+            bail!("mutating action 'stop' blocked: papz-mobile is in read-only mode");
+        }
+        if self.policy.enforce_package_allowlist && !self.policy.is_package_allowed(package) {
+            bail!("package '{package}' is not in policy.allowed_packages");
+        }
+        dev.stop_app(package).await?;
+        Ok(())
+    }
+
+    pub async fn install_apk(
+        &mut self,
+        serial_override: Option<&str>,
+        apk_path: &Path,
+        grant_permissions: bool,
+    ) -> Result<String> {
+        let dev = self.active_device(serial_override).await?;
+        if self.policy.read_only {
+            bail!("mutating action 'install' blocked: papz-mobile is in read-only mode");
+        }
+        let res = dev.install_apk(apk_path, grant_permissions).await?;
+        Ok(res)
+    }
+
+    pub async fn logcat(
+        &mut self,
+        serial_override: Option<&str>,
+        lines: usize,
+        package: Option<&str>,
+        level: Option<&str>,
+    ) -> Result<String> {
+        let dev = self.active_device(serial_override).await?;
+        let raw = dev.logcat(lines, package, level).await?;
+        Ok(self.policy.sanitize_untrusted(&raw))
+    }
+
+    pub async fn audit(&mut self, serial_override: Option<&str>) -> Result<MobileAuditReport> {
+        let dev = self.active_device(serial_override).await?;
+        let dpi = if let Some(cached) = self.last_density_dpi {
+            cached
+        } else {
+            let d = dev.screen_density().await.unwrap_or(420);
+            self.last_density_dpi = Some(d);
+            d
+        };
+        let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
+        Ok(audit_mobile_ui(&snap, dpi))
+    }
+
+    pub async fn visual_regression(
+        &mut self,
+        serial_override: Option<&str>,
+        baseline_path: &Path,
+        update_baseline: bool,
+        heatmap_out: Option<&Path>,
+    ) -> Result<VisualRegressionOutcome> {
+        let current_png = self.capture_raw_png(serial_override, true).await?;
+        if update_baseline || !baseline_path.exists() {
+            save_output_bytes(baseline_path, &current_png)?;
+            return Ok(VisualRegressionOutcome {
+                baseline_updated: true,
+                mean_ssim: 1.0,
+                min_block_ssim: 1.0,
+                changed_blocks: 0,
+                total_blocks: 0,
+                heatmap_path: None,
+                heatmap_png: None,
+            });
+        }
+
+        let baseline_png = tokio::fs::read(baseline_path)
+            .await
+            .with_context(|| format!("failed to read baseline {}", baseline_path.display()))?;
+        let diff = compare_visual_regression(&baseline_png, &current_png)?;
+        let saved_heatmap = if let Some(path) = heatmap_out {
+            save_output_bytes(path, &diff.heatmap_png)?;
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
+        Ok(VisualRegressionOutcome {
+            baseline_updated: false,
+            mean_ssim: diff.mean_ssim,
+            min_block_ssim: diff.min_block_ssim,
+            changed_blocks: diff.changed_blocks,
+            total_blocks: diff.total_blocks,
+            heatmap_path: saved_heatmap,
+            heatmap_png: Some(diff.heatmap_png),
+        })
+    }
+
+    pub async fn set_display(
+        &mut self,
+        serial_override: Option<&str>,
+        dark_mode: Option<bool>,
+        font_scale: Option<f32>,
+    ) -> Result<Vec<String>> {
+        let dev = self.active_device(serial_override).await?;
+        if (dark_mode.is_some() || font_scale.is_some()) && self.policy.read_only {
+            bail!("mutating action 'display' blocked: papz-mobile is in read-only mode");
+        }
+        let mut applied = Vec::new();
+        if let Some(dark) = dark_mode {
+            dev.set_dark_mode(dark).await?;
+            applied.push(format!("dark_mode={dark}"));
+        }
+        if let Some(scale) = font_scale {
+            dev.set_font_scale(scale).await?;
+            applied.push(format!("font_scale={scale:.2}"));
+        }
+        Ok(applied)
+    }
+
+    pub async fn list_webview_sockets(&mut self, serial_override: Option<&str>) -> Result<Vec<String>> {
+        let dev = self.active_device(serial_override).await?;
+        Ok(dev.list_webview_sockets().await?)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VisualRegressionOutcome {
+    pub baseline_updated: bool,
+    pub mean_ssim: f64,
+    pub min_block_ssim: f64,
+    pub changed_blocks: u32,
+    pub total_blocks: u32,
+    pub heatmap_path: Option<PathBuf>,
+    pub heatmap_png: Option<Vec<u8>>,
+}
+
+/// Safely writes output artifacts using `gtfo-sec`'s symlink-refusing atomic writer.
+pub fn save_output_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().context("resolve cwd")?;
+        ensure_confined_output_path(&cwd, path)
+            .map_err(|e| anyhow!("unsafe output path {}: {e}", path.display()))?
+    };
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    atomic_write_file(&resolved, bytes, 0o644)
+        .map_err(|e| anyhow!("failed to write {}: {e}", resolved.display()))
+}

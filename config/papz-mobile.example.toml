@@ -1,0 +1,53 @@
+# `papz-mobile` — TOML v1.1 Configuration Example
+# Copy to ./papz-mobile.toml or ~/.config/papz-mobile/config.toml
+
+[adb]
+# Local ADB smart-socket daemon (handles both USB and Wireless ADB devices)
+host = "127.0.0.1"
+port = 5037
+connect_timeout_ms = 3000
+command_timeout_ms = 15000
+auto_start_server = true
+
+[network]
+# Wireless ADB connect/pair targets MUST fall inside these LAN/loopback CIDRs.
+allowed_wireless_cidrs = [
+  "127.0.0.0/8",
+  "::1/128",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+]
+
+[policy]
+# When true, blocks all mutating input/install/launch actions (inspection-only mode).
+read_only = false
+# When true, mutating actions are only permitted when foreground package matches allowed_packages.
+enforce_package_allowlist = false
+allowed_packages = [
+  "com.gtfostudios.*",
+  "com.android.permissioncontroller",
+  "com.google.android.permissioncontroller",
+]
+# Scrub password="true" accessibility fields and redact tokens/secrets in logcat and snapshots.
+scrub_passwords = true
+redact_secrets = true
+# Directory for per-device exclusive RAII flock leases (defaults to OS temp dir if empty).
+lock_dir = ""
+
+[capture]
+# Default screenshot encoding for LLM vision ("webp" or "png")
+default_format = "webp"
+default_quality = 80
+# Downscale long edge to save LLM vision tokens (0 = full native resolution)
+default_max_dimension = 720
+# dHash settle detection parameters
+settle_quiet_ms = 200
+settle_timeout_ms = 2500
+settle_max_hamming = 2
+# Maximum characters returned by mobile_snapshot before emitting a truncation receipt
+max_snapshot_chars = 24000
+
+[mcp]
+# "standard" (all mobile_* tools) or "code" (token-lean 2-tool batch mode)
+mode = "standard"
