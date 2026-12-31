@@ -10,7 +10,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use papz_mobile_adb::AndroidDevice;
 use papz_mobile_core::{ct_eq_str, random_token_b64url, MobileKey};
-use papz_mobile_ui::{dhash_distance, encode_for_agent};
+use papz_mobile_ui::{dhash_distance, encode_for_agent, wrap_preencoded_webp};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,11 +161,17 @@ pub async fn run_watch_server(device: AndroidDevice, opts: WatchOptions) -> Resu
             if cap_paused.load(Ordering::Relaxed) {
                 continue;
             }
-            let Ok(raw_png) = cap_device.screencap_png().await else {
-                continue;
-            };
-            let Ok(encoded) = encode_for_agent(&raw_png, "webp", quality, max_dim) else {
-                continue;
+            // Fast path: on-device scaled WebP (~25 KB over Wi-Fi vs ~2 MB raw PNG).
+            let encoded = if let Ok((w, h, webp)) = cap_device.helper_screencap_webp(max_dim, quality).await {
+                wrap_preencoded_webp(w, h, webp)
+            } else {
+                let Ok(raw_png) = cap_device.screencap_png().await else {
+                    continue;
+                };
+                let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dim) else {
+                    continue;
+                };
+                enc
             };
             if !last_dhash.is_empty() && dhash_distance(&last_dhash, &encoded.dhash) == 0 {
                 continue;

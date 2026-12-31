@@ -9,6 +9,7 @@ description = "Semantic Android accessibility snapshots + diffing, pure-Rust Web
 [dependencies]
 image.workspace = true
 papz-mobile-core.workspace = true
+piccy.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
 thiserror.workspace = true

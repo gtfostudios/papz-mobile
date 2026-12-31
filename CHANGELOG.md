@@ -3,6 +3,20 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows GTFO SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation approval).
 
+## [0.1.7] - 2026-12-31 (Alpha)
+
+### Added
+- **Reusable Mobile Dark Zinc (`shadcn/ui`-aligned) Compose UI Kit (`android/.../ui/zinc/`, `versionCode = 6`, `versionName = "0.1.7"`):**
+  - Pure OLED pitch-black canvas (`#000000`), neutral Zinc-900 `20dp` grouped inset cards (`#121214`) with `1dp` `#242428` borders and `#1F1F23` inset row dividers, electric blue (`#2563EB`/`#3B82F6`) switches & CTAs, emerald `#4ADE80` active dots, crimson Kill Switch/Revoke only, and zero brown/yellow accents.
+  - 4 standardized screens built from reusable `ZincGroupedCard`, `ZincRow`, `ZincToggleRow`, `ZincValueRow`, `ZincSectionHeader`, `ZincCircleIconButton`, and `ZincQrPairCard` primitives: **Controller Home**, **Device Detail**, **Dev Target Companion (QR)**, and **Standardized Settings** (housing Beta Self-Updater, Custom Feed URL, Operating Mode, Copy Debug Info, and Open Source Licenses).
+- **High-Speed Compression & On-Device WebP Fast-Path:**
+  - Wired public **`piccy`** (`github.com/gtfostudios/piccy`) for SIMD Lanczos3 downscaling, lossy WebP encoding, `dHash`, and `8×8` SSIM visual-regression heatmaps with zero sibling path deps.
+  - Wired public **`sqwsh`** (`github.com/gtfostudios/sqwsh`, lean `lz4` feature) for bomb-capped pure-Rust LZ4 frame compression on `.lmirec` recordings (`LMIREC02` magic, backward-compatible with `LMIREC01`).
+  - Added on-device `SCREENCAP_WEBP <max_dim> <quality>` to `papz-helper.dex` (`v0.1.7`, 14 KB), compressing downscaled WebP directly on the phone before Wireless ADB transfer (verified live on Pixel 8a: **16.8 KB in 451 ms** vs 122.6 KB / 713 ms PNG — 7.3× smaller and 37% faster).
+
+### Fixed
+- Hardened standalone `FileLock::is_stale_lockfile()` to recover 0-byte lockfiles left behind by older `flock`-based binaries or killed processes.
+
 ## [0.1.6] - 2026-12-31 (Alpha)
 
 ### Added

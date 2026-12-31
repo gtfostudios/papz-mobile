@@ -35,7 +35,7 @@ import java.nio.charset.StandardCharsets;
  */
 public final class Main {
     private static final String SOCKET_NAME = "papz_mobile_helper";
-    private static final String VERSION = "0.1.3";
+    private static final String VERSION = "0.1.7";
     private static final int INJECT_WAIT_FOR_FINISH = 2;
 
     private static Object inputManagerObj;
@@ -184,6 +184,13 @@ public final class Main {
                     writeResponse(out, true, png);
                     break;
                 }
+                case "SCREENCAP_WEBP": {
+                    int maxDim = parts.length >= 2 ? Integer.parseInt(parts[1]) : 720;
+                    int quality = parts.length >= 3 ? Integer.parseInt(parts[2]) : 80;
+                    byte[] payload = captureFastWebp(maxDim, quality);
+                    writeResponse(out, true, payload);
+                    break;
+                }
                 case "UI_XML": {
                     String xml = dumpFastUiXml();
                     writeResponse(out, true, xml.getBytes(StandardCharsets.UTF_8));
@@ -288,6 +295,47 @@ public final class Main {
             return baos.toByteArray();
         } finally {
             bmp.recycle();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static byte[] captureFastWebp(int maxDim, int quality) throws Exception {
+        if (uiAutomation == null) {
+            throw new IllegalStateException("UiAutomation unavailable: " + uiAutomationErr);
+        }
+        Bitmap raw = uiAutomation.takeScreenshot();
+        if (raw == null) {
+            throw new IllegalStateException("takeScreenshot returned null (protected surface or screen off)");
+        }
+        Bitmap target = raw;
+        try {
+            int w = raw.getWidth();
+            int h = raw.getHeight();
+            int longest = Math.max(w, h);
+            if (maxDim > 0 && longest > maxDim) {
+                float scale = (float) maxDim / (float) longest;
+                int newW = Math.max(1, Math.round(w * scale));
+                int newH = Math.max(1, Math.round(h * scale));
+                target = Bitmap.createScaledBitmap(raw, newW, newH, true);
+            }
+            int outW = target.getWidth();
+            int outH = target.getHeight();
+            int q = Math.max(40, Math.min(100, quality));
+            Bitmap.CompressFormat fmt = Build.VERSION.SDK_INT >= 30
+                ? Bitmap.CompressFormat.WEBP_LOSSY
+                : Bitmap.CompressFormat.WEBP;
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(32 * 1024);
+            DataOutputStream header = new DataOutputStream(baos);
+            header.writeInt(outW);
+            header.writeInt(outH);
+            header.flush();
+            target.compress(fmt, q, baos);
+            return baos.toByteArray();
+        } finally {
+            if (target != raw) {
+                target.recycle();
+            }
+            raw.recycle();
         }
     }
 

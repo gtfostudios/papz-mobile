@@ -6,42 +6,43 @@ import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Fingerprint
-import androidx.compose.material.icons.outlined.LockClock
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VerifiedUser
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -69,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
+import com.gtfostudios.papzmobile.BuildConfig
 import com.gtfostudios.papzmobile.net.CompanionServer
 import com.gtfostudios.papzmobile.net.ControllerClient
 import com.gtfostudios.papzmobile.net.RemoteTargetOverview
@@ -77,43 +79,45 @@ import com.gtfostudios.papzmobile.security.Ipv4Cidr
 import com.gtfostudios.papzmobile.security.ManagedTargetRecord
 import com.gtfostudios.papzmobile.service.CompanionState
 import com.gtfostudios.papzmobile.service.CompanionUiState
+import com.gtfostudios.papzmobile.service.PendingLeaseRequest
+import com.gtfostudios.papzmobile.ui.zinc.ZincCircleIconButton
+import com.gtfostudios.papzmobile.ui.zinc.ZincColors
+import com.gtfostudios.papzmobile.ui.zinc.ZincGroupedCard
+import com.gtfostudios.papzmobile.ui.zinc.ZincInsetDivider
+import com.gtfostudios.papzmobile.ui.zinc.ZincRow
+import com.gtfostudios.papzmobile.ui.zinc.ZincSectionHeader
+import com.gtfostudios.papzmobile.ui.zinc.ZincStatusDot
+import com.gtfostudios.papzmobile.ui.zinc.ZincToggleRow
+import com.gtfostudios.papzmobile.ui.zinc.ZincValueRow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private enum class ConsoleTab { OVERVIEW, FIREWALL, HOSTS }
-
 /**
- * Option B — Security Console for Controller / Approver Mode (personal phone).
- * Flat slate-obsidian surfaces separated by 1dp hairlines (zero nested cards, zero brown/yellow),
- * top device selector dropdown, non-wrapping Kill Switch & Require Lease controls, inline
- * Overview / Firewall / Hosts segmented tabs, and a ModalBottomSheet for QR / code pairing.
+ * Mobile Dark Zinc Controller screens:
+ * - Screen 1: Controller Home (Pending biometric approvals, Connected phones grouped card,
+ *   and quick Kill Switch / Require Lease controls for the active phone)
+ * - Screen 2: Device Detail (Access & Safety, Connection, Firewall CIDRs, Paired hosts)
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ControllerConsole(
     activity: FragmentActivity,
     ui: CompanionUiState,
-    showPairSheet: Boolean,
-    onDismissPairSheet: () -> Unit,
-    onOpenPairSheet: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var selectedDeviceId by remember(ui.managedTargets) {
+    var activeDetailId by remember { mutableStateOf<String?>(null) }
+    var selectedHomeId by remember(ui.managedTargets) {
         mutableStateOf(ui.managedTargets.firstOrNull()?.deviceId ?: "")
     }
-    val activeTarget: ManagedTargetRecord? =
-        ui.managedTargets.find { it.deviceId == selectedDeviceId } ?: ui.managedTargets.firstOrNull()
-
-    var selectedTab by remember { mutableStateOf(ConsoleTab.OVERVIEW) }
-    var deviceMenuOpen by remember { mutableStateOf(false) }
+    var showPairSheet by remember { mutableStateOf(false) }
 
     val overviews = remember { mutableStateMapOf<String, RemoteTargetOverview>() }
     val errors = remember { mutableStateMapOf<String, String>() }
-    var remoteCidrDraft by remember(activeTarget?.deviceId) { mutableStateOf("") }
 
-    // Pairing sheet state (auto-populated when scanning a papz-mobile://pair QR code).
+    // Pair sheet fields
     var targetIp by remember { mutableStateOf("") }
     var targetPort by remember { mutableIntStateOf(CompanionServer.DEFAULT_PORT) }
     var pairCode by remember { mutableStateOf("") }
@@ -142,7 +146,7 @@ fun ControllerConsole(
             pairCode = link.code
             expectedFpPrefix = link.fpPrefix
             pairStatus = "Loaded QR pairing link for ${link.hostIp}:${link.port}"
-            onOpenPairSheet()
+            showPairSheet = true
         }
     }
 
@@ -155,630 +159,39 @@ fun ControllerConsole(
         }
     }
 
-    if (activeTarget == null) {
-        // Clean flat empty state
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.VerifiedUser,
-                    contentDescription = null,
-                    tint = PapzColors.SuccessEmerald,
-                    modifier = Modifier.size(20.dp),
-                )
-                Text(
-                    text = "Safe for Personal Phone",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = PapzColors.TextPrimary,
-                )
-            }
-            Text(
-                text = "Port 8466 is closed. Scan a Dev Target's QR code with your camera, paste a pairing link, or tap Pair below to manage and biometrically approve AI sessions.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = PapzColors.TextMuted,
-            )
-            val keyBadge = if (ui.biometricBound) "Hardware Biometric ECDSA P-256" else "Dev Unlocked ECDSA P-256"
-            Text(
-                text = "Approver ${ui.approverId.ifEmpty { "-" }} · $keyBadge",
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                color = PapzColors.TextMuted,
-            )
-            Button(
-                onClick = onOpenPairSheet,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = PapzColors.PrimaryCyan,
-                    contentColor = PapzColors.OnPrimaryDark,
-                ),
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-            ) {
-                Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Pair a Dev Target Phone", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
-            }
-        }
+    val detailTarget = activeDetailId?.let { id -> ui.managedTargets.find { it.deviceId == id } }
+
+    if (detailTarget != null) {
+        DeviceDetailScreen(
+            activity = activity,
+            target = detailTarget,
+            overview = overviews[detailTarget.deviceId],
+            error = errors[detailTarget.deviceId],
+            onBack = { activeDetailId = null },
+            onRefresh = { scope.launch { refreshAllTargets() } },
+        )
     } else {
-        val ov = overviews[activeTarget.deviceId]
-        val err = errors[activeTarget.deviceId]
-
-        // 1. Device Switcher Pill Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box {
-                Surface(
-                    onClick = { deviceMenuOpen = true },
-                    shape = RoundedCornerShape(999.dp),
-                    color = PapzColors.SurfaceHigh,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        val dotColor = when {
-                            err != null -> PapzColors.TextMuted
-                            ov?.paused == true -> PapzColors.DangerSoft
-                            ov != null -> PapzColors.SuccessEmerald
-                            else -> PapzColors.PrimaryCyan
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(dotColor),
-                        )
-                        Text(
-                            text = ov?.deviceName ?: activeTarget.deviceName,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = PapzColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = Icons.Outlined.ExpandMore,
-                            contentDescription = "Select device",
-                            tint = PapzColors.TextMuted,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-
-                DropdownMenu(
-                    expanded = deviceMenuOpen,
-                    onDismissRequest = { deviceMenuOpen = false },
-                    containerColor = PapzColors.SurfaceLow,
-                ) {
-                    for (t in ui.managedTargets) {
-                        DropdownMenuItem(
-                            text = {
-                                Column {
-                                    Text(
-                                        text = overviews[t.deviceId]?.deviceName ?: t.deviceName,
-                                        color = if (t.deviceId == activeTarget.deviceId) PapzColors.PrimaryCyan else PapzColors.TextPrimary,
-                                        fontWeight = if (t.deviceId == activeTarget.deviceId) FontWeight.Bold else FontWeight.Normal,
-                                    )
-                                    Text(
-                                        text = "${t.hostIp}:${t.port}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = PapzColors.TextMuted,
-                                    )
-                                }
-                            },
-                            onClick = {
-                                selectedDeviceId = t.deviceId
-                                deviceMenuOpen = false
-                            },
-                        )
-                    }
-                    HorizontalDivider(color = PapzColors.Hairline)
-                    DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null, tint = PapzColors.PrimaryCyan) },
-                        text = { Text("Refresh status", color = PapzColors.TextPrimary) },
-                        onClick = {
-                            deviceMenuOpen = false
-                            scope.launch { refreshAllTargets() }
-                        },
-                    )
-                    DropdownMenuItem(
-                        leadingIcon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = PapzColors.DangerSoft) },
-                        text = { Text("Remove ${ov?.deviceName ?: activeTarget.deviceName}", color = PapzColors.DangerSoft) },
-                        onClick = {
-                            deviceMenuOpen = false
-                            CompanionState.removeManagedTarget(activeTarget.deviceId)
-                        },
-                    )
-                }
-            }
-
-            // Status Badge
-            val (badgeText, badgeBg, badgeFg) = when {
-                err != null -> Triple("OFFLINE", PapzColors.SurfaceHigh, PapzColors.TextMuted)
-                ov?.paused == true -> Triple("PAUSED", PapzColors.DangerContainer, PapzColors.OnDangerContainer)
-                ov != null -> Triple("ACTIVE", PapzColors.SuccessContainer, PapzColors.OnSuccessContainer)
-                else -> Triple("SYNCING", PapzColors.SurfaceHigh, PapzColors.PrimaryCyan)
-            }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(badgeBg)
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-            ) {
-                Text(
-                    text = badgeText,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = badgeFg,
-                    maxLines = 1,
-                )
-            }
-        }
-
-        HorizontalDivider(color = PapzColors.Hairline, thickness = 1.dp)
-
-        // 2. Flat Telemetry Grid (2 balanced rows — zero collision on narrow phones) + Master Controls
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TelemetryCell(
-                    label = "Endpoint",
-                    value = "${activeTarget.hostIp}:${activeTarget.port}",
-                    modifier = Modifier.weight(1.3f),
-                )
-                TelemetryCell(
-                    label = "TLS Pin",
-                    value = activeTarget.pinnedCertSha256.take(12),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TelemetryCell(
-                    label = "Wireless ADB",
-                    value = ov?.adbConnectPort?.toString() ?: if (err != null) "offline" else "waiting",
-                    modifier = Modifier.weight(1.3f),
-                )
-                TelemetryCell(
-                    label = "Lease Gate",
-                    value = when {
-                        ov == null -> "-"
-                        ov.requireLease -> "REQUIRED"
-                        else -> "OFF"
-                    },
-                    valueColor = if (ov?.requireLease == true) PapzColors.PrimaryCyan else PapzColors.TextPrimary,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            if (err != null) {
-                Text(
-                    text = "Unreachable: $err",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PapzColors.DangerSoft,
-                )
-            }
-
-            // Master Non-Wrapping Action Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                val isPaused = ov?.paused == true
-                Button(
-                    enabled = ov != null,
-                    onClick = {
-                        sendRemoteAdminWithApproval(
-                            activity = activity,
-                            target = activeTarget,
-                            action = if (isPaused) "resume" else "pause",
-                            arg = "",
-                            onDone = { scope.launch { refreshAllTargets() } },
-                        )
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isPaused) PapzColors.SuccessContainer else PapzColors.DangerContainer,
-                        contentColor = if (isPaused) PapzColors.OnSuccessContainer else PapzColors.OnDangerContainer,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                    modifier = Modifier.weight(1f).height(48.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.PowerSettingsNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (isPaused) "Resume AI" else "Kill Switch",
-                        maxLines = 1,
-                        softWrap = false,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
-                    )
-                }
-
-                val leaseRequired = ov?.requireLease == true
-                OutlinedButton(
-                    enabled = ov != null,
-                    onClick = {
-                        sendRemoteAdminWithApproval(
-                            activity = activity,
-                            target = activeTarget,
-                            action = "set_require_lease",
-                            arg = (!leaseRequired).toString(),
-                            onDone = { scope.launch { refreshAllTargets() } },
-                        )
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (leaseRequired) PapzColors.PrimaryCyan else PapzColors.OutlineStrong,
-                    ),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = if (leaseRequired) PapzColors.SecondaryContainer else PapzColors.SurfaceHigh,
-                        contentColor = if (leaseRequired) PapzColors.OnSecondaryContainer else PapzColors.TextPrimary,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                    modifier = Modifier.weight(1f).height(48.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.LockClock,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (leaseRequired) "Unlock Gate" else "Require Lease",
-                        maxLines = 1,
-                        softWrap = false,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
-                    )
-                }
-            }
-        }
-
-        HorizontalDivider(color = PapzColors.Hairline, thickness = 1.dp)
-
-        // 3. Inline Segmented Tabs (Overview | Firewall (N) | Hosts (N))
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            val fwCount = ov?.allowedCidrs?.size ?: 0
-            val hostsCount = ov?.pairedHosts?.size ?: ov?.pairedHostsCount ?: 0
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(PapzColors.SurfaceLow)
-                    .border(1.dp, PapzColors.Hairline, RoundedCornerShape(999.dp))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                SegmentedPillTab(
-                    label = "Overview",
-                    selected = selectedTab == ConsoleTab.OVERVIEW,
-                    onClick = { selectedTab = ConsoleTab.OVERVIEW },
-                    modifier = Modifier.weight(1f),
-                )
-                SegmentedPillTab(
-                    label = "Firewall ($fwCount)",
-                    selected = selectedTab == ConsoleTab.FIREWALL,
-                    onClick = { selectedTab = ConsoleTab.FIREWALL },
-                    modifier = Modifier.weight(1f),
-                )
-                SegmentedPillTab(
-                    label = "Hosts ($hostsCount)",
-                    selected = selectedTab == ConsoleTab.HOSTS,
-                    onClick = { selectedTab = ConsoleTab.HOSTS },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            when (selectedTab) {
-                ConsoleTab.OVERVIEW -> {
-                    val pending = ov?.pendingRequests.orEmpty()
-                    if (pending.isNotEmpty()) {
-                        for (req in pending) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Fingerprint,
-                                            contentDescription = null,
-                                            tint = PapzColors.PrimaryCyan,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = "PENDING AI REQUEST",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = PapzColors.PrimaryCyan,
-                                        )
-                                    }
-                                    Text(
-                                        text = "${req.scope.uppercase()} · ${req.ttlSecs / 60}m",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = PapzColors.TextMuted,
-                                    )
-                                }
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = req.hostName,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = PapzColors.TextPrimary,
-                                    )
-                                    Text(
-                                        text = "\"${req.reason}\"",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = PapzColors.TextMuted,
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Button(
-                                        onClick = {
-                                            approveRemoteLeaseWithBiometric(
-                                                activity = activity,
-                                                target = activeTarget,
-                                                req = req,
-                                                ttlSecs = req.ttlSecs,
-                                                onDone = { scope.launch { refreshAllTargets() } },
-                                            )
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = PapzColors.PrimaryCyan,
-                                            contentColor = PapzColors.OnPrimaryDark,
-                                        ),
-                                        modifier = Modifier.weight(1f).height(46.dp),
-                                    ) {
-                                        Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Approve (Biometric)", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            sendRemoteAdminWithApproval(
-                                                activity = activity,
-                                                target = activeTarget,
-                                                action = "deny_request",
-                                                arg = req.requestId,
-                                                onDone = { scope.launch { refreshAllTargets() } },
-                                            )
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                        border = BorderStroke(1.dp, PapzColors.OutlineStrong),
-                                        colors = ButtonDefaults.outlinedButtonColors(
-                                            containerColor = PapzColors.SurfaceHigh,
-                                            contentColor = PapzColors.DangerSoft,
-                                        ),
-                                        modifier = Modifier.height(46.dp),
-                                    ) {
-                                        Text("Deny", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
-                            HorizontalDivider(color = PapzColors.Hairline, thickness = 1.dp)
-                        }
-                    } else {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.VerifiedUser,
-                                    contentDescription = null,
-                                    tint = PapzColors.SuccessEmerald,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = "No pending AI access requests",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = PapzColors.TextPrimary,
-                                )
-                            }
-                            val keyBadge = if (ui.biometricBound) "Hardware Biometric ECDSA P-256" else "Dev Unlocked ECDSA P-256"
-                            Text(
-                                text = "Approver ${ui.approverId.ifEmpty { "-" }} · $keyBadge · Active leases: ${ov?.activeLeasesCount ?: 0}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = PapzColors.TextMuted,
-                            )
-                        }
-                    }
-                }
-
-                ConsoleTab.FIREWALL -> {
-                    val cidrs = ov?.allowedCidrs.orEmpty()
-                    if (cidrs.isEmpty()) {
-                        Text(
-                            text = if (ov == null) "Waiting for device status..." else "No CIDRs reported.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PapzColors.TextMuted,
-                        )
-                    } else {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            for (cidr in cidrs) {
-                                val isUsb = cidr == "127.0.0.1/32"
-                                AssistChip(
-                                    onClick = {
-                                        if (!isUsb) {
-                                            sendRemoteAdminWithApproval(
-                                                activity = activity,
-                                                target = activeTarget,
-                                                action = "remove_cidr",
-                                                arg = cidr,
-                                                onDone = { scope.launch { refreshAllTargets() } },
-                                            )
-                                        }
-                                    },
-                                    label = {
-                                        Text(
-                                            text = if (isUsb) "$cidr (USB)" else "$cidr ✕",
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 12.sp,
-                                        )
-                                    },
-                                    colors = AssistChipDefaults.assistChipColors(
-                                        containerColor = PapzColors.SurfaceHigh,
-                                        labelColor = PapzColors.TextPrimary,
-                                    ),
-                                    border = BorderStroke(1.dp, PapzColors.Hairline),
-                                )
-                            }
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = remoteCidrDraft,
-                            onValueChange = { remoteCidrDraft = it },
-                            label = { Text("Add IP or CIDR") },
-                            placeholder = { Text("192.168.1.0/24") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(
-                            enabled = ov != null && remoteCidrDraft.isNotBlank(),
-                            onClick = {
-                                val parsed = Ipv4Cidr.parse(remoteCidrDraft)
-                                if (parsed == null) {
-                                    Toast.makeText(context, "Invalid IPv4/CIDR", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    sendRemoteAdminWithApproval(
-                                        activity = activity,
-                                        target = activeTarget,
-                                        action = "add_cidr",
-                                        arg = parsed.canonical,
-                                        onDone = {
-                                            remoteCidrDraft = ""
-                                            scope.launch { refreshAllTargets() }
-                                        },
-                                    )
-                                }
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = PapzColors.PrimaryCyan,
-                                contentColor = PapzColors.OnPrimaryDark,
-                            ),
-                            modifier = Modifier.height(52.dp),
-                        ) {
-                            Text("Add", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
-
-                ConsoleTab.HOSTS -> {
-                    val hosts = ov?.pairedHosts.orEmpty()
-                    if (hosts.isEmpty()) {
-                        Text(
-                            text = if (ov == null) "Waiting for device status..." else "No paired hosts reported.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PapzColors.TextMuted,
-                        )
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            for ((idx, h) in hosts.withIndex()) {
-                                if (idx > 0) HorizontalDivider(color = PapzColors.Hairline, thickness = 1.dp)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = h.hostName,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = PapzColors.TextPrimary,
-                                        )
-                                        Text(
-                                            text = "${h.peerIp} · ${h.hostId}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = PapzColors.TextMuted,
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            sendRemoteAdminWithApproval(
-                                                activity = activity,
-                                                target = activeTarget,
-                                                action = "revoke_host",
-                                                arg = h.hostId,
-                                                onDone = { scope.launch { refreshAllTargets() } },
-                                            )
-                                        },
-                                    ) {
-                                        Text("Revoke", color = PapzColors.DangerSoft, maxLines = 1, softWrap = false)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        ControllerHomeScreen(
+            activity = activity,
+            ui = ui,
+            selectedDeviceId = selectedHomeId,
+            overviews = overviews,
+            errors = errors,
+            onSelectDevice = { id ->
+                selectedHomeId = id
+                activeDetailId = id
+            },
+            onOpenPair = { showPairSheet = true },
+            onOpenSettings = onOpenSettings,
+            onRefresh = { scope.launch { refreshAllTargets() } },
+        )
     }
 
-    // 4. Pair Dev Target Bottom Sheet (triggered by top-right Pair pill or QR deep link)
     if (showPairSheet) {
         ModalBottomSheet(
-            onDismissRequest = onDismissPairSheet,
+            onDismissRequest = { showPairSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = PapzColors.SurfaceLow,
+            containerColor = ZincColors.Card,
         ) {
             Column(
                 modifier = Modifier
@@ -791,12 +204,12 @@ fun ControllerConsole(
                     text = "Pair Dev Target Phone",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
-                    color = PapzColors.TextPrimary,
+                    color = ZincColors.TextPrimary,
                 )
                 Text(
-                    text = "Point your Camera at the Dev Target's QR code, paste its pairing link, or enter its LAN IP and 6-digit code below.",
+                    text = "Scan the Dev Target QR code with your Camera, paste its pairing link, or enter its LAN IP and 6-digit code below.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = PapzColors.TextMuted,
+                    color = ZincColors.TextMuted,
                 )
                 OutlinedTextField(
                     value = targetIp,
@@ -822,14 +235,14 @@ fun ControllerConsole(
                         text = "QR TLS Pin Lock: $expectedFpPrefix...",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = PapzColors.SuccessEmerald,
+                        color = ZincColors.SuccessEmerald,
                     )
                 }
                 pairStatus?.let {
                     Text(
                         text = it,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (it.startsWith("Pairing failed")) PapzColors.DangerSoft else PapzColors.PrimaryCyan,
+                        color = if (it.startsWith("Pairing failed")) ZincColors.DestructiveText else ZincColors.AccentBlue,
                     )
                 }
                 Row(
@@ -854,13 +267,13 @@ fun ControllerConsole(
                                     expectedCertSha256Prefix = expectedFpPrefix.ifBlank { null },
                                 ).onSuccess { rec ->
                                     CompanionState.upsertManagedTarget(rec)
-                                    selectedDeviceId = rec.deviceId
+                                    selectedHomeId = rec.deviceId
                                     pairCode = ""
                                     expectedFpPrefix = ""
                                     targetPort = CompanionServer.DEFAULT_PORT
-                                    pairStatus = "Paired with ${rec.deviceName} (pin ${rec.pinnedCertSha256.take(12)})"
+                                    pairStatus = "Paired with ${rec.deviceName}"
                                     refreshAllTargets()
-                                    onDismissPairSheet()
+                                    showPairSheet = false
                                 }.onFailure { err ->
                                     pairStatus = "Pairing failed: ${err.message}"
                                 }
@@ -869,8 +282,8 @@ fun ControllerConsole(
                         },
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = PapzColors.PrimaryCyan,
-                            contentColor = PapzColors.OnPrimaryDark,
+                            containerColor = ZincColors.PrimaryBlue,
+                            contentColor = ZincColors.OnPrimary,
                         ),
                         modifier = Modifier.weight(1f).height(48.dp),
                     ) {
@@ -897,12 +310,16 @@ fun ControllerConsole(
                             }
                         },
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, PapzColors.OutlineStrong),
+                        border = BorderStroke(1.dp, ZincColors.BorderCard),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = ZincColors.ButtonNeutral,
+                            contentColor = ZincColors.TextPrimary,
+                        ),
                         modifier = Modifier.height(48.dp),
                     ) {
                         Icon(Icons.Outlined.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Paste Link", maxLines = 1, softWrap = false, color = PapzColors.TextPrimary)
+                        Text("Paste Link", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -911,54 +328,683 @@ fun ControllerConsole(
 }
 
 @Composable
-private fun TelemetryCell(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier,
-    valueColor: androidx.compose.ui.graphics.Color = PapzColors.TextPrimary,
+private fun ControllerHomeScreen(
+    activity: FragmentActivity,
+    ui: CompanionUiState,
+    selectedDeviceId: String,
+    overviews: Map<String, RemoteTargetOverview>,
+    errors: Map<String, String>,
+    onSelectDevice: (String) -> Unit,
+    onOpenPair: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onRefresh: () -> Unit,
 ) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = PapzColors.TextMuted,
-            maxLines = 1,
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium,
-            color = valueColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    val activeTarget = ui.managedTargets.find { it.deviceId == selectedDeviceId }
+        ?: ui.managedTargets.firstOrNull()
+    val activeOverview = activeTarget?.let { overviews[it.deviceId] }
+
+    // Aggregate all pending biometric requests across paired Dev Targets
+    val pendingPairs: List<Pair<ManagedTargetRecord, PendingLeaseRequest>> = ui.managedTargets.flatMap { t ->
+        overviews[t.deviceId]?.pendingRequests.orEmpty().map { req -> t to req }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ZincColors.Canvas)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        // 1. Minimal OLED Top Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Papz Mobile",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ZincColors.TextPrimary,
+                    )
+                    if (BuildConfig.UPDATER_ENABLED) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = ZincColors.Control,
+                            border = BorderStroke(1.dp, ZincColors.BorderCard),
+                        ) {
+                            Text(
+                                text = "Beta",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ZincColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ZincStatusDot(color = ZincColors.SuccessEmerald)
+                    Text(
+                        text = "Controller · Inbound OFF",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ZincColors.TextMuted,
+                    )
+                }
+            }
+
+            ZincCircleIconButton(
+                icon = Icons.Outlined.Settings,
+                contentDescription = "Settings",
+                onClick = onOpenSettings,
+            )
+        }
+
+        // 2. Pending Biometric AI Requests (clean Zinc card with crisp blue accent border — zero brown/yellow!)
+        for ((target, req) in pendingPairs) {
+            ZincGroupedCard(borderColor = ZincColors.BorderHighlight) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Fingerprint,
+                                contentDescription = null,
+                                tint = ZincColors.AccentBlue,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Pending approval",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = ZincColors.AccentBlue,
+                            )
+                        }
+                        Text(
+                            text = "${req.scope.uppercase()} · ${req.ttlSecs / 60}m",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = ZincColors.TextMuted,
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = req.hostName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ZincColors.TextPrimary,
+                        )
+                        Text(
+                            text = "\"${req.reason}\" · ${target.deviceName}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ZincColors.TextMuted,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                approveRemoteLeaseWithBiometric(
+                                    activity = activity,
+                                    target = target,
+                                    req = req,
+                                    ttlSecs = req.ttlSecs,
+                                    onDone = onRefresh,
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ZincColors.PrimaryBlue,
+                                contentColor = ZincColors.OnPrimary,
+                            ),
+                            modifier = Modifier.weight(1f).height(46.dp),
+                        ) {
+                            Text("Approve (Biometric)", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                sendRemoteAdminWithApproval(
+                                    activity = activity,
+                                    target = target,
+                                    action = "deny_request",
+                                    arg = req.requestId,
+                                    onDone = onRefresh,
+                                )
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ZincColors.BorderCard),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = ZincColors.ButtonNeutral,
+                                contentColor = ZincColors.TextPrimary,
+                            ),
+                            modifier = Modifier.height(46.dp),
+                        ) {
+                            Text("Deny", maxLines = 1, softWrap = false, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Connected Phones Section Header + QR Pair Button
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ZincSectionHeader(
+                title = "Connected phones",
+                trailing = {
+                    ZincCircleIconButton(
+                        icon = Icons.Outlined.QrCode2,
+                        contentDescription = "Pair new dev phone",
+                        onClick = onOpenPair,
+                    )
+                },
+            )
+
+            if (ui.managedTargets.isEmpty()) {
+                ZincGroupedCard {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.VerifiedUser,
+                                contentDescription = null,
+                                tint = ZincColors.SuccessEmerald,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Safe for personal phone",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ZincColors.TextPrimary,
+                            )
+                        }
+                        Text(
+                            text = "Port 8466 stays closed. Scan a Dev Target QR code or tap Pair below to manage and biometrically approve AI sessions.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ZincColors.TextMuted,
+                        )
+                        Button(
+                            onClick = onOpenPair,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ZincColors.PrimaryBlue,
+                                contentColor = ZincColors.OnPrimary,
+                            ),
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                        ) {
+                            Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Pair Dev Target", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            } else {
+                ZincGroupedCard {
+                    for ((idx, target) in ui.managedTargets.withIndex()) {
+                        if (idx > 0) ZincInsetDivider()
+                        val ov = overviews[target.deviceId]
+                        val err = errors[target.deviceId]
+                        var menuOpen by remember(target.deviceId) { mutableStateOf(false) }
+
+                        val dotColor = when {
+                            err != null -> ZincColors.TextMuted
+                            ov?.paused == true -> ZincColors.TextMuted
+                            ov != null -> ZincColors.SuccessEmerald
+                            else -> ZincColors.AccentBlue
+                        }
+                        val sub = when {
+                            err != null -> "Offline · ${target.hostIp}"
+                            ov?.paused == true -> "Paused · Kill Switch active"
+                            ov != null -> "Active · ADB ${ov.adbConnectPort ?: "-"} · ${target.hostIp}"
+                            else -> "Connecting · ${target.hostIp}"
+                        }
+
+                        ZincRow(
+                            title = ov?.deviceName ?: target.deviceName,
+                            subtitle = sub,
+                            leadingDotColor = dotColor,
+                            onClick = { onSelectDevice(target.deviceId) },
+                            trailingContent = {
+                                Box {
+                                    IconButton(
+                                        onClick = { menuOpen = true },
+                                        modifier = Modifier.size(34.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.MoreVert,
+                                            contentDescription = "Device actions",
+                                            tint = ZincColors.TextMuted,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuOpen,
+                                        onDismissRequest = { menuOpen = false },
+                                        containerColor = ZincColors.Card,
+                                    ) {
+                                        DropdownMenuItem(
+                                            leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null, tint = ZincColors.TextPrimary) },
+                                            text = { Text("Refresh status", color = ZincColors.TextPrimary) },
+                                            onClick = {
+                                                menuOpen = false
+                                                onRefresh()
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            leadingIcon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = ZincColors.DestructiveText) },
+                                            text = { Text("Remove phone", color = ZincColors.DestructiveText) },
+                                            onClick = {
+                                                menuOpen = false
+                                                CompanionState.removeManagedTarget(target.deviceId)
+                                            },
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Quick Master Actions for the primary connected phone (never wraps!)
+        if (activeTarget != null) {
+            val isPaused = activeOverview?.paused == true
+            val leaseRequired = activeOverview?.requireLease == true
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    enabled = activeOverview != null,
+                    onClick = {
+                        sendRemoteAdminWithApproval(
+                            activity = activity,
+                            target = activeTarget,
+                            action = if (isPaused) "resume" else "pause",
+                            arg = "",
+                            onDone = onRefresh,
+                        )
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isPaused) ZincColors.PrimaryBlue else ZincColors.DestructiveRed,
+                        contentColor = ZincColors.OnDestructive,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
+                ) {
+                    Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (isPaused) "Resume AI" else "Kill Switch",
+                        maxLines = 1,
+                        softWrap = false,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                    )
+                }
+
+                OutlinedButton(
+                    enabled = activeOverview != null,
+                    onClick = {
+                        sendRemoteAdminWithApproval(
+                            activity = activity,
+                            target = activeTarget,
+                            action = "set_require_lease",
+                            arg = (!leaseRequired).toString(),
+                            onDone = onRefresh,
+                        )
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (leaseRequired) ZincColors.AccentBlue else ZincColors.BorderCard,
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = ZincColors.ButtonNeutral,
+                        contentColor = if (leaseRequired) ZincColors.AccentBlue else ZincColors.TextPrimary,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
+                ) {
+                    Icon(Icons.Outlined.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (leaseRequired) "Unlock Gate" else "Require Lease",
+                        maxLines = 1,
+                        softWrap = false,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                    )
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun SegmentedPillTab(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun DeviceDetailScreen(
+    activity: FragmentActivity,
+    target: ManagedTargetRecord,
+    overview: RemoteTargetOverview?,
+    error: String?,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
 ) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) PapzColors.SecondaryContainer else androidx.compose.ui.graphics.Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(vertical = 9.dp, horizontal = 6.dp),
-        contentAlignment = Alignment.Center,
+    val context = LocalContext.current
+    var showAddCidrDialog by remember { mutableStateOf(false) }
+    var cidrDraft by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ZincColors.Canvas)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) PapzColors.OnSecondaryContainer else PapzColors.TextMuted,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
+        // 1. Clean Top Bar (Back + Centered Device Name + Status Pill)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            ZincCircleIconButton(
+                icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                contentDescription = "Back",
+                onClick = onBack,
+            )
+
+            Text(
+                text = overview?.deviceName ?: target.deviceName,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = ZincColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 10.dp).weight(1f),
+            )
+
+            val (pillText, dotColor) = when {
+                error != null -> "Offline" to ZincColors.TextMuted
+                overview?.paused == true -> "Paused" to ZincColors.DestructiveText
+                overview != null -> "Active" to ZincColors.SuccessEmerald
+                else -> "Syncing" to ZincColors.AccentBlue
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = ZincColors.Control,
+                border = BorderStroke(1.dp, ZincColors.BorderCard),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ZincStatusDot(color = dotColor)
+                    Text(
+                        text = pillText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = ZincColors.TextPrimary,
+                    )
+                }
+            }
+        }
+
+        if (error != null) {
+            Text(
+                text = "Device unreachable: $error",
+                style = MaterialTheme.typography.bodySmall,
+                color = ZincColors.DestructiveText,
+            )
+        }
+
+        // 2. Access & Safety Grouped Card
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ZincSectionHeader(title = "Access & Safety")
+            ZincGroupedCard {
+                val leaseRequired = overview?.requireLease == true
+                ZincToggleRow(
+                    title = "Require biometric lease",
+                    description = "Ask for your fingerprint or screen lock before AI agents can control this phone.",
+                    checked = leaseRequired,
+                    enabled = overview != null,
+                    onCheckedChange = { next ->
+                        sendRemoteAdminWithApproval(
+                            activity = activity,
+                            target = target,
+                            action = "set_require_lease",
+                            arg = next.toString(),
+                            onDone = onRefresh,
+                        )
+                    },
+                )
+                ZincInsetDivider()
+                val isPaused = overview?.paused == true
+                ZincRow(
+                    title = if (isPaused) "Resume AI Access" else "Kill Switch",
+                    subtitle = if (isPaused) {
+                        "Device is paused — tap to restore remote status & leases"
+                    } else {
+                        "Pause all AI & ADB status immediately"
+                    },
+                    leadingIcon = Icons.Outlined.PowerSettingsNew,
+                    leadingIconTint = if (isPaused) ZincColors.SuccessEmerald else ZincColors.DestructiveText,
+                    destructive = !isPaused,
+                    onClick = if (overview != null) {
+                        {
+                            sendRemoteAdminWithApproval(
+                                activity = activity,
+                                target = target,
+                                action = if (isPaused) "resume" else "pause",
+                                arg = "",
+                                onDone = onRefresh,
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                )
+            }
+        }
+
+        // 3. Connection Telemetry Grouped Card
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ZincSectionHeader(title = "Connection")
+            ZincGroupedCard {
+                ZincValueRow(label = "Endpoint", value = "${target.hostIp}:${target.port}")
+                ZincInsetDivider()
+                ZincValueRow(label = "TLS Pin", value = target.pinnedCertSha256.take(12))
+                ZincInsetDivider()
+                ZincValueRow(
+                    label = "Wireless ADB",
+                    value = overview?.adbConnectPort?.toString() ?: "waiting",
+                )
+            }
+        }
+
+        // 4. Firewall CIDRs Grouped Card
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ZincSectionHeader(
+                title = "Firewall CIDRs",
+                trailing = {
+                    TextButton(
+                        enabled = overview != null,
+                        onClick = { showAddCidrDialog = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(Icons.Outlined.Add, contentDescription = null, tint = ZincColors.AccentBlue, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Add", color = ZincColors.AccentBlue, fontWeight = FontWeight.Medium)
+                    }
+                },
+            )
+            ZincGroupedCard {
+                val cidrs = overview?.allowedCidrs.orEmpty()
+                if (cidrs.isEmpty()) {
+                    ZincRow(title = "Waiting for firewall rules...", subtitle = null)
+                } else {
+                    for ((idx, cidr) in cidrs.withIndex()) {
+                        if (idx > 0) ZincInsetDivider()
+                        val isUsb = cidr == "127.0.0.1/32"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 13.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = cidr,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = ZincColors.TextPrimary,
+                            )
+                            if (isUsb) {
+                                Text(
+                                    text = "USB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ZincColors.TextMuted,
+                                )
+                            } else {
+                                IconButton(
+                                    onClick = {
+                                        sendRemoteAdminWithApproval(
+                                            activity = activity,
+                                            target = target,
+                                            action = "remove_cidr",
+                                            arg = cidr,
+                                            onDone = onRefresh,
+                                        )
+                                    },
+                                    modifier = Modifier.size(30.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Remove $cidr",
+                                        tint = ZincColors.TextMuted,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Paired Hosts Grouped Card
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ZincSectionHeader(title = "Paired hosts")
+            ZincGroupedCard {
+                val hosts = overview?.pairedHosts.orEmpty()
+                if (hosts.isEmpty()) {
+                    ZincRow(title = "No paired hosts reported")
+                } else {
+                    for ((idx, h) in hosts.withIndex()) {
+                        if (idx > 0) ZincInsetDivider()
+                        ZincRow(
+                            title = h.hostName,
+                            subtitle = "${h.peerIp} · ${h.hostId}",
+                            trailingContent = {
+                                TextButton(
+                                    onClick = {
+                                        sendRemoteAdminWithApproval(
+                                            activity = activity,
+                                            target = target,
+                                            action = "revoke_host",
+                                            arg = h.hostId,
+                                            onDone = onRefresh,
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text("Revoke", color = ZincColors.DestructiveText, fontWeight = FontWeight.Medium)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddCidrDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddCidrDialog = false },
+            containerColor = ZincColors.Card,
+            title = { Text("Add Allowed CIDR", color = ZincColors.TextPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = cidrDraft,
+                    onValueChange = { cidrDraft = it },
+                    label = { Text("IPv4 or CIDR") },
+                    placeholder = { Text("192.168.1.0/24") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val parsed = Ipv4Cidr.parse(cidrDraft)
+                        if (parsed == null) {
+                            Toast.makeText(context, "Invalid IPv4/CIDR", Toast.LENGTH_SHORT).show()
+                        } else {
+                            showAddCidrDialog = false
+                            sendRemoteAdminWithApproval(
+                                activity = activity,
+                                target = target,
+                                action = "add_cidr",
+                                arg = parsed.canonical,
+                                onDone = {
+                                    cidrDraft = ""
+                                    onRefresh()
+                                },
+                            )
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ZincColors.PrimaryBlue,
+                        contentColor = ZincColors.OnPrimary,
+                    ),
+                ) {
+                    Text("Add")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddCidrDialog = false }) {
+                    Text("Cancel", color = ZincColors.TextMuted)
+                }
+            },
         )
     }
 }

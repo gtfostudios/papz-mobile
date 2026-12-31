@@ -17,7 +17,7 @@ use std::time::Duration;
 
 pub const HELPER_SOCKET_NAME: &str = "papz_mobile_helper";
 pub const HELPER_REMOTE_PATH: &str = "/data/local/tmp/papz-helper.dex";
-pub const HELPER_EXPECTED_VERSION: &str = "0.1.3";
+pub const HELPER_EXPECTED_VERSION: &str = "0.1.7";
 
 const HELPER_DEX_BYTES: &[u8] = include_bytes!("../assets/papz-helper.dex");
 
@@ -170,6 +170,38 @@ impl AndroidDevice {
             ));
         }
         Ok(body)
+    }
+
+    /// Captures, downscales, and WebP-encodes directly on-device before transmitting over ADB
+    /// (typically 20-35 KB instead of 1.5-3.0 MB raw PNG — 60-100x less Wireless ADB traffic).
+    pub async fn helper_screencap_webp(
+        &self,
+        max_dim: u32,
+        quality: u8,
+    ) -> Result<(u32, u32, Vec<u8>), AdbError> {
+        let req = format!("SCREENCAP_WEBP {} {}\n", max_dim, quality.clamp(40, 100));
+        let (ok, body) = self
+            .wire()
+            .device_abstract_exchange(
+                self.serial(),
+                HELPER_SOCKET_NAME,
+                req.as_bytes(),
+                MAX_BINARY_PAYLOAD_BYTES,
+            )
+            .await?;
+        if !ok {
+            return Err(AdbError::ProtocolFail(
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+        if body.len() < 20 || &body[8..12] != b"RIFF" || &body[16..20] != b"WEBP" {
+            return Err(AdbError::MalformedResponse(
+                "helper SCREENCAP_WEBP did not return valid WebP payload".to_string(),
+            ));
+        }
+        let width = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let height = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+        Ok((width, height, body[8..].to_vec()))
     }
 
     pub async fn helper_ui_xml(&self) -> Result<String, AdbError> {

@@ -11,7 +11,8 @@ use std::time::Instant;
 use thiserror::Error;
 
 const LMI1_MAGIC: &[u8; 4] = b"LMI1";
-const LMIREC_MAGIC: &[u8; 8] = b"LMIREC01";
+const LMIREC_MAGIC_V1: &[u8; 8] = b"LMIREC01";
+const LMIREC_MAGIC_V2_LZ4: &[u8; 8] = b"LMIREC02";
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_DISPLAY_TILE: u8 = 0x02;
@@ -214,7 +215,7 @@ impl MobileRecorder {
             }
         }
         let mut writer = BufWriter::new(File::create(path)?);
-        writer.write_all(LMIREC_MAGIC)?;
+        writer.write_all(LMIREC_MAGIC_V2_LZ4)?;
         let mut rec = Self {
             writer,
             encoder: SessionEncoder::new(false)?,
@@ -230,10 +231,13 @@ impl MobileRecorder {
 
     fn record_frame(&mut self, frame: &Frame) -> Result<(), RecordError> {
         let encoded = self.encoder.encode(frame)?;
+        // Compress frame payload with bomb-capped pure-Rust `sqwsh::lz4`.
+        let compressed = sqwsh::lz4::compress_block(&encoded);
         let ts_us = self.started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         self.writer.write_all(&ts_us.to_be_bytes())?;
-        self.writer.write_all(&(encoded.len() as u32).to_be_bytes())?;
-        self.writer.write_all(&encoded)?;
+        self.writer
+            .write_all(&(compressed.len() as u32).to_be_bytes())?;
+        self.writer.write_all(&compressed)?;
         self.frames_written += 1;
         Ok(())
     }
@@ -300,9 +304,13 @@ pub fn inspect_lmirec(path: &Path) -> Result<ReplaySummary, RecordError> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut magic = [0u8; 8];
     reader.read_exact(&mut magic)?;
-    if &magic != LMIREC_MAGIC {
+    let lz4_compressed = if &magic == LMIREC_MAGIC_V2_LZ4 {
+        true
+    } else if &magic == LMIREC_MAGIC_V1 {
+        false
+    } else {
         return Err(RecordError::Format("invalid .lmirec file header".to_string()));
-    }
+    };
 
     let mut summary = ReplaySummary {
         total_frames: 0,
@@ -329,7 +337,13 @@ pub fn inspect_lmirec(path: &Path) -> Result<ReplaySummary, RecordError> {
         }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf)?;
-        let frame = decode_frame(&buf)?;
+        let raw_frame = if lz4_compressed {
+            sqwsh::lz4::decompress_block(&buf, 64 * 1024 * 1024)
+                .map_err(|e| RecordError::Format(format!("sqwsh lz4 decompress: {e}")))?
+        } else {
+            buf
+        };
+        let frame = decode_frame(&raw_frame)?;
         summary.total_frames += 1;
         summary.duration_ms = ts_us / 1000;
         match frame {

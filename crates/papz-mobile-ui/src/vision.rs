@@ -1,30 +1,24 @@
-//! Standalone pure-Rust screenshot pipeline: downscaling + PNG/WebP encoding (`image`),
-//! 64-bit `dHash` settle/stuck detection, `8×8` SSIM visual regression heatmaps,
-//! and Set-of-Mark `[1]..[N]` overlay rendering (`#![forbid(unsafe_code)]`).
+//! High-speed screenshot pipeline backed by public `piccy` (SIMD Lanczos3 downscaling,
+//! lossy quality-controlled WebP/PNG encoding, 64-bit `dHash`, `8×8` SSIM visual regression
+//! thermal heatmaps) plus crisp Set-of-Mark `[1]..[N]` overlay rendering (`#![forbid(unsafe_code)]`).
 
-use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbaImage};
 use papz_mobile_core::UiNode;
+pub use piccy::diff::SsimDiffResult;
+use piccy::diff::compare_png_ssim_heatmap;
+use piccy::{analyze_image, process_image, ProcessOptions};
 use serde::Serialize;
 use std::io::Cursor;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum VisionError {
+    #[error("piccy image processing failed (code {0})")]
+    Piccy(u32),
     #[error("image decode/encode failed: {0}")]
     Image(String),
     #[error("visual regression SSIM comparison failed (invalid PNG inputs)")]
     SsimFailed,
-}
-
-/// Result of an `8×8` luminance SSIM visual-regression comparison + thermal heatmap PNG.
-#[derive(Debug, Clone)]
-pub struct SsimDiffResult {
-    pub mean_ssim: f64,
-    pub min_block_ssim: f64,
-    pub changed_blocks: u32,
-    pub total_blocks: u32,
-    pub heatmap_png: Vec<u8>,
 }
 
 /// Encoded screenshot ready for MCP image transport or disk output.
@@ -54,44 +48,58 @@ pub struct SetOfMarkEntry {
     pub center_y: i32,
 }
 
-/// Downscales and encodes a raw device PNG screenshot into WebP or PNG.
+/// Downscales and encodes a raw device PNG screenshot into lossy WebP or fast PNG via `piccy`.
 pub fn encode_for_agent(
     raw_png: &[u8],
     format: &str,
-    _quality: u8,
+    quality: u8,
     max_dimension: u32,
 ) -> Result<EncodedImage, VisionError> {
-    let img = image::load_from_memory(raw_png).map_err(|e| VisionError::Image(e.to_string()))?;
-    let dhash = compute_dhash_from_image(&img);
-
-    let resized = resize_to_max(img, max_dimension);
-    let (width, height) = resized.dimensions();
-
-    let is_png = format.eq_ignore_ascii_case("png");
-    let (img_fmt, mime_type) = if is_png {
-        (ImageFormat::Png, "image/png")
+    let fmt = if format.eq_ignore_ascii_case("png") {
+        "png"
     } else {
-        (ImageFormat::WebP, "image/webp")
+        "webp"
+    };
+    let mime_type = if fmt == "png" {
+        "image/png"
+    } else {
+        "image/webp"
     };
 
-    let mut buf = Cursor::new(Vec::with_capacity((width * height / 4) as usize));
-    resized
-        .write_to(&mut buf, img_fmt)
-        .map_err(|e| VisionError::Image(e.to_string()))?;
-
+    let dhash = analyze_image(raw_png).map(|a| a.dhash).unwrap_or_default();
+    let opts = ProcessOptions {
+        format: fmt.to_string(),
+        quality: quality.clamp(40, 100),
+        max_dimension,
+        png_compression: "fast".to_string(),
+        ..ProcessOptions::default()
+    };
+    let processed = process_image(raw_png, &opts).map_err(VisionError::Piccy)?;
     Ok(EncodedImage {
-        bytes: buf.into_inner(),
-        width,
-        height,
+        bytes: processed.bytes,
+        width: processed.width,
+        height: processed.height,
         mime_type,
         dhash,
     })
 }
 
-/// Computes the 64-bit `dHash` hex string of a PNG/WebP frame.
+/// Wraps an already-encoded on-device WebP screenshot (`SCREENCAP_WEBP`) with its `piccy` `dHash`.
+pub fn wrap_preencoded_webp(width: u32, height: u32, webp_bytes: Vec<u8>) -> EncodedImage {
+    let dhash = analyze_image(&webp_bytes).map(|a| a.dhash).unwrap_or_default();
+    EncodedImage {
+        bytes: webp_bytes,
+        width,
+        height,
+        mime_type: "image/webp",
+        dhash,
+    }
+}
+
+/// Computes the 64-bit `dHash` hex string of a PNG/WebP frame via `piccy::analyze_image`.
 pub fn compute_dhash(image_bytes: &[u8]) -> Result<String, VisionError> {
-    let img = image::load_from_memory(image_bytes).map_err(|e| VisionError::Image(e.to_string()))?;
-    Ok(compute_dhash_from_image(&img))
+    let analysis = analyze_image(image_bytes).map_err(VisionError::Piccy)?;
+    Ok(analysis.dhash)
 }
 
 /// Computes Hamming distance (`0..=64`) between two 16-hex-char `dHash` strings.
@@ -103,120 +111,12 @@ pub fn dhash_distance(a: &str, b: &str) -> u32 {
     }
 }
 
-/// Runs an `8×8` block luminance SSIM visual regression diff + thermal heatmap PNG generator.
+/// Runs `piccy`'s SIMD `8×8` SSIM visual regression diff + thermal heatmap PNG generator.
 pub fn compare_visual_regression(
     baseline_png: &[u8],
     current_png: &[u8],
 ) -> Result<SsimDiffResult, VisionError> {
-    let base_img = image::load_from_memory(baseline_png)
-        .map_err(|_| VisionError::SsimFailed)?
-        .into_rgba8();
-    let curr_raw = image::load_from_memory(current_png).map_err(|_| VisionError::SsimFailed)?;
-    let (w, h) = base_img.dimensions();
-    if w < 8 || h < 8 {
-        return Err(VisionError::SsimFailed);
-    }
-    let curr_img = if curr_raw.dimensions() == (w, h) {
-        curr_raw.into_rgba8()
-    } else {
-        curr_raw.resize_exact(w, h, FilterType::Triangle).into_rgba8()
-    };
-
-    let base_px = base_img.as_raw();
-    let curr_px = curr_img.as_raw();
-    let mut heat = curr_px.clone();
-
-    // Standard Wang et al. SSIM luminance constants for 8-bit [0, 255].
-    const C1: f64 = 6.5025;
-    const C2: f64 = 58.5225;
-    const BLOCK: u32 = 8;
-
-    let bx_count = w / BLOCK;
-    let by_count = h / BLOCK;
-    let total_blocks = bx_count.saturating_mul(by_count);
-    if total_blocks == 0 {
-        return Err(VisionError::SsimFailed);
-    }
-
-    let mut sum_ssim = 0.0f64;
-    let mut min_ssim = 1.0f64;
-    let mut changed_blocks = 0u32;
-
-    for by in 0..by_count {
-        for bx in 0..bx_count {
-            let mut sx = 0.0f64;
-            let mut sy = 0.0f64;
-            let mut sx2 = 0.0f64;
-            let mut sy2 = 0.0f64;
-            let mut sxy = 0.0f64;
-
-            for dy in 0..BLOCK {
-                let y = by * BLOCK + dy;
-                let row = (y as usize) * (w as usize) * 4;
-                for dx in 0..BLOCK {
-                    let off = row + ((bx * BLOCK + dx) as usize) * 4;
-                    let lx = luma(base_px[off], base_px[off + 1], base_px[off + 2]);
-                    let ly = luma(curr_px[off], curr_px[off + 1], curr_px[off + 2]);
-                    sx += lx;
-                    sy += ly;
-                    sx2 += lx * lx;
-                    sy2 += ly * ly;
-                    sxy += lx * ly;
-                }
-            }
-
-            let n = (BLOCK * BLOCK) as f64;
-            let ux = sx / n;
-            let uy = sy / n;
-            let vx = (sx2 / n - ux * ux).max(0.0);
-            let vy = (sy2 / n - uy * uy).max(0.0);
-            let cov = sxy / n - ux * uy;
-            let num = (2.0 * ux * uy + C1) * (2.0 * cov + C2);
-            let den = (ux * ux + uy * uy + C1) * (vx + vy + C2);
-            let ssim = (num / den).clamp(-1.0, 1.0);
-
-            sum_ssim += ssim;
-            if ssim < min_ssim {
-                min_ssim = ssim;
-            }
-            if ssim < 0.98 {
-                changed_blocks += 1;
-                let severity = ((1.0 - ssim) / 0.35).clamp(0.0, 1.0);
-                let overlay = [
-                    255u8,
-                    ((1.0 - severity) * 180.0) as u8,
-                    0u8,
-                ];
-                let alpha = 0.35 + severity * 0.45;
-                for dy in 0..BLOCK {
-                    let y = by * BLOCK + dy;
-                    let row = (y as usize) * (w as usize) * 4;
-                    for dx in 0..BLOCK {
-                        let off = row + ((bx * BLOCK + dx) as usize) * 4;
-                        for c in 0..3 {
-                            let orig = f64::from(heat[off + c]);
-                            let blended = orig * (1.0 - alpha) + f64::from(overlay[c]) * alpha;
-                            heat[off + c] = blended.round().clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let heat_img = RgbaImage::from_raw(w, h, heat).ok_or(VisionError::SsimFailed)?;
-    let mut png_buf = Cursor::new(Vec::with_capacity((w * h / 4) as usize));
-    heat_img
-        .write_to(&mut png_buf, ImageFormat::Png)
-        .map_err(|e| VisionError::Image(e.to_string()))?;
-
-    Ok(SsimDiffResult {
-        mean_ssim: sum_ssim / (total_blocks as f64),
-        min_block_ssim: min_ssim,
-        changed_blocks,
-        total_blocks,
-        heatmap_png: png_buf.into_inner(),
-    })
+    compare_png_ssim_heatmap(baseline_png, current_png).ok_or(VisionError::SsimFailed)
 }
 
 /// Draws numbered Set-of-Mark `[1]..[N]` boxes and crisp bitmap badges onto a screenshot.
@@ -307,39 +207,6 @@ pub fn annotate_set_of_mark(
         image: encoded,
         marks,
     })
-}
-
-fn resize_to_max(img: DynamicImage, max_dimension: u32) -> DynamicImage {
-    if max_dimension == 0 {
-        return img;
-    }
-    let (w, h) = img.dimensions();
-    let longest = w.max(h);
-    if longest <= max_dimension {
-        return img;
-    }
-    let scale = f64::from(max_dimension) / f64::from(longest);
-    let new_w = ((f64::from(w) * scale).round() as u32).max(1);
-    let new_h = ((f64::from(h) * scale).round() as u32).max(1);
-    img.resize_exact(new_w, new_h, FilterType::Triangle)
-}
-
-fn compute_dhash_from_image(img: &DynamicImage) -> String {
-    let gray = img.resize_exact(9, 8, FilterType::Triangle).into_luma8();
-    let mut bits = 0u64;
-    for y in 0..8u32 {
-        for x in 0..8u32 {
-            let left = gray.get_pixel(x, y)[0];
-            let right = gray.get_pixel(x + 1, y)[0];
-            bits = (bits << 1) | u64::from(left > right);
-        }
-    }
-    format!("{bits:016x}")
-}
-
-#[inline]
-fn luma(r: u8, g: u8, b: u8) -> f64 {
-    0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)
 }
 
 #[allow(clippy::too_many_arguments)]

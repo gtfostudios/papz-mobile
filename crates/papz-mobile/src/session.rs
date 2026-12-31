@@ -18,7 +18,7 @@ use papz_mobile_flutter::{
 use papz_mobile_ui::{
     annotate_set_of_mark, audit_mobile_ui, compare_visual_regression, compute_dhash,
     dhash_distance, encode_for_agent, format_snapshot, format_snapshot_diff, parse_android_ui_xml,
-    AnnotatedScreen, EncodedImage, MobileAuditReport, ParseUiOptions,
+    wrap_preencoded_webp, AnnotatedScreen, EncodedImage, MobileAuditReport, ParseUiOptions,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -389,7 +389,8 @@ impl MobileSession {
         Ok(latest)
     }
 
-    /// Captures and encodes a screenshot via `piccy`, optionally writing safely to disk.
+    /// Captures and encodes a screenshot (on-device `SCREENCAP_WEBP` fast-path -> `piccy` fallback),
+    /// optionally writing safely to disk.
     pub async fn screenshot(
         &mut self,
         serial_override: Option<&str>,
@@ -399,11 +400,27 @@ impl MobileSession {
         wait_settle: bool,
         save_path: Option<&Path>,
     ) -> Result<EncodedImage> {
-        let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
-        let fmt = format.unwrap_or(&self.config.capture.default_format);
+        let fmt = format
+            .unwrap_or(&self.config.capture.default_format)
+            .to_string();
         let qual = quality.unwrap_or(self.config.capture.default_quality);
         let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
-        let encoded = encode_for_agent(&raw_png, fmt, qual, max_dim)?;
+
+        // Fast path for WebP: downscale + compress directly on-device via `papz-helper.dex`
+        // (~25 KB over Wireless ADB vs ~2 MB raw PNG).
+        let encoded = if !wait_settle && !fmt.eq_ignore_ascii_case("png") {
+            let dev = self.active_device(serial_override).await?;
+            let _ = dev.ensure_helper().await;
+            if let Ok((w, h, webp)) = dev.helper_screencap_webp(max_dim, qual).await {
+                wrap_preencoded_webp(w, h, webp)
+            } else {
+                let raw_png = self.capture_raw_png(serial_override, false).await?;
+                encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+            }
+        } else {
+            let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
+            encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+        };
         if let Some(path) = save_path {
             save_output_bytes(path, &encoded.bytes)?;
         }

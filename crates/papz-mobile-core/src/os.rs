@@ -143,7 +143,17 @@ fn is_stale_lockfile(path: &Path) -> bool {
         Ok(s) => s,
         Err(_) => return false,
     };
-    let pid: u32 = match raw.trim().parse() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        // Recover 0-byte lockfiles left behind by SIGKILL or prior flock-based versions.
+        return std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age > Duration::from_secs(2))
+            .unwrap_or(false);
+    }
+    let pid: u32 = match trimmed.parse() {
         Ok(p) if p > 0 => p,
         _ => return false,
     };

@@ -15,6 +15,7 @@ papz-mobile-core.workspace = true
 papz-mobile-ui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqwsh.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
