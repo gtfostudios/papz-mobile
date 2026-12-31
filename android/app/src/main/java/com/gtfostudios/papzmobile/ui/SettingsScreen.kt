@@ -43,7 +43,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.gtfostudios.papzmobile.BuildConfig
@@ -160,7 +159,7 @@ fun SettingsScreen(
                     title = "Version",
                     leadingIcon = Icons.Outlined.Info,
                     trailingText = "${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})",
-                    trailingMonospace = true,
+                    trailingTabular = true,
                 )
 
                 if (BuildConfig.UPDATER_ENABLED && AppUpdater.isSupported) {
@@ -194,6 +193,7 @@ fun SettingsScreen(
                         leadingIconTint = if (updateStatus is UpdateStatus.Available) ZincColors.AccentBlue else ZincColors.TextSecondary,
                         trailingText = updateTrailing,
                         trailingTextColor = updateColor,
+                        trailingTabular = true,
                         showChevron = true,
                         onClick = {
                             when (val st = updateStatus) {
@@ -375,7 +375,7 @@ fun SettingsScreen(
             title = { Text("Open Source Licenses", color = ZincColors.TextPrimary) },
             text = {
                 Text(
-                    text = "Papz is dual-licensed under MIT OR Apache-2.0.\n\nIncluded open-source Android libraries:\n• AndroidX Jetpack Compose & Material 3 (Apache-2.0)\n• AndroidX Biometric, Fragment & WorkManager (Apache-2.0)\n• Kotlinx Coroutines (Apache-2.0)\n• ZXing Core QR Encoder (Apache-2.0)",
+                    text = "Papz is dual-licensed under MIT OR Apache-2.0.\n\nIncluded open-source Android libraries & fonts:\n• AndroidX Jetpack Compose & Material 3 (Apache-2.0)\n• AndroidX Biometric, Fragment & WorkManager (Apache-2.0)\n• Kotlinx Coroutines (Apache-2.0)\n• ZXing Core QR Encoder (Apache-2.0)\n• Google Sans Flex & Google Sans Code (SIL OFL-1.1)",
                     style = MaterialTheme.typography.bodySmall,
                     color = ZincColors.TextSecondary,
                 )

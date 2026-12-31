@@ -41,7 +41,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -148,12 +147,14 @@ fun ZincRow(
     title: String,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    subtitleMonospace: Boolean = false,
     leadingIcon: ImageVector? = null,
     leadingIconTint: Color = ZincColors.TextSecondary,
     leadingDotColor: Color? = null,
     trailingText: String? = null,
     trailingTextColor: Color = ZincColors.TextMuted,
     trailingMonospace: Boolean = false,
+    trailingTabular: Boolean = false,
     showChevron: Boolean = false,
     destructive: Boolean = false,
     trailingContent: (@Composable RowScope.() -> Unit)? = null,
@@ -194,6 +195,7 @@ fun ZincRow(
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
+                    fontFamily = if (subtitleMonospace) ZincCodeFamily else ZincSansFamily,
                     color = ZincColors.TextMuted,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -203,10 +205,11 @@ fun ZincRow(
 
         if (!trailingText.isNullOrBlank()) {
             Spacer(Modifier.width(8.dp))
+            val baseTrailingStyle = MaterialTheme.typography.bodySmall
             Text(
                 text = trailingText,
-                style = MaterialTheme.typography.bodySmall,
-                fontFamily = if (trailingMonospace) FontFamily.Monospace else FontFamily.Default,
+                style = if (!trailingMonospace && trailingTabular) baseTrailingStyle.withTabularNumbers() else baseTrailingStyle,
+                fontFamily = if (trailingMonospace) ZincCodeFamily else ZincSansFamily,
                 color = trailingTextColor,
                 maxLines = 1,
             )
@@ -233,6 +236,7 @@ fun ZincValueRow(
     value: String,
     modifier: Modifier = Modifier,
     monospace: Boolean = true,
+    tabular: Boolean = false,
 ) {
     Row(
         modifier = modifier
@@ -248,10 +252,11 @@ fun ZincValueRow(
             maxLines = 1,
         )
         Spacer(Modifier.width(12.dp))
+        val baseValueStyle = MaterialTheme.typography.bodyMedium
         Text(
             text = value,
-            style = MaterialTheme.typography.bodyMedium,
-            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+            style = if (!monospace && tabular) baseValueStyle.withTabularNumbers() else baseValueStyle,
+            fontFamily = if (monospace) ZincCodeFamily else ZincSansFamily,
             fontWeight = FontWeight.Medium,
             color = ZincColors.TextPrimary,
             maxLines = 1,
@@ -350,8 +355,8 @@ fun ZincQrPairCard(
                 )
                 Text(
                     text = statusRight,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
+                    fontFamily = ZincSansFamily,
                     color = if (statusHighlight) ZincColors.AccentBlue else ZincColors.TextMuted,
                 )
             }
@@ -383,7 +388,7 @@ fun ZincQrPairCard(
                         text = codeSpaced,
                         fontSize = 30.sp,
                         letterSpacing = 4.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = ZincCodeFamily,
                         fontWeight = FontWeight.Bold,
                         color = ZincColors.AccentBlue,
                     )

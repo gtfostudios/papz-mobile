@@ -48,7 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,12 +59,14 @@ import com.gtfostudios.papzmobile.service.CompanionService
 import com.gtfostudios.papzmobile.service.CompanionState
 import com.gtfostudios.papzmobile.service.CompanionUiState
 import com.gtfostudios.papzmobile.ui.zinc.ZincCircleIconButton
+import com.gtfostudios.papzmobile.ui.zinc.ZincCodeFamily
 import com.gtfostudios.papzmobile.ui.zinc.ZincColors
 import com.gtfostudios.papzmobile.ui.zinc.ZincGroupedCard
 import com.gtfostudios.papzmobile.ui.zinc.ZincInsetDivider
 import com.gtfostudios.papzmobile.ui.zinc.ZincQrPairCard
 import com.gtfostudios.papzmobile.ui.zinc.ZincRow
 import com.gtfostudios.papzmobile.ui.zinc.ZincStatusDot
+import com.gtfostudios.papzmobile.ui.zinc.withTabularNumbers
 import kotlinx.coroutines.delay
 
 /**
@@ -220,7 +221,7 @@ fun DevTargetConsole(
                 Text(
                     text = "${ui.wifiIp ?: "Wi-Fi"}:${CompanionServer.DEFAULT_PORT}",
                     style = MaterialTheme.typography.titleMedium,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = ZincCodeFamily,
                     fontWeight = FontWeight.SemiBold,
                     color = ZincColors.TextPrimary,
                 )
@@ -297,8 +298,7 @@ fun DevTargetConsole(
                         }
                         Text(
                             text = "${req.scope.uppercase()} · ${req.ttlSecs / 60}m",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
                             color = ZincColors.TextMuted,
                         )
                     }
@@ -374,7 +374,7 @@ fun DevTargetConsole(
             ZincRow(
                 title = "Firewall CIDRs",
                 trailingText = ui.allowedCidrs.size.toString(),
-                trailingMonospace = true,
+                trailingTabular = true,
                 showChevron = true,
                 onClick = { showFirewallSheet = true },
             )
@@ -382,7 +382,7 @@ fun DevTargetConsole(
             ZincRow(
                 title = "Paired hosts",
                 trailingText = ui.pairedHosts.size.toString(),
-                trailingMonospace = true,
+                trailingTabular = true,
                 showChevron = true,
                 onClick = { showHostsSheet = true },
             )
@@ -425,7 +425,7 @@ fun DevTargetConsole(
                             label = {
                                 Text(
                                     text = if (isUsb) "$cidr (USB)" else "$cidr ✕",
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = ZincCodeFamily,
                                     fontSize = 12.sp,
                                 )
                             },
@@ -510,7 +510,7 @@ fun DevTargetConsole(
                         for (ip in ui.blockedIps) {
                             AssistChip(
                                 onClick = { CompanionState.addAllowedCidr("$ip/32") },
-                                label = { Text("+ Allow $ip", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+                                label = { Text("+ Allow $ip", fontFamily = ZincCodeFamily, fontSize = 12.sp) },
                             )
                         }
                     }
@@ -553,7 +553,7 @@ fun DevTargetConsole(
                                 Text(
                                     text = "${h.peerIp} · ${h.hostId}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = ZincCodeFamily,
                                     color = ZincColors.TextMuted,
                                 )
                             }
@@ -581,7 +581,7 @@ fun DevTargetConsole(
                                 Text(
                                     text = a.approverId,
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontFamily = ZincCodeFamily,
                                     color = ZincColors.SuccessEmerald,
                                 )
                             }
@@ -684,7 +684,7 @@ private fun ZincMonoPill(text: String) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = ZincCodeFamily,
             color = ZincColors.TextSecondary,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
         )

@@ -19,6 +19,7 @@ import com.gtfostudios.papzmobile.service.CompanionState
 import com.gtfostudios.papzmobile.ui.CompanionScreen
 import com.gtfostudios.papzmobile.ui.PairDeepLink
 import com.gtfostudios.papzmobile.ui.zinc.ZincDarkColorScheme
+import com.gtfostudios.papzmobile.ui.zinc.ZincTypography
 import com.gtfostudios.papzmobile.update.AppUpdater
 
 class MainActivity : FragmentActivity() {
@@ -62,7 +63,10 @@ class MainActivity : FragmentActivity() {
         }
 
         setContent {
-            MaterialTheme(colorScheme = ZincDarkColorScheme) {
+            MaterialTheme(
+                colorScheme = ZincDarkColorScheme,
+                typography = ZincTypography,
+            ) {
                 CompanionScreen(activity = this)
             }
         }

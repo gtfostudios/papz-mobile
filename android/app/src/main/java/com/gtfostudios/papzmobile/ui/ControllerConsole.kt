@@ -67,7 +67,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -84,6 +83,7 @@ import com.gtfostudios.papzmobile.service.CompanionState
 import com.gtfostudios.papzmobile.service.CompanionUiState
 import com.gtfostudios.papzmobile.service.PendingLeaseRequest
 import com.gtfostudios.papzmobile.ui.zinc.ZincCircleIconButton
+import com.gtfostudios.papzmobile.ui.zinc.ZincCodeFamily
 import com.gtfostudios.papzmobile.ui.zinc.ZincColors
 import com.gtfostudios.papzmobile.ui.zinc.ZincGroupedCard
 import com.gtfostudios.papzmobile.ui.zinc.ZincInsetDivider
@@ -93,6 +93,7 @@ import com.gtfostudios.papzmobile.ui.zinc.ZincSectionHeader
 import com.gtfostudios.papzmobile.ui.zinc.ZincStatusDot
 import com.gtfostudios.papzmobile.ui.zinc.ZincToggleRow
 import com.gtfostudios.papzmobile.ui.zinc.ZincValueRow
+import com.gtfostudios.papzmobile.ui.zinc.withTabularNumbers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -434,7 +435,7 @@ fun ControllerConsole(
                     Text(
                         text = "QR TLS Pin Lock: $expectedFpPrefix...",
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = ZincCodeFamily,
                         color = ZincColors.SuccessEmerald,
                     )
                 }
@@ -624,7 +625,7 @@ private fun ControllerHomeScreen(
                         } else {
                             "Controller · Inbound OFF"
                         },
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall.withTabularNumbers(),
                         color = if (ui.localTestActive) ZincColors.AccentBlue else ZincColors.TextMuted,
                     )
                 }
@@ -668,8 +669,7 @@ private fun ControllerHomeScreen(
                         }
                         Text(
                             text = "${req.scope.uppercase()} · ${req.ttlSecs / 60}m",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
                             color = ZincColors.TextMuted,
                         )
                     }
@@ -764,8 +764,7 @@ private fun ControllerHomeScreen(
                             }
                             Text(
                                 text = "$localRemLabel left",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelMedium.withTabularNumbers(),
                                 color = ZincColors.AccentBlue,
                             )
                         }
@@ -774,7 +773,7 @@ private fun ControllerHomeScreen(
                         Text(
                             text = "${ui.wifiIp ?: "LAN"}:${CompanionServer.DEFAULT_PORT} · ADB ${ui.adbConnectPort ?: "waiting"} · Lease Gate ON · Fence: $fenceLabel",
                             style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = ZincCodeFamily,
                             color = ZincColors.TextMuted,
                         )
 
@@ -1221,7 +1220,7 @@ private fun DeviceDetailScreen(
                             Text(
                                 text = cidr,
                                 style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontFamily.Monospace,
+                                fontFamily = ZincCodeFamily,
                                 color = ZincColors.TextPrimary,
                             )
                             if (isUsb) {
@@ -1270,6 +1269,7 @@ private fun DeviceDetailScreen(
                         ZincRow(
                             title = h.hostName,
                             subtitle = "${h.peerIp} · ${h.hostId}",
+                            subtitleMonospace = true,
                             trailingContent = {
                                 TextButton(
                                     onClick = {
