@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod driver;
 pub mod lease;
 pub mod net;
 pub mod os;
@@ -16,6 +17,11 @@ pub mod types;
 pub use config::{
     AdbConfig, CaptureConfig, ConfigError, LoadedConfig, McpConfig, MobileConfig, NetworkConfig,
     PolicyConfig,
+};
+pub use driver::{
+    DeviceDriver, DeviceOrientation, DriverCapabilities, FileTransferExt, RemoteFileEntry,
+    SystemStateExt, TelemetryExt, TelemetrySummary, VideoStreamConfig, VideoStreamExt,
+    VirtualDisplayExt, VirtualDisplaySpec,
 };
 pub use lease::{DeviceLease, LeaseError};
 pub use net::{normalize_ip, parse_ip, CidrSet, GcraLimiter, IpCidr};
@@ -32,6 +38,6 @@ pub use session_lease::{
     SignedSessionLease, TrustedApprover,
 };
 pub use types::{
-    DeviceDetails, DeviceInfo, DeviceState, MobileKey, Platform, Rect, SwipeDirection, Transport,
-    UiNode, UiSnapshot,
+    CoordScaleHint, CoordUnit, CropRegion, DeviceDetails, DeviceInfo, DeviceState, MobileKey,
+    Platform, Rect, SwipeDirection, Transport, UiNode, UiSnapshot,
 };

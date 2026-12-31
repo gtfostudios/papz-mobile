@@ -178,6 +178,11 @@ mod tests {
             screen_width: 1080,
             screen_height: 2400,
             total_raw_nodes: 2,
+            display_id: None,
+            scale_factor: None,
+            coord_unit: None,
+            blocking_dialog: None,
+            keyboard_visible: false,
             nodes: vec![UiNode {
                 ref_id: "e1".to_string(),
                 role: "button".to_string(),

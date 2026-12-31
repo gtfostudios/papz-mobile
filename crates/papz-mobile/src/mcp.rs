@@ -1,21 +1,27 @@
 //! Line-delimited JSON-RPC 2.0 MCP server over stdio.
 //!
 //! Invariant: `stdout` is strictly reserved for MCP JSON-RPC frames; all diagnostics go to `stderr`.
-//! Supports both `"standard"` (18 `mobile_*` tools) and `"code"` (token-lean 2-tool batch profile).
+//! Supports modular `--caps` profiles (`core` = 19 tools by default, plus opt-in `device`,
+//! `flutter`, `webview`, `media`, or `all` = 28 tools) and `--mode code` (2-tool batch profile).
 
 use crate::session::MobileSession;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
-use papz_mobile_core::CidrSet;
-use papz_mobile_core::SwipeDirection;
-use papz_mobile_proto::{
-    default_paired_store_path, discover_devices, DiscoverOptions, PairedDeviceStore,
-    COMPANION_DEFAULT_PORT,
+use papz_mobile_core::{
+    default_lease_store_path, parse_duration_secs, CidrSet, CropRegion, LeaseScope,
+    SessionLeaseStore, SwipeDirection,
 };
+use papz_mobile_proto::{
+    default_paired_store_path, discover_devices, fetch_companion_status, request_and_wait_lease,
+    request_companion_lease, DiscoverOptions, LeaseRequestParams, PairedDeviceRecord,
+    PairedDeviceStore, COMPANION_DEFAULT_PORT,
+};
+use papz_mobile_ui::{CompactDelta, UiSelector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
@@ -38,6 +44,81 @@ impl McpMode {
         } else {
             Self::Standard
         }
+    }
+}
+
+/// Modular capability groups exposed in `--mode standard` (`--caps core,device,...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpCapabilities {
+    pub core: bool,
+    pub device: bool,
+    pub flutter: bool,
+    pub webview: bool,
+    pub media: bool,
+}
+
+impl Default for McpCapabilities {
+    fn default() -> Self {
+        Self {
+            core: true,
+            device: false,
+            flutter: false,
+            webview: false,
+            media: false,
+        }
+    }
+}
+
+impl McpCapabilities {
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            core: true,
+            device: true,
+            flutter: true,
+            webview: true,
+            media: true,
+        }
+    }
+
+    /// Parses comma-separated capability names (`core`, `device`, `flutter`, `webview`, `media`, `all`).
+    pub fn parse(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut caps = Self {
+            core: false,
+            device: false,
+            flutter: false,
+            webview: false,
+            media: false,
+        };
+        let mut any = false;
+        for part in trimmed.split(',') {
+            let tok = part.trim().to_ascii_lowercase();
+            if tok.is_empty() {
+                continue;
+            }
+            any = true;
+            match tok.as_str() {
+                "core" => caps.core = true,
+                "device" => caps.device = true,
+                "flutter" => caps.flutter = true,
+                "webview" => caps.webview = true,
+                "media" => caps.media = true,
+                "all" => caps = Self::all(),
+                other => {
+                    bail!(
+                        "unknown MCP capability '{other}' (expected comma-separated core, device, flutter, webview, media, or all)"
+                    );
+                }
+            }
+        }
+        if !any {
+            return Ok(Self::default());
+        }
+        Ok(caps)
     }
 }
 
@@ -91,7 +172,11 @@ impl JsonRpcResponse {
 }
 
 /// Runs the stdio JSON-RPC 2.0 MCP server loop until EOF or SIGINT/SIGTERM.
-pub async fn run_stdio_server(session: Arc<Mutex<MobileSession>>, mode: McpMode) -> Result<()> {
+pub async fn run_stdio_server(
+    session: Arc<Mutex<MobileSession>>,
+    mode: McpMode,
+    caps: McpCapabilities,
+) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -118,17 +203,14 @@ pub async fn run_stdio_server(session: Arc<Mutex<MobileSession>>, mode: McpMode)
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reply) = handle_raw_frame(trimmed, &session, mode).await {
+        if let Some(reply) = handle_raw_frame(trimmed, &session, mode, caps).await {
             write_response(&mut stdout, &reply).await?;
         }
     }
     Ok(())
 }
 
-async fn write_response(
-    stdout: &mut tokio::io::Stdout,
-    resp: &JsonRpcResponse,
-) -> Result<()> {
+async fn write_response(stdout: &mut tokio::io::Stdout, resp: &JsonRpcResponse) -> Result<()> {
     let mut serialized = serde_json::to_string(resp)?;
     serialized.push('\n');
     stdout.write_all(serialized.as_bytes()).await?;
@@ -144,6 +226,7 @@ async fn handle_raw_frame(
     raw: &str,
     session: &Arc<Mutex<MobileSession>>,
     mode: McpMode,
+    caps: McpCapabilities,
 ) -> Option<JsonRpcResponse> {
     let req: JsonRpcRequest = match serde_json::from_str(raw) {
         Ok(r) => r,
@@ -181,7 +264,7 @@ async fn handle_raw_frame(
         "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
         "tools/list" => Some(JsonRpcResponse::ok(
             id,
-            json!({ "tools": list_tools(mode) }),
+            json!({ "tools": list_tools(mode, caps) }),
         )),
         "tools/call" => {
             let name = req
@@ -195,7 +278,7 @@ async fn handle_raw_frame(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            match dispatch_tool(name, &args, session).await {
+            match Box::pin(dispatch_tool(name, &args, session)).await {
                 Ok(content) => Some(JsonRpcResponse::ok(
                     id,
                     json!({ "content": content, "isError": false }),
@@ -217,22 +300,22 @@ async fn handle_raw_frame(
     }
 }
 
-fn list_tools(mode: McpMode) -> Vec<Value> {
+fn list_tools(mode: McpMode, caps: McpCapabilities) -> Vec<Value> {
     if mode == McpMode::Code {
         return vec![
             json!({
                 "name": "mobile_api_search",
-                "description": "Search available papz-mobile actions and parameter schemas (Code Mode).",
+                "description": "Search available papz-mobile actions and parameter schemas across all capability groups (Code Mode).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Optional keyword filter (e.g. tap, screenshot, logcat, flutter)" }
+                        "query": { "type": "string", "description": "Optional keyword filter (e.g. tap, screenshot, clipboard, flutter)" }
                     }
                 }
             }),
             json!({
                 "name": "mobile_run_batch",
-                "description": "Execute a sequence of papz-mobile tool steps in one round-trip (e.g. launch -> tap -> screenshot).",
+                "description": "Execute a sequence of papz-mobile tool steps in one round-trip (supports every tool across all capability groups).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["steps"],
@@ -253,203 +336,481 @@ fn list_tools(mode: McpMode) -> Vec<Value> {
             }),
         ];
     }
-    standard_tool_defs()
+    tool_defs_for_caps(caps)
 }
 
-fn standard_tool_defs() -> Vec<Value> {
+fn selector_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Stable semantic locator alternative to ephemeral ref IDs",
+        "properties": {
+            "text": { "type": "string" },
+            "resource_id": { "type": "string" },
+            "role": { "type": "string" },
+            "index": { "type": "integer", "minimum": 0, "default": 0 }
+        }
+    })
+}
+
+fn tool_defs_for_caps(caps: McpCapabilities) -> Vec<Value> {
+    let mut tools = Vec::new();
+    if caps.core {
+        tools.extend(core_tool_defs());
+    }
+    if caps.device {
+        tools.extend(device_tool_defs());
+    }
+    if caps.flutter {
+        tools.extend(flutter_tool_defs());
+    }
+    if caps.webview {
+        tools.extend(webview_tool_defs());
+    }
+    if caps.media {
+        tools.extend(media_tool_defs());
+    }
+    tools
+}
+
+fn core_tool_defs() -> Vec<Value> {
     vec![
-        tool_def("mobile_devices", "List connected USB, Wireless ADB, and Emulator mobile devices.", json!({ "type": "object", "properties": {} })),
-        tool_def("mobile_discover", "Auto-discover LAN mobile devices & ports via mDNS, fixed-port 8466/5555 sweep, stickybeak, or single-host --probe-adb.", json!({
-            "type": "object",
-            "properties": {
-                "subnet": { "type": "string", "description": "Optional IPv4 /24 CIDR to sweep (e.g. 192.168.1.0/24)" },
-                "probe_adb": { "type": "string", "description": "Optional single private LAN IP/hostname to probe for randomized Wireless ADB ports" },
-                "connect": { "type": "boolean", "description": "Automatically adb-connect any discovered Wireless ADB endpoints" }
-            }
-        })),
-        tool_def("mobile_paired_devices", "List paired companion devices from the local paired_devices.toml ledger.", json!({ "type": "object", "properties": {} })),
-        tool_def("mobile_connect", "Connect or pair a Wireless ADB dev phone (restricted to private LAN CIDRs).", json!({
-            "type": "object",
-            "required": ["address"],
-            "properties": {
-                "address": { "type": "string", "description": "LAN host:port (e.g. 192.168.1.50:41889)" },
-                "pairing_code": { "type": "string", "description": "Optional 6-digit Android Wireless Debugging pairing code" },
-                "disconnect": { "type": "boolean", "description": "Disconnect instead of connecting" }
-            }
-        })),
-        tool_def("mobile_select", "Select active device serial and acquire an exclusive lease lock.", json!({
-            "type": "object",
-            "properties": { "serial": { "type": "string" } }
-        })),
-        tool_def("mobile_info", "Inspect model, OS version, API level, screen size, DPI, and foreground app.", json!({
-            "type": "object",
-            "properties": { "serial": { "type": "string" } }
-        })),
-        tool_def("mobile_snapshot", "Capture a token-lean ref-addressed accessibility snapshot (supports diff: true).", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "diff": { "type": "boolean", "description": "Return only semantic changes since the previous snapshot" },
-                "include_all": { "type": "boolean", "description": "Include non-interactive layout containers" },
-                "max_chars": { "type": "integer", "description": "Maximum output characters" }
-            }
-        })),
-        tool_def("mobile_screenshot", "Capture a downscaled WebP/PNG screenshot of the mobile screen.", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "format": { "type": "string", "enum": ["webp", "png"] },
-                "quality": { "type": "integer", "minimum": 40, "maximum": 100 },
-                "max_dimension": { "type": "integer", "description": "Max longest edge in pixels (0 = native resolution)" },
-                "settle": { "type": "boolean", "description": "Wait for screen dHash animations to settle before returning" },
-                "path": { "type": "string", "description": "Optional file path to save the screenshot" }
-            }
-        })),
-        tool_def("mobile_annotate", "Capture a Set-of-Mark screenshot with numbered [1]..[N] overlays on interactive controls.", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "format": { "type": "string", "enum": ["webp", "png"] },
-                "max_dimension": { "type": "integer" },
-                "max_marks": { "type": "integer", "default": 40 },
-                "path": { "type": "string" }
-            }
-        })),
-        tool_def("mobile_tap", "Tap (or long-press) a UI element by snapshot ref ('e3' or '3') or raw pixel (x, y).", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "ref": { "type": "string", "description": "Snapshot ref ID (e.g. e1) or Set-of-Mark index (e.g. 1)" },
-                "x": { "type": "integer" },
-                "y": { "type": "integer" },
-                "long_press_ms": { "type": "integer", "description": "Optional long-press hold duration in ms" }
-            }
-        })),
-        tool_def("mobile_type", "Type text into the focused field (optionally tapping a snapshot ref first).", json!({
-            "type": "object",
-            "required": ["text"],
-            "properties": {
-                "serial": { "type": "string" },
-                "ref": { "type": "string" },
-                "text": { "type": "string" },
-                "submit": { "type": "boolean", "description": "Press Enter after typing" }
-            }
-        })),
-        tool_def("mobile_swipe", "Perform a touch swipe by direction (up|down|left|right) or explicit (x1,y1)->(x2,y2).", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                "x1": { "type": "integer" },
-                "y1": { "type": "integer" },
-                "x2": { "type": "integer" },
-                "y2": { "type": "integer" },
-                "duration_ms": { "type": "integer", "default": 300 }
-            }
-        })),
-        tool_def("mobile_key", "Send a hardware or navigation key (back, home, recents, enter, del, power, volume_up, etc.).", json!({
-            "type": "object",
-            "required": ["key"],
-            "properties": {
-                "serial": { "type": "string" },
-                "key": { "type": "string" }
-            }
-        })),
-        tool_def("mobile_launch", "Launch an Android app by package (optional activity) or open a deep-link URI.", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "package": { "type": "string" },
-                "activity": { "type": "string" },
-                "uri": { "type": "string" }
-            }
-        })),
-        tool_def("mobile_stop", "Force-stop a running app package.", json!({
-            "type": "object",
-            "required": ["package"],
-            "properties": {
-                "serial": { "type": "string" },
-                "package": { "type": "string" }
-            }
-        })),
-        tool_def("mobile_install", "Push and install a local .apk onto the device over pure-Rust ADB sync.", json!({
-            "type": "object",
-            "required": ["apk_path"],
-            "properties": {
-                "serial": { "type": "string" },
-                "apk_path": { "type": "string" },
-                "grant_permissions": { "type": "boolean", "default": false }
-            }
-        })),
-        tool_def("mobile_logcat", "Read recent secret-redacted logcat output, optionally filtered by package PID and level.", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "lines": { "type": "integer", "default": 80 },
-                "package": { "type": "string" },
-                "level": { "type": "string", "enum": ["V", "D", "I", "W", "E", "F"] }
-            }
-        })),
-        tool_def("mobile_audit", "Audit the current screen for <48dp touch targets, unlabeled controls, clipped bounds, and overlaps.", json!({
-            "type": "object",
-            "properties": { "serial": { "type": "string" } }
-        })),
-        tool_def("mobile_visual_diff", "Compare current screen against a baseline PNG via 8x8 SSIM and emit a thermal heatmap PNG.", json!({
-            "type": "object",
-            "required": ["baseline_path"],
-            "properties": {
-                "serial": { "type": "string" },
-                "baseline_path": { "type": "string" },
-                "update_baseline": { "type": "boolean", "default": false },
-                "heatmap_path": { "type": "string" }
-            }
-        })),
-        tool_def("mobile_display", "Toggle dark/light mode, adjust font scale, or list debuggable WebView CDP sockets.", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "dark_mode": { "type": "boolean" },
-                "font_scale": { "type": "number" },
-                "list_webviews": { "type": "boolean" }
-            }
-        })),
-        tool_def("mobile_flutter_tree", "Inspect a running Flutter app's live Widget summary tree via Dart VM Service over ADB.", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "ws_uri": { "type": "string", "description": "Optional explicit Dart VM WebSocket URI (auto-discovered from logcat if omitted)" },
-                "max_depth": { "type": "integer", "default": 16 },
-                "max_nodes": { "type": "integer", "default": 150 }
-            }
-        })),
-        tool_def("mobile_flutter_reload", "Trigger Flutter Hot Reload (reloadSources) or Hot Reassemble via Dart VM Service.", json!({
-            "type": "object",
-            "properties": {
-                "serial": { "type": "string" },
-                "ws_uri": { "type": "string" },
-                "restart": { "type": "boolean", "default": false, "description": "Use ext.flutter.reassemble instead of reloadSources" },
-                "force": { "type": "boolean", "default": false }
-            }
-        })),
-        tool_def("mobile_record_video", "Record hardware-encoded H.264 .mp4 screen video on Android and save locally via pure-Rust ADB sync.", json!({
-            "type": "object",
-            "required": ["path"],
-            "properties": {
-                "serial": { "type": "string" },
-                "path": { "type": "string" },
-                "duration_secs": { "type": "integer", "default": 8, "minimum": 1, "maximum": 180 },
-                "bitrate_bps": { "type": "integer", "default": 4000000 },
-                "size": { "type": "string", "description": "Optional WxH cap (e.g. 720x1600)" }
-            }
-        })),
-        tool_def("mobile_webview_forward", "Forward an Android WebView/Chrome DevTools socket to a local TCP port for papz CDP inspection.", json!({
+        tool_def(
+            "mobile_devices",
+            "List connected USB, Wireless ADB, and Emulator mobile devices.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool_def(
+            "mobile_discover",
+            "Auto-discover LAN mobile devices & ports via mDNS, fixed-port 8466/5555 sweep, stickybeak, or single-host probe_adb.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subnet": { "type": "string", "description": "Optional IPv4 /24 CIDR to sweep (e.g. 192.168.1.0/24)" },
+                    "probe_adb": { "type": "string", "description": "Optional single private LAN IP/hostname to probe for randomized Wireless ADB ports" },
+                    "connect": { "type": "boolean", "description": "Automatically adb-connect any discovered Wireless ADB endpoints" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_connect",
+            "Connect or pair a Wireless ADB dev phone (restricted to private LAN CIDRs).",
+            json!({
+                "type": "object",
+                "required": ["address"],
+                "properties": {
+                    "address": { "type": "string", "description": "LAN host:port (e.g. 192.168.1.50:41889)" },
+                    "pairing_code": { "type": "string", "description": "Optional 6-digit Android Wireless Debugging pairing code" },
+                    "disconnect": { "type": "boolean", "description": "Disconnect instead of connecting" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_select",
+            "Select active device serial and acquire an exclusive lease lock.",
+            json!({
+                "type": "object",
+                "properties": { "serial": { "type": "string" } }
+            }),
+        ),
+        tool_def(
+            "mobile_info",
+            "Inspect model, OS version, API level, screen size, DPI, and foreground app.",
+            json!({
+                "type": "object",
+                "properties": { "serial": { "type": "string" } }
+            }),
+        ),
+        tool_def(
+            "mobile_snapshot",
+            "Capture a token-lean ref-addressed accessibility snapshot (supports diff: true, blocking_dialog, and keyboard_visible).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "diff": { "type": "boolean", "description": "Return only semantic changes since the previous snapshot" },
+                    "include_all": { "type": "boolean", "description": "Include non-interactive layout containers" },
+                    "max_chars": { "type": "integer", "description": "Maximum output characters" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_screenshot",
+            "Capture a downscaled WebP/PNG screenshot (optionally cropped by ref or clip) with a 1-line CoordScaleHint.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "ref": { "type": "string", "description": "Optional snapshot ref (e.g. e5) to crop screenshot to its bounds" },
+                    "clip": {
+                        "type": "object",
+                        "description": "Optional pixel crop region {x, y, width, height}",
+                        "required": ["x", "y", "width", "height"],
+                        "properties": {
+                            "x": { "type": "integer", "minimum": 0 },
+                            "y": { "type": "integer", "minimum": 0 },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
+                        }
+                    },
+                    "format": { "type": "string", "enum": ["webp", "png"] },
+                    "quality": { "type": "integer", "minimum": 40, "maximum": 100 },
+                    "max_dimension": { "type": "integer", "description": "Max longest edge in pixels (0 = native resolution)" },
+                    "settle": { "type": "boolean", "description": "Wait for screen dHash animations to settle before returning" },
+                    "path": { "type": "string", "description": "Optional file path to save the screenshot" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_annotate",
+            "Capture a Set-of-Mark screenshot with numbered [1]..[N] overlays on interactive controls.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "format": { "type": "string", "enum": ["webp", "png"] },
+                    "max_dimension": { "type": "integer" },
+                    "max_marks": { "type": "integer", "default": 40 },
+                    "path": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_tap",
+            "Tap, double-tap, or long-press a UI element by ref, semantic selector, or raw (x, y) pixels.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "ref": { "type": "string", "description": "Snapshot ref ID (e.g. e1) or Set-of-Mark index (e.g. 1)" },
+                    "selector": selector_schema(),
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "double_tap": { "type": "boolean", "default": false },
+                    "long_press_ms": { "type": "integer", "description": "Optional long-press hold duration in ms" },
+                    "return_snapshot": { "type": "boolean", "default": false, "description": "Return a post-action compact semantic delta + toast status" },
+                    "max_chars": { "type": "integer" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_type",
+            "Type Unicode/emoji text into the focused field or ref/selector target (with optional clear, submit, and action delta).",
+            json!({
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "ref": { "type": "string" },
+                    "selector": selector_schema(),
+                    "text": { "type": "string" },
+                    "clear": { "type": "boolean", "default": false, "description": "Clear existing text before typing" },
+                    "submit": { "type": "boolean", "default": false, "description": "Press Enter after typing" },
+                    "return_snapshot": { "type": "boolean", "default": false },
+                    "max_chars": { "type": "integer" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_swipe",
+            "Perform a swipe, long-press drag, 2-finger pinch, or scroll_to selector with momentum re-stabilization.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["swipe", "drag", "pinch", "scroll_to"], "default": "swipe" },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "x1": { "type": "integer" },
+                    "y1": { "type": "integer" },
+                    "x2": { "type": "integer" },
+                    "y2": { "type": "integer" },
+                    "from_ref": { "type": "string", "description": "Start ref for mode=drag" },
+                    "to_ref": { "type": "string", "description": "End ref for mode=drag" },
+                    "ref": { "type": "string", "description": "Center ref for mode=pinch" },
+                    "cx": { "type": "integer", "description": "Center X for mode=pinch" },
+                    "cy": { "type": "integer", "description": "Center Y for mode=pinch" },
+                    "start_dist": { "type": "integer", "default": 120, "description": "Initial finger distance in px for mode=pinch" },
+                    "end_dist": { "type": "integer", "default": 360, "description": "Final finger distance in px for mode=pinch" },
+                    "selector": selector_schema(),
+                    "max_scrolls": { "type": "integer", "default": 6, "description": "Max swipes for mode=scroll_to" },
+                    "duration_ms": { "type": "integer", "default": 300 },
+                    "return_snapshot": { "type": "boolean", "default": false },
+                    "max_chars": { "type": "integer" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_key",
+            "Send a hardware/navigation key (back, home, recents, enter, del, power, etc.) or dismiss IME via hide_keyboard.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "key": { "type": "string" },
+                    "hide_keyboard": { "type": "boolean", "default": false, "description": "Cleanly dismiss visible IME keyboard" },
+                    "return_snapshot": { "type": "boolean", "default": false },
+                    "max_chars": { "type": "integer" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_launch",
+            "Launch an Android app by package (optional activity) or open a deep-link URI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "package": { "type": "string" },
+                    "activity": { "type": "string" },
+                    "uri": { "type": "string" },
+                    "return_snapshot": { "type": "boolean", "default": false },
+                    "max_chars": { "type": "integer" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_stop",
+            "Force-stop a running app package.",
+            json!({
+                "type": "object",
+                "required": ["package"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "package": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_wait_for",
+            "Poll semantic UI snapshots until a node matching query appears (or timeout expires).",
+            json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "query": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "default": 10000 },
+                    "poll_ms": { "type": "integer", "default": 350 }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_assert",
+            "Assert that text is present (or absent) on screen, or assert UI accessibility audit thresholds.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "text": { "type": "string", "description": "Text/resource-id substring to assert present (or absent)" },
+                    "absent": { "type": "boolean", "default": false },
+                    "max_errors": { "type": "integer", "description": "Assert UI audit error count <= max_errors" },
+                    "max_warnings": { "type": "integer", "description": "Assert UI audit warning count <= max_warnings" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_audit",
+            "Audit the current screen for <48dp touch targets, unlabeled controls, clipped bounds, and overlaps.",
+            json!({
+                "type": "object",
+                "properties": { "serial": { "type": "string" } }
+            }),
+        ),
+        tool_def(
+            "mobile_companion",
+            "Interact with paired Companion App devices: status, redacted paired_devices ledger, or request_lease.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "paired_devices", "request_lease"] },
+                    "device": { "type": "string", "description": "Optional device_id, name, or IP filter" },
+                    "connect": { "type": "boolean", "default": false, "description": "Auto-connect discovered Wireless ADB port (action=status)" },
+                    "scope": { "type": "string", "enum": ["read_only", "control", "install", "admin"], "default": "control" },
+                    "ttl": { "type": "string", "default": "30m", "description": "Lease duration (e.g. 15m, 30m, 2h)" },
+                    "packages": { "type": "array", "items": { "type": "string" }, "description": "Optional allowed package patterns for lease" },
+                    "reason": { "type": "string", "default": "AI development & QA session" },
+                    "wait": { "type": "boolean", "default": false },
+                    "timeout_s": { "type": "integer", "default": 120 }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_logcat",
+            "Read recent secret-redacted logcat output, optionally filtered by package PID and level.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "lines": { "type": "integer", "default": 80 },
+                    "package": { "type": "string" },
+                    "level": { "type": "string", "enum": ["V", "D", "I", "W", "E", "F"] }
+                }
+            }),
+        ),
+    ]
+}
+
+fn device_tool_defs() -> Vec<Value> {
+    vec![
+        tool_def(
+            "mobile_install",
+            "Push and install a local .apk onto the device over pure-Rust ADB sync.",
+            json!({
+                "type": "object",
+                "required": ["apk_path"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "apk_path": { "type": "string" },
+                    "grant_permissions": { "type": "boolean", "default": false }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_device_ctl",
+            "Everyday policy-guarded Android device controls: packages, permissions, orientation, demo mode, animations, clipboard, notifications, mock GPS, and per-app locale.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "app_clear",
+                            "app_list",
+                            "uninstall",
+                            "grant_permission",
+                            "revoke_permission",
+                            "orientation",
+                            "demo_mode",
+                            "animations",
+                            "clipboard_get",
+                            "clipboard_set",
+                            "notifications",
+                            "location",
+                            "locale"
+                        ]
+                    },
+                    "package": { "type": "string" },
+                    "permission": { "type": "string" },
+                    "third_party_only": { "type": "boolean", "default": false },
+                    "orientation": { "type": "string", "enum": ["portrait", "landscape", "reverse-portrait", "reverse-landscape", "auto"] },
+                    "enabled": { "type": "boolean" },
+                    "text": { "type": "string" },
+                    "limit": { "type": "integer", "default": 20 },
+                    "lat": { "type": "number" },
+                    "lon": { "type": "number" },
+                    "locale": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_files",
+            "Push or pull files over pure-Rust ADB sync, or trigger Android MediaScanner on a remote file.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "action": { "type": "string", "enum": ["push", "pull", "media_scan"] },
+                    "local_path": { "type": "string" },
+                    "remote_path": { "type": "string" }
+                }
+            }),
+        ),
+    ]
+}
+
+fn flutter_tool_defs() -> Vec<Value> {
+    vec![
+        tool_def(
+            "mobile_flutter_tree",
+            "Inspect a running Flutter app's live Widget summary tree via Dart VM Service over ADB.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "ws_uri": { "type": "string", "description": "Optional explicit Dart VM WebSocket URI (auto-discovered from logcat if omitted)" },
+                    "max_depth": { "type": "integer", "default": 16 },
+                    "max_nodes": { "type": "integer", "default": 150 }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_flutter_reload",
+            "Trigger Flutter Hot Reload (reloadSources) or Hot Reassemble via Dart VM Service.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "ws_uri": { "type": "string" },
+                    "restart": { "type": "boolean", "default": false, "description": "Use ext.flutter.reassemble instead of reloadSources" },
+                    "force": { "type": "boolean", "default": false }
+                }
+            }),
+        ),
+    ]
+}
+
+fn webview_tool_defs() -> Vec<Value> {
+    vec![tool_def(
+        "mobile_webview_forward",
+        "Forward an Android WebView/Chrome DevTools socket to a local TCP port for papz CDP inspection.",
+        json!({
             "type": "object",
             "properties": {
                 "serial": { "type": "string" },
                 "socket": { "type": "string", "description": "Optional abstract socket name (auto-selects first active WebView if omitted)" },
                 "local_port": { "type": "integer", "default": 0, "description": "Local TCP port (0 = auto-assign)" }
             }
-        })),
+        }),
+    )]
+}
+
+fn media_tool_defs() -> Vec<Value> {
+    vec![
+        tool_def(
+            "mobile_visual_diff",
+            "Compare current screen against a baseline PNG via 8x8 SSIM and emit a thermal heatmap PNG.",
+            json!({
+                "type": "object",
+                "required": ["baseline_path"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "baseline_path": { "type": "string" },
+                    "update_baseline": { "type": "boolean", "default": false },
+                    "heatmap_path": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_record_video",
+            "Record hardware-encoded H.264 .mp4 screen video on Android and save locally via pure-Rust ADB sync.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "path": { "type": "string" },
+                    "duration_secs": { "type": "integer", "default": 8, "minimum": 1, "maximum": 180 },
+                    "bitrate_bps": { "type": "integer", "default": 4000000 },
+                    "size": { "type": "string", "description": "Optional WxH cap (e.g. 720x1600)" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_display",
+            "Toggle dark/light mode, adjust font scale, or list debuggable WebView CDP sockets.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "dark_mode": { "type": "boolean" },
+                    "font_scale": { "type": "number" },
+                    "list_webviews": { "type": "boolean" }
+                }
+            }),
+        ),
     ]
 }
 
@@ -459,6 +820,73 @@ fn tool_def(name: &str, description: &str, schema: Value) -> Value {
         "description": description,
         "inputSchema": schema
     })
+}
+
+fn parse_selector_arg(val: Option<&Value>) -> Result<Option<UiSelector>> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let sel: UiSelector =
+        serde_json::from_value(v.clone()).map_err(|e| anyhow!("invalid selector object: {e}"))?;
+    Ok(Some(sel))
+}
+
+fn parse_clip_arg(val: Option<&Value>) -> Result<Option<CropRegion>> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let reg: CropRegion = serde_json::from_value(v.clone())
+        .map_err(|e| anyhow!("invalid clip region (expected {{x, y, width, height}}): {e}"))?;
+    Ok(Some(reg))
+}
+
+fn format_delta_text(delta: &CompactDelta) -> String {
+    if delta.status_text.is_empty() {
+        return delta.text.clone();
+    }
+    let mut out = delta.text.clone();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("status_text: {}", delta.status_text.join(" | ")));
+    out
+}
+
+fn list_redacted_paired_devices(store: &PairedDeviceStore) -> Result<Vec<PairedDeviceRecord>> {
+    Ok(store.list()?.into_iter().map(|d| d.redacted()).collect())
+}
+
+fn select_paired_companion(
+    store: &PairedDeviceStore,
+    filter: Option<&str>,
+) -> Result<PairedDeviceRecord> {
+    let devices: Vec<_> = store
+        .list()?
+        .into_iter()
+        .filter(|d| d.client_token.is_some())
+        .collect();
+    if devices.is_empty() {
+        bail!("no Host->Phone paired companion devices found (run `papz-mobile pair-app <code> --host <ip>` first)");
+    }
+    if let Some(q) = filter {
+        let ql = q.trim().to_ascii_lowercase();
+        devices
+            .into_iter()
+            .find(|d| {
+                d.device_id.eq_ignore_ascii_case(&ql)
+                    || d.last_ip.eq_ignore_ascii_case(&ql)
+                    || d.device_name.to_ascii_lowercase().contains(&ql)
+            })
+            .ok_or_else(|| anyhow!("no paired companion device matching '{q}'"))
+    } else {
+        Ok(devices.into_iter().next().expect("checked non-empty"))
+    }
 }
 
 async fn dispatch_tool(
@@ -472,12 +900,9 @@ async fn dispatch_tool(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        let matched: Vec<Value> = standard_tool_defs()
+        let matched: Vec<Value> = tool_defs_for_caps(McpCapabilities::all())
             .into_iter()
-            .filter(|t| {
-                query.is_empty()
-                    || t.to_string().to_ascii_lowercase().contains(&query)
-            })
+            .filter(|t| query.is_empty() || t.to_string().to_ascii_lowercase().contains(&query))
             .collect();
         return Ok(vec![text_block(serde_json::to_string_pretty(&matched)?)]);
     }
@@ -505,6 +930,26 @@ async fn dispatch_tool(
     }
 
     let serial = args.get("serial").and_then(Value::as_str);
+
+    match name {
+        "mobile_device_ctl" => return Box::pin(dispatch_device_ctl(args, serial, session)).await,
+        "mobile_files" => return Box::pin(dispatch_files(args, serial, session)).await,
+        "mobile_companion" | "mobile_paired_devices" => {
+            return Box::pin(dispatch_companion(name, args, session)).await;
+        }
+        "mobile_swipe" => return Box::pin(dispatch_swipe(args, serial, session)).await,
+        "mobile_visual_diff"
+        | "mobile_display"
+        | "mobile_flutter_tree"
+        | "mobile_flutter_reload"
+        | "mobile_record_video"
+        | "mobile_webview_forward"
+        | "mobile_discover" => {
+            return Box::pin(dispatch_ext_tool(name, args, serial, session)).await;
+        }
+        _ => {}
+    }
+
     let mut sess = session.lock().await;
 
     match name {
@@ -517,7 +962,11 @@ async fn dispatch_tool(
                 .get("address")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("missing required argument 'address'"))?;
-            let msg = if args.get("disconnect").and_then(Value::as_bool).unwrap_or(false) {
+            let msg = if args
+                .get("disconnect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 sess.disconnect_wireless(addr).await?
             } else if let Some(code) = args.get("pairing_code").and_then(Value::as_str) {
                 sess.pair_wireless(addr, code).await?
@@ -544,10 +993,20 @@ async fn dispatch_tool(
                 .get("max_chars")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            let (_, text) = sess.snapshot(serial, diff, include_all, max_chars).await?;
+            let (snap, mut text) = sess.snapshot(serial, diff, include_all, max_chars).await?;
+            let meta = json!({
+                "keyboard_visible": snap.keyboard_visible,
+                "blocking_dialog": snap.blocking_dialog,
+            });
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("#state {meta}"));
             Ok(vec![text_block(text)])
         }
         "mobile_screenshot" => {
+            let ref_id = args.get("ref").and_then(Value::as_str);
+            let clip = parse_clip_arg(args.get("clip"))?;
             let fmt = args.get("format").and_then(Value::as_str);
             let quality = args.get("quality").and_then(Value::as_u64).map(|v| v as u8);
             let max_dim = args
@@ -556,16 +1015,17 @@ async fn dispatch_tool(
                 .map(|v| v as u32);
             let settle = args.get("settle").and_then(Value::as_bool).unwrap_or(false);
             let path = args.get("path").and_then(Value::as_str).map(Path::new);
-            let img = sess
-                .screenshot(serial, fmt, quality, max_dim, settle, path)
+            let (img, hint) = sess
+                .screenshot_cropped(serial, ref_id, clip, fmt, quality, max_dim, settle, path)
                 .await?;
             let meta = format!(
-                "Screenshot captured: {}x{} ({}, {} bytes, dhash={})",
+                "Screenshot captured: {}x{} ({}, {} bytes, dhash={})\n{}",
                 img.width,
                 img.height,
                 img.mime_type,
                 img.bytes.len(),
-                img.dhash
+                img.dhash,
+                hint.format_one_line()
             );
             Ok(vec![text_block(meta), image_block(&img.bytes, img.mime_type)])
         }
@@ -602,6 +1062,7 @@ async fn dispatch_tool(
         }
         "mobile_tap" => {
             let ref_id = args.get("ref").and_then(Value::as_str);
+            let selector = parse_selector_arg(args.get("selector"))?;
             let coords = match (
                 args.get("x").and_then(Value::as_i64),
                 args.get("y").and_then(Value::as_i64),
@@ -609,65 +1070,150 @@ async fn dispatch_tool(
                 (Some(x), Some(y)) => Some((x as i32, y as i32)),
                 _ => None,
             };
+            let double_tap = args
+                .get("double_tap")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let long_press = args
                 .get("long_press_ms")
                 .and_then(Value::as_u64)
                 .map(|v| v as u32);
-            let (x, y) = sess.tap(serial, ref_id, coords, long_press).await?;
-            Ok(vec![text_block(format!("Tapped ({x}, {y})"))])
+            let return_snapshot = args
+                .get("return_snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_chars = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+
+            let prev = if return_snapshot {
+                sess.last_snapshot().cloned()
+            } else {
+                None
+            };
+            let (x, y) = sess
+                .tap_ex(serial, ref_id, selector.as_ref(), coords, double_tap, long_press)
+                .await?;
+            let verb = if double_tap {
+                "Double-tapped"
+            } else if long_press.is_some() {
+                "Long-pressed"
+            } else {
+                "Tapped"
+            };
+            let mut out = vec![text_block(format!("{verb} ({x}, {y})"))];
+            if return_snapshot {
+                let delta = sess
+                    .capture_action_delta(serial, prev.as_ref(), max_chars)
+                    .await?;
+                out.push(text_block(format_delta_text(&delta)));
+            }
+            Ok(out)
         }
         "mobile_type" => {
             let ref_id = args.get("ref").and_then(Value::as_str);
+            let selector = parse_selector_arg(args.get("selector"))?;
             let text = args
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("missing required argument 'text'"))?;
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
             let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
-            sess.type_text(serial, ref_id, text, submit).await?;
-            Ok(vec![text_block(format!(
-                "Typed {} chars (submit={submit})",
-                text.chars().count()
-            ))])
-        }
-        "mobile_swipe" => {
-            let dir = args
-                .get("direction")
-                .and_then(Value::as_str)
-                .and_then(SwipeDirection::parse);
-            let coords = match (
-                args.get("x1").and_then(Value::as_i64),
-                args.get("y1").and_then(Value::as_i64),
-                args.get("x2").and_then(Value::as_i64),
-                args.get("y2").and_then(Value::as_i64),
-            ) {
-                (Some(x1), Some(y1), Some(x2), Some(y2)) => {
-                    Some((x1 as i32, y1 as i32, x2 as i32, y2 as i32))
-                }
-                _ => None,
-            };
-            let dur = args
-                .get("duration_ms")
+            let return_snapshot = args
+                .get("return_snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_chars = args
+                .get("max_chars")
                 .and_then(Value::as_u64)
-                .unwrap_or(300) as u32;
-            let (x1, y1, x2, y2) = sess.swipe(serial, dir, coords, dur).await?;
-            Ok(vec![text_block(format!(
-                "Swiped ({x1},{y1}) -> ({x2},{y2}) over {dur}ms"
-            ))])
+                .map(|v| v as usize);
+
+            let prev = if return_snapshot {
+                sess.last_snapshot().cloned()
+            } else {
+                None
+            };
+            sess.type_text_ex(serial, ref_id, selector.as_ref(), text, clear, submit)
+                .await?;
+            let mut out = vec![text_block(format!(
+                "Typed {} chars (clear={clear}, submit={submit})",
+                text.chars().count()
+            ))];
+            if return_snapshot {
+                let delta = sess
+                    .capture_action_delta(serial, prev.as_ref(), max_chars)
+                    .await?;
+                out.push(text_block(format_delta_text(&delta)));
+            }
+            Ok(out)
         }
         "mobile_key" => {
-            let key = args
-                .get("key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("missing required argument 'key'"))?;
-            let parsed = sess.press_key(serial, key).await?;
-            Ok(vec![text_block(format!("Pressed key {parsed:?}"))])
+            let hide_kb = args
+                .get("hide_keyboard")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let return_snapshot = args
+                .get("return_snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_chars = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let prev = if return_snapshot {
+                sess.last_snapshot().cloned()
+            } else {
+                None
+            };
+
+            let msg = if hide_kb {
+                sess.hide_keyboard(serial).await?;
+                "Keyboard dismissed (if visible)".to_string()
+            } else {
+                let key = args
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("mobile_key requires 'key' or 'hide_keyboard: true'"))?;
+                let parsed = sess.press_key(serial, key).await?;
+                format!("Pressed key {parsed:?}")
+            };
+
+            let mut out = vec![text_block(msg)];
+            if return_snapshot {
+                let delta = sess
+                    .capture_action_delta(serial, prev.as_ref(), max_chars)
+                    .await?;
+                out.push(text_block(format_delta_text(&delta)));
+            }
+            Ok(out)
         }
         "mobile_launch" => {
             let pkg = args.get("package").and_then(Value::as_str);
             let act = args.get("activity").and_then(Value::as_str);
             let uri = args.get("uri").and_then(Value::as_str);
-            let out = sess.launch(serial, pkg, act, uri).await?;
-            Ok(vec![text_block(out)])
+            let return_snapshot = args
+                .get("return_snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_chars = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let prev = if return_snapshot {
+                sess.last_snapshot().cloned()
+            } else {
+                None
+            };
+            let out_msg = sess.launch(serial, pkg, act, uri).await?;
+            let mut out = vec![text_block(out_msg)];
+            if return_snapshot {
+                let delta = sess
+                    .capture_action_delta(serial, prev.as_ref(), max_chars)
+                    .await?;
+                out.push(text_block(format_delta_text(&delta)));
+            }
+            Ok(out)
         }
         "mobile_stop" => {
             let pkg = args
@@ -676,6 +1222,58 @@ async fn dispatch_tool(
                 .ok_or_else(|| anyhow!("missing required argument 'package'"))?;
             sess.stop_app(serial, pkg).await?;
             Ok(vec![text_block(format!("Stopped {pkg}"))])
+        }
+        "mobile_wait_for" => {
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required argument 'query'"))?;
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(10_000);
+            let poll_ms = args.get("poll_ms").and_then(Value::as_u64).unwrap_or(350);
+            let matched = sess.wait_for(serial, query, timeout_ms, poll_ms).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&matched)?)])
+        }
+        "mobile_assert" => {
+            if let Some(text) = args.get("text").and_then(Value::as_str) {
+                let absent = args.get("absent").and_then(Value::as_bool).unwrap_or(false);
+                let detail = sess.assert_text(serial, text, absent).await?;
+                return Ok(vec![text_block(detail)]);
+            }
+            let max_errors = args
+                .get("max_errors")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let max_warnings = args
+                .get("max_warnings")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            if max_errors.is_none() && max_warnings.is_none() {
+                bail!("mobile_assert requires 'text' or 'max_errors'/'max_warnings'");
+            }
+            let report = sess.audit(serial).await?;
+            if let Some(me) = max_errors {
+                if report.errors > me {
+                    bail!(
+                        "UI audit assertion failed: errors={} > max_errors={me}",
+                        report.errors
+                    );
+                }
+            }
+            if let Some(mw) = max_warnings {
+                if report.warnings > mw {
+                    bail!(
+                        "UI audit assertion failed: warnings={} > max_warnings={mw}",
+                        report.warnings
+                    );
+                }
+            }
+            Ok(vec![text_block(format!(
+                "Audit assertion passed (errors={}, warnings={})",
+                report.errors, report.warnings
+            ))])
         }
         "mobile_install" => {
             let path = args
@@ -700,6 +1298,460 @@ async fn dispatch_tool(
             let report = sess.audit(serial).await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
         }
+        other => Err(anyhow!("unknown MCP tool: {other}")),
+    }
+}
+
+async fn dispatch_swipe(
+    args: &Value,
+    serial: Option<&str>,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let mut sess = session.lock().await;
+    let mode_str = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("swipe")
+        .to_ascii_lowercase();
+    let dir = args
+        .get("direction")
+        .and_then(Value::as_str)
+        .and_then(SwipeDirection::parse);
+    let coords = match (
+        args.get("x1").and_then(Value::as_i64),
+        args.get("y1").and_then(Value::as_i64),
+        args.get("x2").and_then(Value::as_i64),
+        args.get("y2").and_then(Value::as_i64),
+    ) {
+        (Some(x1), Some(y1), Some(x2), Some(y2)) => {
+            Some((x1 as i32, y1 as i32, x2 as i32, y2 as i32))
+        }
+        _ => None,
+    };
+    let dur = args
+        .get("duration_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(300) as u32;
+    let return_snapshot = args
+        .get("return_snapshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_chars = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let prev = if return_snapshot {
+        sess.last_snapshot().cloned()
+    } else {
+        None
+    };
+
+    let summary = match mode_str.as_str() {
+        "swipe" => {
+            let (x1, y1, x2, y2) = sess.swipe(serial, dir, coords, dur).await?;
+            format!("Swiped ({x1},{y1}) -> ({x2},{y2}) over {dur}ms")
+        }
+        "drag" => {
+            let from_ref = args.get("from_ref").and_then(Value::as_str);
+            let to_ref = args.get("to_ref").and_then(Value::as_str);
+            let (x1, y1, x2, y2) = sess.drag(serial, from_ref, to_ref, coords, dur).await?;
+            format!("Dragged ({x1},{y1}) -> ({x2},{y2}) over {dur}ms")
+        }
+        "pinch" => {
+            let ref_id = args.get("ref").and_then(Value::as_str);
+            let center = match (
+                args.get("cx").and_then(Value::as_i64),
+                args.get("cy").and_then(Value::as_i64),
+            ) {
+                (Some(cx), Some(cy)) => Some((cx as i32, cy as i32)),
+                _ => None,
+            };
+            let start_dist = args
+                .get("start_dist")
+                .and_then(Value::as_u64)
+                .unwrap_or(120) as u32;
+            let end_dist = args
+                .get("end_dist")
+                .and_then(Value::as_u64)
+                .unwrap_or(360) as u32;
+            let (cx, cy) = sess
+                .pinch(serial, ref_id, center, start_dist, end_dist, dur)
+                .await?;
+            format!("Pinched at ({cx},{cy}) {start_dist}px -> {end_dist}px over {dur}ms")
+        }
+        "scroll_to" => {
+            let selector = parse_selector_arg(args.get("selector"))?
+                .ok_or_else(|| anyhow!("mode=scroll_to requires 'selector'"))?;
+            let max_scrolls = args
+                .get("max_scrolls")
+                .and_then(Value::as_u64)
+                .unwrap_or(6) as usize;
+            let m = sess
+                .scroll_to(
+                    serial,
+                    &selector,
+                    dir.unwrap_or(SwipeDirection::Up),
+                    max_scrolls,
+                    dur,
+                )
+                .await?;
+            serde_json::to_string_pretty(&m)?
+        }
+        other => {
+            return Err(anyhow!(
+                "invalid mobile_swipe mode '{other}' (expected swipe, drag, pinch, or scroll_to)"
+            ));
+        }
+    };
+
+    let mut out = vec![text_block(summary)];
+    if return_snapshot {
+        let delta = sess
+            .capture_action_delta(serial, prev.as_ref(), max_chars)
+            .await?;
+        out.push(text_block(format_delta_text(&delta)));
+    }
+    Ok(out)
+}
+
+async fn dispatch_device_ctl(
+    args: &Value,
+    serial: Option<&str>,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let mut sess = session.lock().await;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'action'"))?;
+    match action {
+        "app_clear" => {
+            let pkg = args
+                .get("package")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("app_clear requires 'package'"))?;
+            let res = sess.clear_app_data(serial, pkg).await?;
+            Ok(vec![text_block(format!("Cleared {pkg}: {res}"))])
+        }
+        "app_list" => {
+            let third_party = args
+                .get("third_party_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pkgs = sess.list_packages(serial, third_party).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&pkgs)?)])
+        }
+        "uninstall" => {
+            let pkg = args
+                .get("package")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("uninstall requires 'package'"))?;
+            let res = sess.uninstall_package(serial, pkg).await?;
+            Ok(vec![text_block(format!("Uninstalled {pkg}: {res}"))])
+        }
+        "grant_permission" => {
+            let pkg = args
+                .get("package")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("grant_permission requires 'package'"))?;
+            let perm = args
+                .get("permission")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("grant_permission requires 'permission'"))?;
+            sess.grant_permission(serial, pkg, perm).await?;
+            Ok(vec![text_block(format!("Granted {perm} to {pkg}"))])
+        }
+        "revoke_permission" => {
+            let pkg = args
+                .get("package")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("revoke_permission requires 'package'"))?;
+            let perm = args
+                .get("permission")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("revoke_permission requires 'permission'"))?;
+            sess.revoke_permission(serial, pkg, perm).await?;
+            Ok(vec![text_block(format!("Revoked {perm} from {pkg}"))])
+        }
+        "orientation" => {
+            let mode_val = args
+                .get("orientation")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("orientation requires 'orientation'"))?;
+            sess.set_orientation(serial, mode_val).await?;
+            Ok(vec![text_block(format!("Set orientation to {mode_val}"))])
+        }
+        "demo_mode" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| anyhow!("demo_mode requires boolean 'enabled'"))?;
+            sess.set_demo_mode(serial, enabled).await?;
+            Ok(vec![text_block(format!("Demo mode enabled={enabled}"))])
+        }
+        "animations" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| anyhow!("animations requires boolean 'enabled'"))?;
+            sess.set_animations_enabled(serial, enabled).await?;
+            Ok(vec![text_block(format!("Animations enabled={enabled}"))])
+        }
+        "clipboard_get" => {
+            let text = sess.clipboard_get(serial).await?;
+            Ok(vec![text_block(text)])
+        }
+        "clipboard_set" => {
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("clipboard_set requires 'text'"))?;
+            sess.clipboard_set(serial, text).await?;
+            Ok(vec![text_block(format!(
+                "Clipboard set ({} chars)",
+                text.chars().count()
+            ))])
+        }
+        "notifications" => {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let notifs = sess.read_notifications(serial, limit).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&notifs)?)])
+        }
+        "location" => {
+            let lat = args
+                .get("lat")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| anyhow!("location requires numeric 'lat'"))?;
+            let lon = args
+                .get("lon")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| anyhow!("location requires numeric 'lon'"))?;
+            sess.set_mock_location(serial, lat, lon).await?;
+            Ok(vec![text_block(format!(
+                "Mock GPS set to {lat:.6},{lon:.6}"
+            ))])
+        }
+        "locale" => {
+            let pkg = args
+                .get("package")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("locale requires 'package'"))?;
+            let tag = args
+                .get("locale")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("locale requires 'locale'"))?;
+            sess.set_app_locale(serial, pkg, tag).await?;
+            Ok(vec![text_block(format!("Set locale for {pkg} to {tag}"))])
+        }
+        other => Err(anyhow!("unknown mobile_device_ctl action '{other}'")),
+    }
+}
+
+async fn dispatch_files(
+    args: &Value,
+    serial: Option<&str>,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let mut sess = session.lock().await;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'action'"))?;
+    match action {
+        "push" => {
+            let local = args
+                .get("local_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("push requires 'local_path'"))?;
+            let remote = args
+                .get("remote_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("push requires 'remote_path'"))?;
+            let bytes = sess.push_file(serial, Path::new(local), remote).await?;
+            Ok(vec![text_block(format!(
+                "Pushed {local} -> {remote} ({bytes} bytes)"
+            ))])
+        }
+        "pull" => {
+            let remote = args
+                .get("remote_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("pull requires 'remote_path'"))?;
+            let local = args
+                .get("local_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("pull requires 'local_path'"))?;
+            let bytes = sess.pull_file(serial, remote, Path::new(local)).await?;
+            Ok(vec![text_block(format!(
+                "Pulled {remote} -> {local} ({bytes} bytes)"
+            ))])
+        }
+        "media_scan" => {
+            let remote = args
+                .get("remote_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("media_scan requires 'remote_path'"))?;
+            let out = sess.media_scan(serial, remote).await?;
+            Ok(vec![text_block(format!("Media scan {remote}: {out}"))])
+        }
+        other => Err(anyhow!("unknown mobile_files action '{other}'")),
+    }
+}
+
+async fn dispatch_companion(
+    name: &str,
+    args: &Value,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let store = PairedDeviceStore::open(default_paired_store_path());
+    if name == "mobile_paired_devices" {
+        let devices = list_redacted_paired_devices(&store)?;
+        return Ok(vec![text_block(serde_json::to_string_pretty(&devices)?)]);
+    }
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'action'"))?;
+    match action {
+        "paired_devices" => {
+            // Always redact client_token before returning records to LLM context.
+            let devices = list_redacted_paired_devices(&store)?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&devices)?)])
+        }
+        "status" => {
+            let sess = session.lock().await;
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let device_filter = args.get("device").and_then(Value::as_str);
+            let connect = args
+                .get("connect")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut records: Vec<_> = store
+                .list()?
+                .into_iter()
+                .filter(|r| r.client_token.is_some())
+                .collect();
+            if let Some(filter) = device_filter {
+                records.retain(|r| {
+                    r.device_id == filter
+                        || r.last_ip == filter
+                        || r.device_name.eq_ignore_ascii_case(filter)
+                });
+            }
+            if records.is_empty() {
+                bail!("no paired Companion App devices found");
+            }
+            let mut statuses = Vec::new();
+            let mut auto_connected = Vec::new();
+            for rec in &records {
+                match fetch_companion_status(rec, &allowed, &store).await {
+                    Ok(st) => {
+                        if connect {
+                            if let Some(adb_port) = st.adb_connect_port {
+                                let target = format!("{}:{}", rec.last_ip, adb_port);
+                                if let Ok(msg) = sess.connect_wireless(&target).await {
+                                    auto_connected.push(json!({
+                                        "target": target,
+                                        "message": msg
+                                    }));
+                                }
+                            }
+                        }
+                        statuses.push(json!({ "ok": true, "status": st }));
+                    }
+                    Err(e) => {
+                        statuses.push(json!({
+                            "ok": false,
+                            "device_id": rec.device_id,
+                            "device_name": rec.device_name,
+                            "ip": rec.last_ip,
+                            "error": e.to_string()
+                        }));
+                    }
+                }
+            }
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "devices": statuses,
+                "auto_connected": auto_connected
+            }))?)])
+        }
+        "request_lease" => {
+            let allowed = {
+                let sess = session.lock().await;
+                CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                    .map_err(|e| anyhow!("invalid allowed_wireless_cidrs: {e}"))?
+            };
+            let device_filter = args.get("device").and_then(Value::as_str);
+            let record = select_paired_companion(&store, device_filter)?;
+            let scope_str = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("control");
+            let parsed_scope = LeaseScope::parse_str(scope_str).ok_or_else(|| {
+                anyhow!(
+                    "invalid scope '{scope_str}' (expected read_only, control, install, or admin)"
+                )
+            })?;
+            let ttl_str = args.get("ttl").and_then(Value::as_str).unwrap_or("30m");
+            let ttl_secs = parse_duration_secs(ttl_str).ok_or_else(|| {
+                anyhow!("invalid ttl '{ttl_str}' (expected e.g. 15m, 30m, 2h, 900s)")
+            })?;
+            let allowed_packages: Vec<String> = args
+                .get("packages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("AI development & QA session")
+                .to_string();
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            let timeout_s = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(120);
+            let params = LeaseRequestParams {
+                scope: parsed_scope,
+                ttl_secs,
+                allowed_packages,
+                reason,
+            };
+            let res = if wait {
+                let lease_store = SessionLeaseStore::open(default_lease_store_path());
+                request_and_wait_lease(
+                    &record,
+                    &params,
+                    Duration::from_secs(timeout_s.max(5)),
+                    &allowed,
+                    &store,
+                    &lease_store,
+                )
+                .await?
+            } else {
+                request_companion_lease(&record, &params, &allowed).await?
+            };
+            Ok(vec![text_block(serde_json::to_string_pretty(&res)?)])
+        }
+        other => Err(anyhow!(
+            "unknown mobile_companion action '{other}' (expected status, paired_devices, or request_lease)"
+        )),
+    }
+}
+
+async fn dispatch_ext_tool(
+    name: &str,
+    args: &Value,
+    serial: Option<&str>,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let mut sess = session.lock().await;
+    match name {
         "mobile_visual_diff" => {
             let baseline = args
                 .get("baseline_path")
@@ -747,10 +1799,16 @@ async fn dispatch_tool(
             }
             if list_wv {
                 let sockets = sess.list_webview_sockets(serial).await?;
-                lines.push(format!("WebView DevTools sockets: {}", serde_json::to_string(&sockets)?));
+                lines.push(format!(
+                    "WebView DevTools sockets: {}",
+                    serde_json::to_string(&sockets)?
+                ));
             }
             if lines.is_empty() {
-                lines.push("No display options specified (use dark_mode, font_scale, or list_webviews)".to_string());
+                lines.push(
+                    "No display options specified (use dark_mode, font_scale, or list_webviews)"
+                        .to_string(),
+                );
             }
             Ok(vec![text_block(lines.join("\n"))])
         }
@@ -844,12 +1902,6 @@ async fn dispatch_tool(
                 "auto_connected": connected
             }))?)])
         }
-        "mobile_paired_devices" => {
-            let store = PairedDeviceStore::open(default_paired_store_path());
-            // Redact client_token before returning paired records to the LLM context.
-            let devices: Vec<_> = store.list()?.into_iter().map(|d| d.redacted()).collect();
-            Ok(vec![text_block(serde_json::to_string_pretty(&devices)?)])
-        }
         other => Err(anyhow!("unknown MCP tool: {other}")),
     }
 }
@@ -873,35 +1925,165 @@ mod tests {
     use papz_mobile_core::MobileConfig;
 
     #[tokio::test]
-    async fn mcp_initialize_and_tools_list_work_in_standard_and_code_modes() {
+    async fn mcp_caps_core_all_and_code_modes_expose_expected_tools() {
         let sess = Arc::new(Mutex::new(
             MobileSession::new(MobileConfig::default(), None).unwrap(),
         ));
+
         let init = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
             &sess,
             McpMode::Standard,
+            McpCapabilities::default(),
         )
         .await
         .expect("init reply");
         assert_eq!(init.result.unwrap()["serverInfo"]["name"], "papz-mobile");
 
-        let std_list = handle_raw_frame(
+        // Default `core` profile MUST stay <= 20 tools (19 tools).
+        let core_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
             &sess,
             McpMode::Standard,
+            McpCapabilities::default(),
         )
         .await
-        .expect("std tools");
-        assert_eq!(std_list.result.unwrap()["tools"].as_array().unwrap().len(), 24);
+        .expect("core tools");
+        let core_tools = core_list.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            core_tools.len() <= 20,
+            "core profile must have <= 20 tools, got {}",
+            core_tools.len()
+        );
+        assert_eq!(core_tools.len(), 19);
 
-        let code_list = handle_raw_frame(
+        // `all` profile includes every group (19 core + 3 device + 2 flutter + 1 webview + 3 media = 28).
+        let all_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
             &sess,
+            McpMode::Standard,
+            McpCapabilities::all(),
+        )
+        .await
+        .expect("all tools");
+        let all_tools = all_list.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(all_tools.len(), 28);
+        let all_names: Vec<&str> = all_tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for expected in [
+            "mobile_companion",
+            "mobile_wait_for",
+            "mobile_assert",
+            "mobile_device_ctl",
+            "mobile_files",
+            "mobile_install",
+            "mobile_flutter_tree",
+            "mobile_flutter_reload",
+            "mobile_webview_forward",
+            "mobile_visual_diff",
+            "mobile_record_video",
+            "mobile_display",
+        ] {
+            assert!(
+                all_names.contains(&expected),
+                "missing {expected} from all profile"
+            );
+        }
+
+        // `--mode code` stays strictly at 2 tools (`mobile_api_search` + `mobile_run_batch`).
+        let code_list = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+            &sess,
             McpMode::Code,
+            McpCapabilities::default(),
         )
         .await
         .expect("code tools");
-        assert_eq!(code_list.result.unwrap()["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            code_list.result.unwrap()["tools"].as_array().unwrap().len(),
+            2
+        );
+
+        // `mobile_api_search` in code mode searches the entire `all` catalog.
+        let search_reply = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mobile_api_search","arguments":{"query":"clipboard"}}}"#,
+            &sess,
+            McpMode::Code,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("api search reply");
+        let body = search_reply.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(body.contains("mobile_device_ctl"));
+    }
+
+    #[test]
+    fn capabilities_parser_handles_subsets_and_rejects_unknown() {
+        let def = McpCapabilities::parse("core").unwrap();
+        assert!(def.core && !def.device && !def.flutter && !def.webview && !def.media);
+
+        let combo = McpCapabilities::parse("core,device,flutter").unwrap();
+        assert!(combo.core && combo.device && combo.flutter && !combo.webview && !combo.media);
+        assert_eq!(tool_defs_for_caps(combo).len(), 24);
+
+        let all = McpCapabilities::parse("all").unwrap();
+        assert_eq!(all, McpCapabilities::all());
+
+        assert!(McpCapabilities::parse("core,bogus").is_err());
+    }
+
+    #[test]
+    fn mobile_companion_paired_devices_never_leaks_client_token() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "papz-mobile-mcp-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let store_path = tmp_dir.join("paired_devices.toml");
+        let _ = std::fs::remove_file(&store_path);
+
+        let store = PairedDeviceStore::open(&store_path);
+        let secret = "papz_secret_bearer_token_do_not_leak_999";
+        store
+            .upsert(PairedDeviceRecord {
+                device_id: "pixel-8a-test".to_string(),
+                device_name: "Pixel 8a".to_string(),
+                platform: "android".to_string(),
+                token_sha256: "abc123".to_string(),
+                client_token: Some(secret.to_string()),
+                companion_port: COMPANION_DEFAULT_PORT,
+                pinned_cert_sha256: "deadbeef".to_string(),
+                last_ip: "192.168.1.50".to_string(),
+                allowed_cidrs: vec!["192.168.1.0/24".to_string()],
+                adb_connect_port: Some(41889),
+                adb_pair_port: None,
+                require_lease: false,
+                trusted_approvers: Vec::new(),
+                paired_at_unix: 1_700_000_000,
+                last_seen_unix: 1_700_000_100,
+            })
+            .unwrap();
+
+        let redacted = list_redacted_paired_devices(&store).unwrap();
+        assert_eq!(redacted.len(), 1);
+        assert!(redacted[0].client_token.is_none());
+
+        let json_out = serde_json::to_string_pretty(&redacted).unwrap();
+        assert!(!json_out.contains(secret));
+        assert!(!json_out.contains("client_token"));
+
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
     }
 }

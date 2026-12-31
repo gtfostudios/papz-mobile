@@ -1,78 +1,208 @@
 package com.gtfostudios.papzhelper;
 
+import android.app.Notification;
 import android.app.UiAutomation;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Base64;
+import android.util.SparseArray;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import android.view.inputmethod.InputMethodManager;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Tiny on-device `app_process` helper running under ADB `shell` UID on `localabstract:papz_mobile_helper`.
- * Zero APK install required, zero network ports opened (abstract UNIX socket accessible only over ADB).
+ * Tiny on-device {@code app_process} helper running under ADB {@code shell} UID on
+ * {@code localabstract:papz_mobile_helper}.
  *
- * Protocol (line request -> 4-byte big-endian status+length response):
- *   Request: "<CMD> [args...]\n"
+ * <p>Zero APK install required, zero network ports opened (abstract UNIX socket accessible only
+ * over ADB). Serves concurrent clients via a bounded 4-thread pool.
+ *
+ * <p>Protocol (line request -> 1-byte status + 4-byte BE length + payload):
+ * <pre>
+ *   Request:  "&lt;CMD&gt; [args...]\n"
  *   Response: 1 byte status (0=OK, 1=ERR) + 4-byte big-endian payload length + payload bytes.
+ * </pre>
  */
 public final class Main {
     private static final String SOCKET_NAME = "papz_mobile_helper";
-    private static final String VERSION = "0.1.7";
+    private static final String DEX_PATH = "/data/local/tmp/papz-helper.dex";
+    private static final String VERSION = "0.2.0";
+    private static final String PROTOCOL_BANNER = "PONG papz-helper v" + VERSION;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
+    private static final int WORKER_THREADS = 4;
+    private static final int EVENT_RING_CAPACITY = 32;
+    private static final int MAX_XML_DEPTH = 64;
 
+    private static final Object INPUT_LOCK = new Object();
+    private static final Object CLIPBOARD_LOCK = new Object();
+    private static final Object EVENT_RING_LOCK = new Object();
+
+    private static final ArrayDeque<EventItem> EVENT_RING = new ArrayDeque<>(EVENT_RING_CAPACITY);
+    private static long eventSeq = 0L;
+
+    private static volatile boolean running = true;
+    private static LocalServerSocket serverSocket;
+    private static ExecutorService workerPool;
+    private static HandlerThread uiAutoThread;
+
+    private static ShellContext shellContext;
+    private static ClipboardManager clipboardManager;
     private static Object inputManagerObj;
     private static Method injectInputEventMethod;
     private static UiAutomation uiAutomation;
     private static String uiAutomationErr = "";
+    private static boolean eventListenerRegistered = false;
+    private static String dexHash = "";
+
+    private static final class EventItem {
+        final long seq;
+        final long timestampMs;
+        final String eventType;
+        final String pkg;
+        final String text;
+
+        EventItem(long seq, long timestampMs, String eventType, String pkg, String text) {
+            this.seq = seq;
+            this.timestampMs = timestampMs;
+            this.eventType = eventType;
+            this.pkg = pkg;
+            this.text = text;
+        }
+    }
 
     public static void main(String[] args) {
         try {
             if (Looper.getMainLooper() == null) {
                 Looper.prepareMainLooper();
             }
+            dexHash = computeFileFnv1a64Hex(DEX_PATH);
+            initShellContext();
             initInputManager();
             initUiAutomation();
 
-            LocalServerSocket server = new LocalServerSocket(SOCKET_NAME);
+            AtomicInteger threadIdx = new AtomicInteger(1);
+            workerPool = Executors.newFixedThreadPool(WORKER_THREADS, new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "papz-worker-" + threadIdx.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+
+            serverSocket = new LocalServerSocket(SOCKET_NAME);
             System.out.println("PAPZ_HELPER_READY version=" + VERSION
                 + " api=" + Build.VERSION.SDK_INT
                 + " input=" + (injectInputEventMethod != null)
-                + " uiauto=" + (uiAutomation != null));
+                + " uiauto=" + (uiAutomation != null)
+                + " shell_ctx=" + (shellContext != null)
+                + " clipboard=" + (clipboardManager != null)
+                + " events=" + eventListenerRegistered
+                + " dex_hash=" + dexHash);
             System.out.flush();
 
-            while (true) {
-                LocalSocket client = server.accept();
+            while (running) {
+                LocalSocket client;
                 try {
-                    handleClient(client);
+                    client = serverSocket.accept();
                 } catch (Throwable t) {
-                    // Keep daemon alive across malformed single client frames.
-                } finally {
-                    try { client.close(); } catch (Throwable ignored) {}
+                    if (!running) break;
+                    continue;
+                }
+                final LocalSocket accepted = client;
+                try {
+                    workerPool.execute(() -> {
+                        try {
+                            handleClient(accepted);
+                        } catch (Throwable ignored) {
+                            // Keep daemon alive across malformed single client frames.
+                        } finally {
+                            try { accepted.close(); } catch (Throwable ignored) {}
+                        }
+                    });
+                } catch (Throwable rejected) {
+                    try { accepted.close(); } catch (Throwable ignored) {}
                 }
             }
         } catch (Throwable t) {
             System.err.println("PAPZ_HELPER_FATAL: " + t);
             t.printStackTrace(System.err);
             System.exit(1);
+        } finally {
+            shutdownResources();
         }
+    }
+
+    private static void shutdownResources() {
+        running = false;
+        if (serverSocket != null) {
+            try { serverSocket.close(); } catch (Throwable ignored) {}
+        }
+        if (workerPool != null) {
+            try { workerPool.shutdownNow(); } catch (Throwable ignored) {}
+        }
+        if (uiAutomation != null) {
+            try {
+                Method disc = UiAutomation.class.getDeclaredMethod("disconnect");
+                disc.setAccessible(true);
+                disc.invoke(uiAutomation);
+            } catch (Throwable ignored) {}
+        }
+        if (uiAutoThread != null) {
+            try { uiAutoThread.quitSafely(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void initShellContext() {
+        shellContext = ShellContext.bootstrap();
+        if (shellContext == null) return;
+        try {
+            Object cm = shellContext.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm instanceof ClipboardManager) {
+                clipboardManager = (ClipboardManager) cm;
+            }
+        } catch (Throwable ignored) {
+            clipboardManager = null;
+        }
+        // Best-effort Samsung One UI semclipboard mContext patch so clipboard calls never fail.
+        try {
+            shellContext.getSystemService("semclipboard");
+        } catch (Throwable ignored) {}
     }
 
     private static void initInputManager() {
@@ -96,8 +226,8 @@ public final class Main {
 
     private static void initUiAutomation() {
         try {
-            HandlerThread ht = new HandlerThread("papz-uiauto");
-            ht.start();
+            uiAutoThread = new HandlerThread("papz-uiauto");
+            uiAutoThread.start();
             Class<?> connCls = Class.forName("android.app.UiAutomationConnection");
             Class<?> iConnCls = Class.forName("android.app.IUiAutomationConnection");
             Object conn = connCls.getDeclaredConstructor().newInstance();
@@ -107,7 +237,7 @@ public final class Main {
                 Class<?>[] p = c.getParameterTypes();
                 if (p.length == 2 && p[0] == Looper.class && iConnCls.isAssignableFrom(p[1])) {
                     c.setAccessible(true);
-                    ua = (UiAutomation) c.newInstance(ht.getLooper(), conn);
+                    ua = (UiAutomation) c.newInstance(uiAutoThread.getLooper(), conn);
                     break;
                 }
             }
@@ -126,29 +256,107 @@ public final class Main {
                 connect0.invoke(ua);
             }
             uiAutomation = ua;
+
+            // Hook ephemeral Toast/status and window transition listener for zero-polling watchers.
+            try {
+                uiAutomation.setOnAccessibilityEventListener(Main::onAccessibilityEvent);
+                eventListenerRegistered = true;
+            } catch (Throwable ignored) {
+                eventListenerRegistered = false;
+            }
         } catch (Throwable t) {
             uiAutomationErr = t.getClass().getSimpleName() + ": " + t.getMessage();
             uiAutomation = null;
         }
     }
 
+    private static void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null) return;
+        int type = event.getEventType();
+        if (type != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
+            && type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            return;
+        }
+        String pkg = event.getPackageName() != null ? event.getPackageName().toString() : "";
+        String text = extractEventText(event, type);
+        String eventType;
+        if (type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            eventType = (event.getParcelableData() instanceof Notification) ? "notification" : "toast";
+        } else {
+            eventType = "window_state_changed";
+        }
+        long now = System.currentTimeMillis();
+        synchronized (EVENT_RING_LOCK) {
+            long seq = ++eventSeq;
+            if (EVENT_RING.size() >= EVENT_RING_CAPACITY) {
+                EVENT_RING.removeFirst();
+            }
+            EVENT_RING.addLast(new EventItem(seq, now, eventType, pkg, text));
+        }
+    }
+
+    private static String extractEventText(AccessibilityEvent event, int type) {
+        StringBuilder sb = new StringBuilder();
+        List<CharSequence> texts = event.getText();
+        if (texts != null) {
+            for (CharSequence cs : texts) {
+                if (cs == null) continue;
+                String s = cs.toString().trim();
+                if (s.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(s);
+            }
+        }
+        if (sb.length() == 0 && event.getContentDescription() != null) {
+            sb.append(event.getContentDescription().toString().trim());
+        }
+        if (sb.length() == 0
+            && type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
+            && event.getParcelableData() instanceof Notification) {
+            Notification n = (Notification) event.getParcelableData();
+            Bundle extras = n.extras;
+            if (extras != null) {
+                CharSequence title = extras.getCharSequence(Notification.EXTRA_TITLE);
+                CharSequence body = extras.getCharSequence(Notification.EXTRA_TEXT);
+                if (title != null && title.length() > 0) sb.append(title.toString().trim());
+                if (body != null && body.length() > 0) {
+                    if (sb.length() > 0) sb.append(": ");
+                    sb.append(body.toString().trim());
+                }
+            }
+        }
+        if (sb.length() == 0
+            && type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            && event.getClassName() != null) {
+            sb.append(event.getClassName().toString());
+        }
+        return sb.toString();
+    }
+
     private static void handleClient(LocalSocket client) throws Exception {
-        client.setSoTimeout(5000);
+        client.setSoTimeout(15_000);
         InputStream rawIn = new BufferedInputStream(client.getInputStream());
         DataOutputStream out = new DataOutputStream(client.getOutputStream());
 
         String line = readLine(rawIn);
         if (line == null || line.trim().isEmpty()) return;
-        String[] parts = line.trim().split(" ", 6);
+        // Preserve empty middle tokens (e.g. "TYPE  1" for clear-only) while trimming outer whitespace.
+        String[] parts = line.trim().split(" ", 8);
         String cmd = parts[0].toUpperCase();
 
         try {
             switch (cmd) {
                 case "PING": {
-                    String json = "{\"ok\":true,\"version\":\"" + VERSION
-                        + "\",\"api\":" + Build.VERSION.SDK_INT
+                    String json = "{\"ok\":true"
+                        + ",\"banner\":\"" + escapeJson(PROTOCOL_BANNER) + "\""
+                        + ",\"version\":\"" + VERSION + "\""
+                        + ",\"api\":" + Build.VERSION.SDK_INT
                         + ",\"input\":" + (injectInputEventMethod != null)
                         + ",\"uiauto\":" + (uiAutomation != null)
+                        + ",\"shell_ctx\":" + (shellContext != null)
+                        + ",\"clipboard\":" + (clipboardManager != null)
+                        + ",\"events\":" + eventListenerRegistered
+                        + ",\"dex_hash\":\"" + escapeJson(dexHash) + "\""
                         + ",\"uiauto_err\":\"" + escapeJson(uiAutomationErr) + "\"}";
                     writeResponse(out, true, json.getBytes(StandardCharsets.UTF_8));
                     break;
@@ -158,6 +366,13 @@ public final class Main {
                     float y = Float.parseFloat(parts[2]);
                     long dur = parts.length >= 4 ? Long.parseLong(parts[3]) : 25L;
                     injectTap(x, y, dur);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "DOUBLE_TAP": {
+                    float x = Float.parseFloat(parts[1]);
+                    float y = Float.parseFloat(parts[2]);
+                    injectDoubleTap(x, y);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -171,12 +386,64 @@ public final class Main {
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
-                case "TYPE": {
-                    if (parts.length < 2) throw new IllegalArgumentException("missing base64 text");
-                    byte[] decoded = Base64.decode(parts[1], Base64.DEFAULT);
-                    String text = new String(decoded, StandardCharsets.UTF_8);
-                    injectUnicodeText(text);
+                case "DRAG": {
+                    float x1 = Float.parseFloat(parts[1]);
+                    float y1 = Float.parseFloat(parts[2]);
+                    float x2 = Float.parseFloat(parts[3]);
+                    float y2 = Float.parseFloat(parts[4]);
+                    long dur = parts.length >= 6 ? Long.parseLong(parts[5]) : 600L;
+                    injectDrag(x1, y1, x2, y2, dur);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "PINCH": {
+                    float cx = Float.parseFloat(parts[1]);
+                    float cy = Float.parseFloat(parts[2]);
+                    float startDist = Float.parseFloat(parts[3]);
+                    float endDist = Float.parseFloat(parts[4]);
+                    long dur = parts.length >= 6 ? Long.parseLong(parts[5]) : 350L;
+                    injectPinch(cx, cy, startDist, endDist, dur);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "TYPE": {
+                    String b64 = parts.length >= 2 ? parts[1] : "";
+                    String text = b64.isEmpty()
+                        ? ""
+                        : new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
+                    boolean clear = parts.length >= 3
+                        && ("1".equals(parts[2]) || "true".equalsIgnoreCase(parts[2]));
+                    injectUnicodeText(text, clear);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "CLIPBOARD_GET": {
+                    String clip = getClipboardText();
+                    String reply = (clip == null || clip.isEmpty())
+                        ? "OK "
+                        : "OK " + Base64.encodeToString(clip.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                    writeResponse(out, true, reply.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "CLIPBOARD_SET": {
+                    String text = "";
+                    if (parts.length >= 2 && !parts[1].isEmpty()) {
+                        byte[] decoded = Base64.decode(parts[1], Base64.DEFAULT);
+                        text = new String(decoded, StandardCharsets.UTF_8);
+                    }
+                    setClipboardText(text);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "HIDE_KEYBOARD": {
+                    hideKeyboard();
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "EVENTS_GET": {
+                    long sinceSeq = parts.length >= 2 ? Long.parseLong(parts[1]) : 0L;
+                    String reply = formatEventsSince(sinceSeq);
+                    writeResponse(out, true, reply.getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "SCREENCAP": {
@@ -192,13 +459,20 @@ public final class Main {
                     break;
                 }
                 case "UI_XML": {
-                    String xml = dumpFastUiXml();
+                    int displayFilter = parts.length >= 2 ? Integer.parseInt(parts[1]) : -1;
+                    String xml = dumpMultiWindowUiXml(displayFilter);
                     writeResponse(out, true, xml.getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "QUIT": {
                     writeResponse(out, true, "BYE".getBytes(StandardCharsets.UTF_8));
-                    System.exit(0);
+                    running = false;
+                    // Close server socket and exit cleanly after reply flushes.
+                    new Thread(() -> {
+                        try { Thread.sleep(30L); } catch (InterruptedException ignored) {}
+                        shutdownResources();
+                        System.exit(0);
+                    }, "papz-shutdown").start();
                     break;
                 }
                 default:
@@ -217,7 +491,23 @@ public final class Main {
         injectInputEventMethod.invoke(inputManagerObj, ev, INJECT_WAIT_FOR_FINISH);
     }
 
+    private static void injectKey(int keyCode, int metaState) throws Exception {
+        long now = SystemClock.uptimeMillis();
+        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent up = new KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, keyCode, 0, metaState,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        injectEvent(down);
+        injectEvent(up);
+    }
+
     private static void injectTap(float x, float y, long durationMs) throws Exception {
+        synchronized (INPUT_LOCK) {
+            injectTapUnlocked(x, y, durationMs);
+        }
+    }
+
+    private static void injectTapUnlocked(float x, float y, long durationMs) throws Exception {
         long down = SystemClock.uptimeMillis();
         MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
         evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
@@ -234,50 +524,450 @@ public final class Main {
         evUp.recycle();
     }
 
+    private static void injectDoubleTap(float x, float y) throws Exception {
+        synchronized (INPUT_LOCK) {
+            injectTapUnlocked(x, y, 20L);
+            Thread.sleep(60L);
+            injectTapUnlocked(x, y, 20L);
+        }
+    }
+
     private static void injectSwipe(float x1, float y1, float x2, float y2, long durationMs) throws Exception {
         long dur = Math.max(50L, Math.min(durationMs, 5_000L));
         int steps = (int) Math.max(4, Math.min(30, dur / 16));
-        long down = SystemClock.uptimeMillis();
-        MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
-        evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        injectEvent(evDown);
-        evDown.recycle();
+        synchronized (INPUT_LOCK) {
+            long down = SystemClock.uptimeMillis();
+            MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
+            evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            injectEvent(evDown);
+            evDown.recycle();
 
-        for (int i = 1; i <= steps; i++) {
-            float t = (float) i / (float) steps;
-            float cx = x1 + (x2 - x1) * t;
-            float cy = y1 + (y2 - y1) * t;
-            Thread.sleep(dur / steps);
-            long now = SystemClock.uptimeMillis();
-            MotionEvent move = MotionEvent.obtain(down, now, MotionEvent.ACTION_MOVE, cx, cy, 0);
-            move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            injectEvent(move);
-            move.recycle();
+            for (int i = 1; i <= steps; i++) {
+                float t = (float) i / (float) steps;
+                float cx = x1 + (x2 - x1) * t;
+                float cy = y1 + (y2 - y1) * t;
+                Thread.sleep(dur / steps);
+                long now = SystemClock.uptimeMillis();
+                MotionEvent move = MotionEvent.obtain(down, now, MotionEvent.ACTION_MOVE, cx, cy, 0);
+                move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                injectEvent(move);
+                move.recycle();
+            }
+            long up = SystemClock.uptimeMillis();
+            MotionEvent evUp = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x2, y2, 0);
+            evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            injectEvent(evUp);
+            evUp.recycle();
         }
-        long up = SystemClock.uptimeMillis();
-        MotionEvent evUp = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x2, y2, 0);
-        evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        injectEvent(evUp);
-        evUp.recycle();
+    }
+
+    private static void injectDrag(float x1, float y1, float x2, float y2, long durationMs) throws Exception {
+        long dur = Math.max(100L, Math.min(durationMs, 10_000L));
+        int steps = (int) Math.max(6, Math.min(60, dur / 16));
+        synchronized (INPUT_LOCK) {
+            long down = SystemClock.uptimeMillis();
+            MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
+            evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            injectEvent(evDown);
+            evDown.recycle();
+
+            // Hold 300ms so Android long-press / drag recognizers engage before moving.
+            Thread.sleep(150L);
+            MotionEvent hold1 = MotionEvent.obtain(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x1, y1, 0);
+            hold1.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            injectEvent(hold1);
+            hold1.recycle();
+            Thread.sleep(150L);
+
+            for (int i = 1; i <= steps; i++) {
+                float t = (float) i / (float) steps;
+                float cx = x1 + (x2 - x1) * t;
+                float cy = y1 + (y2 - y1) * t;
+                Thread.sleep(dur / steps);
+                long now = SystemClock.uptimeMillis();
+                MotionEvent move = MotionEvent.obtain(down, now, MotionEvent.ACTION_MOVE, cx, cy, 0);
+                move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                injectEvent(move);
+                move.recycle();
+            }
+            long up = SystemClock.uptimeMillis();
+            MotionEvent evUp = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x2, y2, 0);
+            evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            injectEvent(evUp);
+            evUp.recycle();
+        }
+    }
+
+    private static void injectPinch(float cx, float cy, float startDist, float endDist, long durationMs) throws Exception {
+        long dur = Math.max(80L, Math.min(durationMs, 5_000L));
+        float startHalf = Math.max(2f, startDist / 2.0f);
+        float endHalf = Math.max(2f, endDist / 2.0f);
+        int steps = (int) Math.max(6, Math.min(60, dur / 16));
+
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[2];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        props[1] = new MotionEvent.PointerProperties();
+        props[1].id = 1;
+        props[1].toolType = MotionEvent.TOOL_TYPE_FINGER;
+
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[2];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].pressure = 1.0f;
+        coords[0].size = 1.0f;
+        coords[1] = new MotionEvent.PointerCoords();
+        coords[1].pressure = 1.0f;
+        coords[1].size = 1.0f;
+
+        synchronized (INPUT_LOCK) {
+            long downTime = SystemClock.uptimeMillis();
+
+            // 1. Primary finger down
+            setPinchCoords(coords, cx, cy, startHalf);
+            MotionEvent down0 = MotionEvent.obtain(
+                downTime, downTime, MotionEvent.ACTION_DOWN, 1, props, coords,
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            injectEvent(down0);
+            down0.recycle();
+
+            // 2. Second finger down
+            long p2DownTime = SystemClock.uptimeMillis();
+            MotionEvent down1 = MotionEvent.obtain(
+                downTime, p2DownTime,
+                MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                2, props, coords,
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            injectEvent(down1);
+            down1.recycle();
+
+            // 3. Interpolated two-finger move
+            for (int i = 1; i <= steps; i++) {
+                float t = (float) i / (float) steps;
+                float half = startHalf + (endHalf - startHalf) * t;
+                Thread.sleep(dur / steps);
+                setPinchCoords(coords, cx, cy, half);
+                MotionEvent move = MotionEvent.obtain(
+                    downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE,
+                    2, props, coords,
+                    0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+                injectEvent(move);
+                move.recycle();
+            }
+
+            // 4. Second finger up
+            setPinchCoords(coords, cx, cy, endHalf);
+            MotionEvent up1 = MotionEvent.obtain(
+                downTime, SystemClock.uptimeMillis(),
+                MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                2, props, coords,
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            injectEvent(up1);
+            up1.recycle();
+
+            // 5. Primary finger up
+            MotionEvent up0 = MotionEvent.obtain(
+                downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP,
+                1, props, coords,
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            injectEvent(up0);
+            up0.recycle();
+        }
+    }
+
+    private static void setPinchCoords(MotionEvent.PointerCoords[] coords, float cx, float cy, float half) {
+        coords[0].x = Math.max(0f, cx - half);
+        coords[0].y = cy;
+        coords[1].x = Math.max(0f, cx + half);
+        coords[1].y = cy;
+    }
+
+    /**
+     * 3-tier Unicode/emoji text injection (never uses deprecated {@code ACTION_MULTIPLE}):
+     * (a) Focused {@code AccessibilityNodeInfo} {@code ACTION_SET_TEXT} when clearing or non-ASCII/long;
+     * (b) Pure printable ASCII via {@code KeyCharacterMap.VIRTUAL_KEYBOARD};
+     * (c) Atomic clipboard save -> set -> {@code KEYCODE_PASTE} (with {@code Ctrl+V} fallback) -> restore.
+     */
+    @SuppressWarnings("deprecation")
+    private static void injectUnicodeText(String text, boolean clear) throws Exception {
+        synchronized (INPUT_LOCK) {
+            boolean ascii = isPurePrintableAscii(text);
+            AccessibilityNodeInfo focused = findFocusedInputNode();
+            try {
+                // Tier (a): Direct AccessibilityNodeInfo ACTION_SET_TEXT
+                if (focused != null && focused.isEditable() && (clear || !ascii || text.length() > 32)) {
+                    String payload = text;
+                    if (!clear) {
+                        String existing = readNonHintNodeText(focused);
+                        if (!existing.isEmpty()) {
+                            payload = existing + text;
+                        }
+                    }
+                    Bundle args = new Bundle();
+                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, payload);
+                    if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                        return;
+                    }
+                }
+
+                // If caller asked to clear and Tier (a) did not handle it (e.g. WebView/Flutter), clear via Ctrl+A + Del.
+                if (clear) {
+                    injectKey(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+                    injectKey(KeyEvent.KEYCODE_DEL, 0);
+                    if (text.isEmpty()) {
+                        return;
+                    }
+                } else if (text.isEmpty()) {
+                    return;
+                }
+
+                // Tier (b): Pure printable ASCII via KeyCharacterMap.VIRTUAL_KEYBOARD
+                if (ascii) {
+                    KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+                    KeyEvent[] events = kcm.getEvents(text.toCharArray());
+                    if (events != null) {
+                        for (KeyEvent ev : events) {
+                            ev.setSource(InputDevice.SOURCE_KEYBOARD);
+                            injectEvent(ev);
+                        }
+                        return;
+                    }
+                }
+
+                // Tier (c): Atomic clipboard save -> paste -> restore for Unicode/emoji on custom/WebView/Flutter editors
+                injectViaClipboardPaste(text, focused);
+            } finally {
+                safeRecycle(focused);
+            }
+        }
+    }
+
+    private static void injectViaClipboardPaste(String text, AccessibilityNodeInfo focused) throws Exception {
+        synchronized (CLIPBOARD_LOCK) {
+            if (clipboardManager == null) {
+                throw new IllegalStateException("ClipboardManager unavailable for Unicode paste fallback");
+            }
+            ClipData prevClip = null;
+            try {
+                prevClip = clipboardManager.getPrimaryClip();
+            } catch (Throwable ignored) {}
+
+            String beforeText = null;
+            boolean canVerifyText = focused != null && !focused.isPassword();
+            if (canVerifyText) {
+                beforeText = readNonHintNodeText(focused);
+            }
+
+            try {
+                clipboardManager.setPrimaryClip(ClipData.newPlainText("papz", text));
+                boolean pasteSent = false;
+                try {
+                    injectKey(KeyEvent.KEYCODE_PASTE, 0);
+                    pasteSent = true;
+                } catch (Throwable ignored) {}
+
+                Thread.sleep(40L);
+
+                boolean needsCtrlV = !pasteSent;
+                if (!needsCtrlV && canVerifyText) {
+                    try {
+                        focused.refresh();
+                        String afterText = readNonHintNodeText(focused);
+                        if (afterText.equals(beforeText)) {
+                            needsCtrlV = true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (needsCtrlV) {
+                    injectKey(KeyEvent.KEYCODE_V, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+                    Thread.sleep(40L);
+                }
+            } finally {
+                restoreClip(prevClip);
+            }
+        }
+    }
+
+    private static void restoreClip(ClipData prevClip) {
+        if (clipboardManager == null) return;
+        try {
+            if (prevClip != null) {
+                clipboardManager.setPrimaryClip(prevClip);
+            } else if (Build.VERSION.SDK_INT >= 28) {
+                clipboardManager.clearPrimaryClip();
+            } else {
+                clipboardManager.setPrimaryClip(ClipData.newPlainText("", ""));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String getClipboardText() {
+        synchronized (CLIPBOARD_LOCK) {
+            if (clipboardManager == null) {
+                throw new IllegalStateException("ClipboardManager unavailable (ShellContext=" + (shellContext != null) + ")");
+            }
+            ClipData clip = clipboardManager.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return "";
+            }
+            ClipData.Item item = clip.getItemAt(0);
+            if (item == null) return "";
+            CharSequence cs = item.getText();
+            if (cs != null) return cs.toString();
+            if (shellContext != null) {
+                CharSequence coerced = item.coerceToText(shellContext);
+                return coerced != null ? coerced.toString() : "";
+            }
+            return "";
+        }
+    }
+
+    private static void setClipboardText(String text) {
+        synchronized (CLIPBOARD_LOCK) {
+            if (clipboardManager == null) {
+                throw new IllegalStateException("ClipboardManager unavailable (ShellContext=" + (shellContext != null) + ")");
+            }
+            if (text.isEmpty() && Build.VERSION.SDK_INT >= 28) {
+                clipboardManager.clearPrimaryClip();
+            } else {
+                clipboardManager.setPrimaryClip(ClipData.newPlainText("papz", text));
+            }
+        }
+    }
+
+    private static void hideKeyboard() throws Exception {
+        if (!isImeWindowVisible()) {
+            return;
+        }
+        // Best-effort InputMethodManager dismissal via ShellContext first.
+        if (shellContext != null) {
+            try {
+                InputMethodManager imm = (InputMethodManager) shellContext.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(null, 0);
+                    Thread.sleep(60L);
+                    if (!isImeWindowVisible()) {
+                        return;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        // Reliable fallback: send KEYCODE_BACK only because we verified an IME window is visible.
+        synchronized (INPUT_LOCK) {
+            if (isImeWindowVisible()) {
+                injectKey(KeyEvent.KEYCODE_BACK, 0);
+            }
+        }
     }
 
     @SuppressWarnings("deprecation")
-    private static void injectUnicodeText(String text) throws Exception {
-        KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
-        // Try standard KeyEvents first for pure ASCII strings (works in every IME/WebView/Compose field).
-        KeyEvent[] events = kcm.getEvents(text.toCharArray());
-        if (events != null) {
-            for (KeyEvent ev : events) {
-                ev.setSource(InputDevice.SOURCE_KEYBOARD);
-                injectEvent(ev);
+    private static boolean isImeWindowVisible() {
+        if (uiAutomation == null) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                SparseArray<List<AccessibilityWindowInfo>> all = uiAutomation.getWindowsOnAllDisplays();
+                if (all != null) {
+                    for (int i = 0; i < all.size(); i++) {
+                        List<AccessibilityWindowInfo> list = all.valueAt(i);
+                        if (list == null) continue;
+                        for (AccessibilityWindowInfo win : list) {
+                            if (win == null) continue;
+                            boolean isIme = win.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD;
+                            if (isIme) {
+                                Rect r = new Rect();
+                                win.getBoundsInScreen(r);
+                                if (!r.isEmpty()) return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
             }
-            return;
+            List<AccessibilityWindowInfo> wins = uiAutomation.getWindows();
+            if (wins != null) {
+                for (AccessibilityWindowInfo win : wins) {
+                    if (win != null && win.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                        Rect r = new Rect();
+                        win.getBoundsInScreen(r);
+                        if (!r.isEmpty()) return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static String formatEventsSince(long sinceSeq) {
+        long latest;
+        StringBuilder json = new StringBuilder(512);
+        json.append('[');
+        synchronized (EVENT_RING_LOCK) {
+            latest = eventSeq;
+            boolean first = true;
+            for (EventItem item : EVENT_RING) {
+                if (item.seq <= sinceSeq) continue;
+                if (!first) json.append(',');
+                first = false;
+                json.append("{\"seq\":").append(item.seq)
+                    .append(",\"timestamp_ms\":").append(item.timestampMs)
+                    .append(",\"event_type\":\"").append(escapeJson(item.eventType)).append('"')
+                    .append(",\"package\":\"").append(escapeJson(item.pkg)).append('"')
+                    .append(",\"text\":\"").append(escapeJson(item.text)).append("\"}");
+            }
         }
-        // Fallback for non-ASCII Unicode / emoji: inject ACTION_MULTIPLE character string event.
-        long now = SystemClock.uptimeMillis();
-        KeyEvent unicodeEv = new KeyEvent(now, text, KeyCharacterMap.VIRTUAL_KEYBOARD, 0);
-        unicodeEv.setSource(InputDevice.SOURCE_KEYBOARD);
-        injectEvent(unicodeEv);
+        json.append(']');
+        String b64 = Base64.encodeToString(json.toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+        return "OK " + latest + " " + b64;
+    }
+
+    private static AccessibilityNodeInfo findFocusedInputNode() {
+        if (uiAutomation == null) return null;
+        try {
+            AccessibilityNodeInfo focused = uiAutomation.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (focused != null) return focused;
+        } catch (Throwable ignored) {}
+        try {
+            AccessibilityNodeInfo root = uiAutomation.getRootInActiveWindow();
+            if (root != null) {
+                try {
+                    return root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                } finally {
+                    safeRecycle(root);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static String readNonHintNodeText(AccessibilityNodeInfo node) {
+        if (node == null) return "";
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText()) {
+                return "";
+            }
+        } catch (Throwable ignored) {}
+        CharSequence text = node.getText();
+        if (text == null) return "";
+        String s = text.toString();
+        if (Build.VERSION.SDK_INT >= 26) {
+            try {
+                CharSequence hint = node.getHintText();
+                if (hint != null && s.equals(hint.toString())) {
+                    return "";
+                }
+            } catch (Throwable ignored) {}
+        }
+        return s;
+    }
+
+    private static boolean isPurePrintableAscii(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static byte[] captureFastPng() throws Exception {
@@ -290,7 +980,6 @@ public final class Main {
         }
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(256 * 1024);
-            // Fast lossless PNG; papz-mobile-ui downscales and converts to WebP on host CPU.
             bmp.compress(Bitmap.CompressFormat.PNG, 100, baos);
             return baos.toByteArray();
         } finally {
@@ -339,24 +1028,146 @@ public final class Main {
         }
     }
 
-    private static String dumpFastUiXml() throws Exception {
+    @SuppressWarnings("deprecation")
+    private static String dumpMultiWindowUiXml(int displayFilter) throws Exception {
         if (uiAutomation == null) {
             throw new IllegalStateException("UiAutomation unavailable: " + uiAutomationErr);
         }
+        int rotation = queryDisplayRotation();
+        List<WindowEntry> windows = collectWindows(displayFilter);
+
+        StringBuilder sb = new StringBuilder(24 * 1024);
+        sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>");
+
+        if (!windows.isEmpty()) {
+            sb.append("<hierarchy rotation=\"").append(rotation).append("\" multi_window=\"true\">");
+            int emitted = 0;
+            for (WindowEntry entry : windows) {
+                AccessibilityNodeInfo root = null;
+                try {
+                    root = entry.window.getRoot();
+                    if (root == null) continue;
+                    sb.append("<window id=\"").append(entry.window.getId()).append('"')
+                        .append(" display=\"").append(entry.displayId).append('"')
+                        .append(" type=\"").append(windowTypeName(entry.window.getType())).append('"')
+                        .append(" active=\"").append(entry.window.isActive()).append('"')
+                        .append(" focused=\"").append(entry.window.isFocused()).append('"')
+                        .append(" title=\"").append(escapeXml(entry.window.getTitle())).append("\">");
+                    appendNodeXml(sb, root, 0, 0);
+                    sb.append("</window>");
+                    emitted++;
+                } finally {
+                    safeRecycle(root);
+                    safeRecycleWindow(entry.window);
+                }
+            }
+            if (emitted > 0) {
+                sb.append("</hierarchy>");
+                return sb.toString();
+            }
+            // Fall through if all windows had null roots.
+            sb.setLength(0);
+            sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>");
+        }
+
+        // Last fallback: single active window root.
         AccessibilityNodeInfo root = uiAutomation.getRootInActiveWindow();
         if (root == null) {
             throw new IllegalStateException("getRootInActiveWindow returned null");
         }
-        StringBuilder sb = new StringBuilder(16 * 1024);
-        sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>");
-        sb.append("<hierarchy rotation=\"0\">");
-        appendNodeXml(sb, root, 0);
-        sb.append("</hierarchy>");
-        return sb.toString();
+        try {
+            sb.append("<hierarchy rotation=\"").append(rotation).append("\" multi_window=\"true\">");
+            int fallbackDisplay = displayFilter >= 0 ? displayFilter : 0;
+            sb.append("<window id=\"0\" display=\"").append(fallbackDisplay)
+                .append("\" type=\"application\" active=\"true\" focused=\"true\" title=\"\">");
+            appendNodeXml(sb, root, 0, 0);
+            sb.append("</window></hierarchy>");
+            return sb.toString();
+        } finally {
+            safeRecycle(root);
+        }
     }
 
-    private static void appendNodeXml(StringBuilder sb, AccessibilityNodeInfo node, int index) {
-        if (node == null) return;
+    private static final class WindowEntry {
+        final int displayId;
+        final AccessibilityWindowInfo window;
+
+        WindowEntry(int displayId, AccessibilityWindowInfo window) {
+            this.displayId = displayId;
+            this.window = window;
+        }
+    }
+
+    private static List<WindowEntry> collectWindows(int displayFilter) {
+        List<WindowEntry> out = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                SparseArray<List<AccessibilityWindowInfo>> all = uiAutomation.getWindowsOnAllDisplays();
+                if (all != null && all.size() > 0) {
+                    for (int i = 0; i < all.size(); i++) {
+                        int dispId = all.keyAt(i);
+                        if (displayFilter >= 0 && dispId != displayFilter) continue;
+                        List<AccessibilityWindowInfo> list = all.valueAt(i);
+                        if (list == null) continue;
+                        for (AccessibilityWindowInfo w : list) {
+                            if (w != null) {
+                                out.add(new WindowEntry(dispId, w));
+                            }
+                        }
+                    }
+                    if (!out.isEmpty()) return out;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (displayFilter <= 0) {
+            try {
+                List<AccessibilityWindowInfo> wins = uiAutomation.getWindows();
+                if (wins != null) {
+                    for (AccessibilityWindowInfo w : wins) {
+                        if (w != null) {
+                            out.add(new WindowEntry(0, w));
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return out;
+    }
+
+    private static String windowTypeName(int type) {
+        switch (type) {
+            case AccessibilityWindowInfo.TYPE_APPLICATION:
+                return "application";
+            case AccessibilityWindowInfo.TYPE_INPUT_METHOD:
+                return "input_method";
+            case AccessibilityWindowInfo.TYPE_SYSTEM:
+                return "system";
+            case AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY:
+                return "accessibility_overlay";
+            case AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER:
+                return "split_screen_divider";
+            case AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY:
+                return "magnification_overlay";
+            default:
+                return "unknown";
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int queryDisplayRotation() {
+        if (shellContext == null) return 0;
+        try {
+            WindowManager wm = (WindowManager) shellContext.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                Display disp = wm.getDefaultDisplay();
+                if (disp != null) return disp.getRotation();
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private static void appendNodeXml(StringBuilder sb, AccessibilityNodeInfo node, int index, int depth) {
+        if (node == null || depth > MAX_XML_DEPTH) return;
         Rect r = new Rect();
         node.getBoundsInScreen(r);
         sb.append("<node index=\"").append(index).append('"')
@@ -381,10 +1192,45 @@ public final class Main {
         for (int i = 0; i < count; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                appendNodeXml(sb, child, i);
+                try {
+                    appendNodeXml(sb, child, i, depth + 1);
+                } finally {
+                    safeRecycle(child);
+                }
             }
         }
         sb.append("</node>");
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void safeRecycle(AccessibilityNodeInfo node) {
+        if (node == null) return;
+        try { node.recycle(); } catch (Throwable ignored) {}
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void safeRecycleWindow(AccessibilityWindowInfo win) {
+        if (win == null) return;
+        try { win.recycle(); } catch (Throwable ignored) {}
+    }
+
+    private static String computeFileFnv1a64Hex(String path) {
+        File f = new File(path);
+        if (!f.isFile()) return "";
+        long hash = 0xcbf29ce484222325L;
+        byte[] buf = new byte[4096];
+        try (FileInputStream fis = new FileInputStream(f)) {
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                for (int i = 0; i < n; i++) {
+                    hash ^= (buf[i] & 0xffL);
+                    hash *= 0x100000001b3L;
+                }
+            }
+            return String.format("%016x", hash);
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     private static String escapeXml(CharSequence cs) {
@@ -408,7 +1254,20 @@ public final class Main {
 
     private static String escapeJson(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ");
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\': out.append("\\\\"); break;
+                case '"': out.append("\\\""); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                default:
+                    if (c >= 0x20) out.append(c);
+            }
+        }
+        return out.toString();
     }
 
     private static String readLine(InputStream in) throws Exception {

@@ -190,6 +190,144 @@ impl Rect {
             (inter / union) as f32
         }
     }
+
+    /// Fraction (`0.0..=1.0`) of this rectangle lying within the `[0..screen_w, 0..screen_h]` viewport.
+    ///
+    /// Returns `0.0` if the rectangle is empty or completely off-screen, and `1.0` when viewport
+    /// dimensions are unknown (`screen_w == 0 || screen_h == 0`) for non-empty rectangles.
+    #[must_use]
+    pub fn visible_fraction(&self, screen_w: u32, screen_h: u32) -> f32 {
+        if self.is_empty() {
+            return 0.0;
+        }
+        if screen_w == 0 || screen_h == 0 {
+            return 1.0;
+        }
+        let left = i64::from(self.left).max(0);
+        let top = i64::from(self.top).max(0);
+        let right = i64::from(self.right).min(i64::from(screen_w));
+        let bottom = i64::from(self.bottom).min(i64::from(screen_h));
+        let inter_w = (right - left).max(0) as f64;
+        let inter_h = (bottom - top).max(0) as f64;
+        if inter_w <= 0.0 || inter_h <= 0.0 {
+            return 0.0;
+        }
+        let area = (self.width() as f64) * (self.height() as f64);
+        if area <= 0.0 {
+            0.0
+        } else {
+            ((inter_w * inter_h) / area).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// Coordinate space unit used by a platform's accessibility tree and input injection APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordUnit {
+    #[default]
+    PhysicalPx,
+    LogicalPt,
+}
+
+impl fmt::Display for CoordUnit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PhysicalPx => f.write_str("px"),
+            Self::LogicalPt => f.write_str("pt"),
+        }
+    }
+}
+
+/// Clamped pixel crop region extracted from an original device screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CropRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Deterministic mapping from an agent-visible (optionally cropped and downscaled) screenshot
+/// back to native device coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CoordScaleHint {
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub out_width: u32,
+    pub out_height: u32,
+    pub crop_x: u32,
+    pub crop_y: u32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+}
+
+impl CoordScaleHint {
+    /// Maps a point `(x, y)` in the output image back to native device coordinates.
+    #[must_use]
+    pub fn to_device_coords(&self, x: f32, y: f32) -> (i32, i32) {
+        let dx = (self.crop_x as f32 + x * self.scale_x).round() as i32;
+        let dy = (self.crop_y as f32 + y * self.scale_y).round() as i32;
+        (dx, dy)
+    }
+
+    /// Formats a concise single-line coordinate-mapping hint for vision/agent prompts.
+    #[must_use]
+    pub fn format_one_line(&self) -> String {
+        let is_identity_scale =
+            (self.scale_x - 1.0).abs() < 1e-4 && (self.scale_y - 1.0).abs() < 1e-4;
+        let is_cropped = self.crop_x > 0
+            || self.crop_y > 0
+            || ((self.out_width as f32 * self.scale_x) - self.orig_width as f32).abs() > 1.5
+            || ((self.out_height as f32 * self.scale_y) - self.orig_height as f32).abs() > 1.5;
+
+        if !is_cropped && is_identity_scale {
+            return format!(
+                "coords: image={}x{} device={}x{} (1:1, tap x,y directly)",
+                self.out_width, self.out_height, self.orig_width, self.orig_height
+            );
+        }
+
+        if is_cropped {
+            if is_identity_scale {
+                format!(
+                    "coords: image={}x{} crop=({},{}) device={}x{} -> device_x={}+x, device_y={}+y",
+                    self.out_width,
+                    self.out_height,
+                    self.crop_x,
+                    self.crop_y,
+                    self.orig_width,
+                    self.orig_height,
+                    self.crop_x,
+                    self.crop_y
+                )
+            } else {
+                format!(
+                    "coords: image={}x{} crop=({},{}) device={}x{} -> device_x={}+round(x*{:.3}), device_y={}+round(y*{:.3})",
+                    self.out_width,
+                    self.out_height,
+                    self.crop_x,
+                    self.crop_y,
+                    self.orig_width,
+                    self.orig_height,
+                    self.crop_x,
+                    self.scale_x,
+                    self.crop_y,
+                    self.scale_y
+                )
+            }
+        } else {
+            format!(
+                "coords: image={}x{} device={}x{} -> device_x=round(x*{:.3}), device_y=round(y*{:.3})",
+                self.out_width,
+                self.out_height,
+                self.orig_width,
+                self.orig_height,
+                self.scale_x,
+                self.scale_y
+            )
+        }
+    }
 }
 
 /// Platform-agnostic accessibility / semantics node extracted from a mobile screen.
@@ -236,7 +374,7 @@ impl UiNode {
 }
 
 /// Normalized snapshot of the currently visible mobile screen hierarchy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshot {
     pub platform: Platform,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -245,6 +383,16 @@ pub struct UiSnapshot {
     pub screen_height: u32,
     pub total_raw_nodes: usize,
     pub nodes: Vec<UiNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_unit: Option<CoordUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_dialog: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyboard_visible: bool,
 }
 
 impl UiSnapshot {
@@ -381,5 +529,93 @@ impl SwipeDirection {
             Self::Left => ((w * 80) / 100, cy, (w * 20) / 100, cy),
             Self::Right => ((w * 20) / 100, cy, (w * 80) / 100, cy),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_visible_fraction_handles_full_partial_offscreen_empty_and_unknown_viewport() {
+        // Fully inside viewport.
+        let inside = Rect::new(100, 100, 300, 300);
+        assert!((inside.visible_fraction(1080, 2400) - 1.0).abs() < 1e-6);
+
+        // Unknown screen dimensions -> 1.0 for non-empty, 0.0 for empty.
+        assert!((inside.visible_fraction(0, 2400) - 1.0).abs() < 1e-6);
+        assert!((inside.visible_fraction(1080, 0) - 1.0).abs() < 1e-6);
+        assert_eq!(Rect::new(10, 10, 10, 50).visible_fraction(0, 0), 0.0);
+
+        // Half clipped off bottom edge: 100x200 rect from y=2300..2500 on 2400px tall screen -> 0.5.
+        let half = Rect::new(0, 2300, 100, 2500);
+        assert!((half.visible_fraction(1080, 2400) - 0.5).abs() < 1e-6);
+
+        // 5% visible -> 0.05.
+        let sliver = Rect::new(0, 2390, 100, 2590);
+        assert!((sliver.visible_fraction(1080, 2400) - 0.05).abs() < 1e-6);
+
+        // Completely off-screen -> 0.0.
+        let off = Rect::new(1200, 100, 1400, 300);
+        assert_eq!(off.visible_fraction(1080, 2400), 0.0);
+    }
+
+    #[test]
+    fn coord_scale_hint_formats_one_line_and_maps_coordinates() {
+        let one_to_one = CoordScaleHint {
+            orig_width: 1080,
+            orig_height: 2400,
+            out_width: 1080,
+            out_height: 2400,
+            crop_x: 0,
+            crop_y: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        };
+        assert!(one_to_one.format_one_line().contains("1:1"));
+
+        let cropped_scaled = CoordScaleHint {
+            orig_width: 1080,
+            orig_height: 2400,
+            out_width: 200,
+            out_height: 300,
+            crop_x: 100,
+            crop_y: 400,
+            scale_x: 2.0,
+            scale_y: 2.0,
+        };
+        assert_eq!(cropped_scaled.to_device_coords(50.0, 75.0), (200, 550));
+        let line = cropped_scaled.format_one_line();
+        assert!(line.contains("crop=(100,400)"));
+        assert!(line.contains("device_x=100+round(x*2.000)"));
+        assert!(line.contains("device_y=400+round(y*2.000)"));
+    }
+
+    #[test]
+    fn coord_unit_defaults_to_physical_px_and_ui_snapshot_serde_is_backward_compatible() {
+        assert_eq!(CoordUnit::default(), CoordUnit::PhysicalPx);
+        assert_eq!(CoordUnit::PhysicalPx.to_string(), "px");
+        assert_eq!(CoordUnit::LogicalPt.to_string(), "pt");
+
+        let legacy = r#"
+platform = "android"
+package = "com.example.legacy"
+screen_width = 1080
+screen_height = 2400
+total_raw_nodes = 5
+nodes = []
+"#;
+        let parsed: UiSnapshot = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.display_id, None);
+        assert_eq!(parsed.scale_factor, None);
+        assert_eq!(parsed.coord_unit, None);
+        assert_eq!(parsed.blocking_dialog, None);
+        assert!(!parsed.keyboard_visible);
+
+        // New optional/default fields must be omitted when None / false.
+        let serialized = toml::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("display_id"));
+        assert!(!serialized.contains("keyboard_visible"));
+        assert!(!serialized.contains("blocking_dialog"));
     }
 }

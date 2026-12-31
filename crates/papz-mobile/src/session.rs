@@ -4,21 +4,23 @@
 //! `UiSnapshot` state (for `diff: true` and `tap(ref_id)`), and `dHash` settle waits.
 
 use anyhow::{anyhow, bail, Context, Result};
-use papz_mobile_core::{atomic_write_file, ensure_confined_output_path};
-use papz_mobile_adb::{AdbClient, AndroidDevice};
+use papz_mobile_adb::{AdbClient, AndroidDevice, DeviceNotification, HelperEvent};
 use papz_mobile_core::{
-    default_lease_store_path, default_local_approver_key_path, now_unix_secs, DeviceDetails,
+    atomic_write_file, default_lease_store_path, default_local_approver_key_path,
+    ensure_confined_output_path, now_unix_secs, CoordScaleHint, CropRegion, DeviceDetails,
     DeviceInfo, DeviceLease, DeviceState, LeaseScope, LocalApproverKey, MobileConfig, MobileKey,
-    PolicyGuard, SessionLeaseStore, SwipeDirection, TrustedApprover, UiSnapshot,
+    PolicyGuard, Rect, SessionLeaseStore, SwipeDirection, TrustedApprover, UiNode, UiSnapshot,
 };
-use papz_mobile_proto::{default_paired_store_path, PairedDeviceStore};
 use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
 };
+use papz_mobile_proto::{default_paired_store_path, PairedDeviceStore};
 use papz_mobile_ui::{
-    annotate_set_of_mark, audit_mobile_ui, compare_visual_regression, compute_dhash,
-    dhash_distance, encode_for_agent, format_snapshot, format_snapshot_diff, parse_android_ui_xml,
-    wrap_preencoded_webp, AnnotatedScreen, EncodedImage, MobileAuditReport, ParseUiOptions,
+    annotate_set_of_mark, audit_mobile_ui, compare_visual_regression, compute_coord_scale_hint,
+    compute_dhash, crop_and_prepare_screenshot, dhash_distance, encode_for_agent, find_by_selector,
+    format_best_delta, format_snapshot, format_snapshot_diff, parse_android_ui_xml,
+    wrap_preencoded_webp, AnnotatedScreen, CompactDelta, EncodedImage, MobileAuditReport,
+    ParseUiOptions, UiSelector,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,6 +33,7 @@ pub struct MobileSession {
     active_lease: Option<DeviceLease>,
     last_snapshot: Option<UiSnapshot>,
     last_density_dpi: Option<u32>,
+    last_event_seq: u64,
 }
 
 impl MobileSession {
@@ -46,7 +49,13 @@ impl MobileSession {
             active_lease: None,
             last_snapshot: None,
             last_density_dpi: None,
+            last_event_seq: 0,
         })
+    }
+
+    #[must_use]
+    pub fn last_snapshot(&self) -> Option<&UiSnapshot> {
+        self.last_snapshot.as_ref()
     }
 
     pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
@@ -102,6 +111,7 @@ impl MobileSession {
             self.active_lease = Some(lease);
             self.last_snapshot = None;
             self.last_density_dpi = None;
+            self.last_event_seq = 0;
         }
         self.active_serial = Some(chosen.serial.clone());
         self.sync_active_session_lease(&chosen.serial);
@@ -285,8 +295,92 @@ impl MobileSession {
         Ok((snap, formatted))
     }
 
+    /// Captures a post-action semantic delta with hardware frame-idle probing, empty-transition
+    /// re-read protection, and ephemeral Toast/accessibility event piggybacking.
+    pub async fn capture_action_delta(
+        &mut self,
+        serial_override: Option<&str>,
+        prev: Option<&UiSnapshot>,
+        max_chars: Option<usize>,
+    ) -> Result<CompactDelta> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("snapshot", &dev).await?;
+
+        // 1. Bounded (<=300ms) gfxinfo frame-idle settle probe when foreground package is known.
+        let known_pkg = prev
+            .and_then(|s| s.package.as_deref())
+            .or_else(|| self.last_snapshot.as_ref().and_then(|s| s.package.as_deref()))
+            .map(ToString::to_string);
+        if let Some(pkg) = known_pkg.as_deref() {
+            let probe_deadline = Instant::now() + Duration::from_millis(300);
+            if let Ok(mut prev_frames) = dev.gfxinfo_frame_count(pkg).await {
+                while Instant::now() < probe_deadline {
+                    let remaining = probe_deadline.saturating_duration_since(Instant::now());
+                    let step = remaining.min(Duration::from_millis(45));
+                    if step.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(step).await;
+                    match dev.gfxinfo_frame_count(pkg).await {
+                        Ok(cur_frames) if cur_frames == prev_frames => break,
+                        Ok(cur_frames) => prev_frames = cur_frames,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        // 2. Capture fresh accessibility snapshot; re-read once after 180ms if mid-transition.
+        let (sw, sh) = dev.screen_size().await.unwrap_or((0, 0));
+        let xml = dev.dump_ui_xml().await?;
+        let mut snap = parse_android_ui_xml(
+            &xml,
+            &self.policy,
+            ParseUiOptions {
+                screen_width: sw,
+                screen_height: sh,
+                include_all: false,
+            },
+        )?;
+        if snap.nodes.len() <= 2 && snap.blocking_dialog.is_none() {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            if let Ok(retry_xml) = dev.dump_ui_xml().await {
+                if let Ok(retry_snap) = parse_android_ui_xml(
+                    &retry_xml,
+                    &self.policy,
+                    ParseUiOptions {
+                        screen_width: sw,
+                        screen_height: sh,
+                        include_all: false,
+                    },
+                ) {
+                    snap = retry_snap;
+                }
+            }
+        }
+
+        self.last_snapshot = Some(snap.clone());
+        save_cached_snapshot(dev.serial(), &snap);
+
+        // 3. Build UTF-8 byte-smallest delta (diff vs full) and merge up to 3 unique sanitized toasts.
+        let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
+        let mut delta = format_best_delta(prev, &snap, limit);
+        if let Ok((_, events)) = self.recent_events(serial_override, None).await {
+            for ev in events {
+                if delta.status_text.len() >= 3 {
+                    break;
+                }
+                let clean = ev.text.trim();
+                if !clean.is_empty() && !delta.status_text.iter().any(|s| s == clean) {
+                    delta.status_text.push(clean.to_string());
+                }
+            }
+        }
+        Ok(delta)
+    }
+
     /// Resolves a semantic ref (`e12` / `12`) from memory or from the cross-process CLI ref cache.
-    fn resolve_cached_ref(&mut self, serial: &str, ref_id: &str) -> Result<(i32, i32)> {
+    fn resolve_cached_ref_node(&mut self, serial: &str, ref_id: &str) -> Result<UiNode> {
         if self.last_snapshot.is_none() {
             if let Some(cached) = load_cached_snapshot(serial) {
                 self.last_snapshot = Some(cached);
@@ -298,7 +392,53 @@ impl MobileSession {
         let node = snap
             .find_ref(ref_id)
             .ok_or_else(|| anyhow!("ref '{ref_id}' not found in last snapshot (run `papz-mobile snap` to refresh)"))?;
-        Ok(node.bounds.center())
+        Ok(node.clone())
+    }
+
+    fn resolve_cached_ref(&mut self, serial: &str, ref_id: &str) -> Result<(i32, i32)> {
+        Ok(self.resolve_cached_ref_node(serial, ref_id)?.bounds.center())
+    }
+
+    /// Resolves a stable `UiSelector` against a live accessibility snapshot.
+    async fn resolve_selector_node(
+        &mut self,
+        serial_override: Option<&str>,
+        selector: &UiSelector,
+    ) -> Result<UiNode> {
+        let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
+        find_by_selector(&snap, selector).cloned().ok_or_else(|| {
+            anyhow!(
+                "selector did not match any visible UI node (text={:?}, resource_id={:?}, role={:?}, index={})",
+                selector.text,
+                selector.resource_id,
+                selector.role,
+                selector.index
+            )
+        })
+    }
+
+    async fn resolve_target_coords(
+        &mut self,
+        serial_override: Option<&str>,
+        serial: &str,
+        ref_id: Option<&str>,
+        selector: Option<&UiSelector>,
+        coords: Option<(i32, i32)>,
+        action: &str,
+    ) -> Result<(i32, i32)> {
+        if let Some(r) = ref_id {
+            self.resolve_cached_ref(serial, r)
+        } else if let Some(sel) = selector {
+            Ok(self
+                .resolve_selector_node(serial_override, sel)
+                .await?
+                .bounds
+                .center())
+        } else if let Some((x, y)) = coords {
+            Ok((x, y))
+        } else {
+            bail!("{action} requires ref_id, selector, or (x, y) coordinates")
+        }
     }
 
     /// Polls semantic snapshots until a node matching `query` appears (or timeout expires).
@@ -456,6 +596,75 @@ impl MobileSession {
         Ok(encoded)
     }
 
+    /// Captures a screenshot with optional ref-bounds or explicit pixel-region cropping,
+    /// returning both the encoded image and its exact `CoordScaleHint` for tap-coordinate mapping.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn screenshot_cropped(
+        &mut self,
+        serial_override: Option<&str>,
+        ref_id: Option<&str>,
+        clip: Option<CropRegion>,
+        format: Option<&str>,
+        quality: Option<u8>,
+        max_dimension: Option<u32>,
+        wait_settle: bool,
+        save_path: Option<&Path>,
+    ) -> Result<(EncodedImage, CoordScaleHint)> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("screenshot", &dev).await?;
+        let serial = dev.serial().to_string();
+
+        let crop_rect: Option<Rect> = if let Some(r) = ref_id {
+            Some(self.resolve_cached_ref_node(&serial, r)?.bounds)
+        } else {
+            clip.map(|reg| {
+                let x1 = reg.x.saturating_add(reg.width).min(i32::MAX as u32) as i32;
+                let y1 = reg.y.saturating_add(reg.height).min(i32::MAX as u32) as i32;
+                Rect::new(reg.x.min(i32::MAX as u32) as i32, reg.y.min(i32::MAX as u32) as i32, x1, y1)
+            })
+        };
+
+        let fmt = format
+            .unwrap_or(&self.config.capture.default_format)
+            .to_string();
+        let qual = quality.unwrap_or(self.config.capture.default_quality);
+        let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
+
+        // Fast path for uncropped WebP when screen dimensions are available on-device.
+        let (encoded, hint) =
+            if crop_rect.is_none() && !wait_settle && !fmt.eq_ignore_ascii_case("png") {
+                let _ = dev.ensure_helper().await;
+                if let (Ok((mut orig_w, mut orig_h)), Ok((w, h, webp))) = (
+                    dev.screen_size().await,
+                    dev.helper_screencap_webp(max_dim, qual).await,
+                ) {
+                    if orig_w > 0 && orig_h > 0 {
+                        // Account for landscape rotation where captured image swaps orientation vs wm size.
+                        if (orig_w > orig_h) != (w > h) {
+                            std::mem::swap(&mut orig_w, &mut orig_h);
+                        }
+                        let img = wrap_preencoded_webp(w, h, webp);
+                        let hint = compute_coord_scale_hint(orig_w, orig_h, img.width, img.height, None);
+                        (img, hint)
+                    } else {
+                        let raw_png = self.capture_raw_png(serial_override, false).await?;
+                        crop_and_prepare_screenshot(&raw_png, None, &fmt, qual, max_dim)?
+                    }
+                } else {
+                    let raw_png = self.capture_raw_png(serial_override, false).await?;
+                    crop_and_prepare_screenshot(&raw_png, None, &fmt, qual, max_dim)?
+                }
+            } else {
+                let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
+                crop_and_prepare_screenshot(&raw_png, crop_rect, &fmt, qual, max_dim)?
+            };
+
+        if let Some(path) = save_path {
+            save_output_bytes(path, &encoded.bytes)?;
+        }
+        Ok((encoded, hint))
+    }
+
     /// Captures both screenshot and UI hierarchy, drawing Set-of-Mark `[1]..[N]` badges.
     pub async fn annotate(
         &mut self,
@@ -486,23 +695,166 @@ impl MobileSession {
         coords: Option<(i32, i32)>,
         long_press_ms: Option<u32>,
     ) -> Result<(i32, i32)> {
+        self.tap_ex(serial_override, ref_id, None, coords, false, long_press_ms)
+            .await
+    }
+
+    /// Taps, double-taps, or long-presses a target specified by snapshot ref, `UiSelector`, or `(x, y)`.
+    pub async fn tap_ex(
+        &mut self,
+        serial_override: Option<&str>,
+        ref_id: Option<&str>,
+        selector: Option<&UiSelector>,
+        coords: Option<(i32, i32)>,
+        double_tap: bool,
+        long_press_ms: Option<u32>,
+    ) -> Result<(i32, i32)> {
         let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("tap", &dev).await?;
+        let action_name = if double_tap { "double_tap" } else { "tap" };
+        self.enforce_mutation_policy(action_name, &dev).await?;
+        let serial = dev.serial().to_string();
 
-        let (x, y) = if let Some(r) = ref_id {
-            self.resolve_cached_ref(dev.serial(), r)?
-        } else if let Some((x, y)) = coords {
-            (x, y)
-        } else {
-            bail!("tap requires either ref_id or (x, y) coordinates");
-        };
+        let (x, y) = self
+            .resolve_target_coords(serial_override, &serial, ref_id, selector, coords, action_name)
+            .await?;
 
-        if let Some(ms) = long_press_ms {
+        if double_tap {
+            dev.double_tap(x, y).await?;
+        } else if let Some(ms) = long_press_ms {
             dev.long_press(x, y, ms).await?;
         } else {
             dev.tap(x, y).await?;
         }
         Ok((x, y))
+    }
+
+    /// Double-taps a target specified by snapshot ref, `UiSelector`, or raw `(x, y)` pixels.
+    pub async fn double_tap(
+        &mut self,
+        serial_override: Option<&str>,
+        ref_id: Option<&str>,
+        selector: Option<&UiSelector>,
+        coords: Option<(i32, i32)>,
+    ) -> Result<(i32, i32)> {
+        self.tap_ex(serial_override, ref_id, selector, coords, true, None)
+            .await
+    }
+
+    /// Performs a long-press drag between two refs OR explicit `(x1, y1, x2, y2)` pixel coordinates.
+    pub async fn drag(
+        &mut self,
+        serial_override: Option<&str>,
+        from_ref: Option<&str>,
+        to_ref: Option<&str>,
+        coords: Option<(i32, i32, i32, i32)>,
+        duration_ms: u32,
+    ) -> Result<(i32, i32, i32, i32)> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("drag", &dev).await?;
+        let serial = dev.serial().to_string();
+
+        let (x1, y1, x2, y2) = if let (Some(from_r), Some(to_r)) = (from_ref, to_ref) {
+            let (sx, sy) = self.resolve_cached_ref(&serial, from_r)?;
+            let (ex, ey) = self.resolve_cached_ref(&serial, to_r)?;
+            (sx, sy, ex, ey)
+        } else if let Some(c) = coords {
+            c
+        } else {
+            bail!("drag requires either (from_ref, to_ref) or explicit (x1, y1, x2, y2) coordinates");
+        };
+
+        dev.drag(x1, y1, x2, y2, duration_ms).await?;
+        Ok((x1, y1, x2, y2))
+    }
+
+    /// Performs a 2-finger pinch/zoom centered on a snapshot ref, explicit `(cx, cy)`, or screen center.
+    pub async fn pinch(
+        &mut self,
+        serial_override: Option<&str>,
+        ref_id: Option<&str>,
+        center: Option<(i32, i32)>,
+        start_dist: u32,
+        end_dist: u32,
+        duration_ms: u32,
+    ) -> Result<(i32, i32)> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("pinch", &dev).await?;
+        let serial = dev.serial().to_string();
+
+        let (cx, cy) = if let Some(r) = ref_id {
+            self.resolve_cached_ref(&serial, r)?
+        } else if let Some(pt) = center {
+            pt
+        } else {
+            let (w, h) = dev.screen_size().await.unwrap_or((1080, 2400));
+            ((w / 2) as i32, (h / 2) as i32)
+        };
+
+        dev.pinch(cx, cy, start_dist, end_dist, duration_ms).await?;
+        Ok((cx, cy))
+    }
+
+    /// Scrolls in `direction` up to `max_scrolls` until `selector` matches, then waits 120ms and
+    /// re-fetches once after scrolling so scroll-momentum bounds settle before callers tap.
+    pub async fn scroll_to(
+        &mut self,
+        serial_override: Option<&str>,
+        selector: &UiSelector,
+        direction: SwipeDirection,
+        max_scrolls: usize,
+        duration_ms: u32,
+    ) -> Result<ScrollMatch> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("scroll_to", &dev).await?;
+
+        let limit = max_scrolls.min(30);
+        for attempt in 0..=limit {
+            let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
+            if let Some(mut node) = find_by_selector(&snap, selector).cloned() {
+                let mut restabilized = false;
+                // Wait 120ms after a scroll and re-read once so moving-list momentum finishes.
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if let Ok((settled_snap, _)) =
+                        self.snapshot(serial_override, false, false, None).await
+                    {
+                        if let Some(settled) = find_by_selector(&settled_snap, selector) {
+                            if settled.bounds != node.bounds {
+                                restabilized = true;
+                            }
+                            node = settled.clone();
+                        }
+                    }
+                }
+                let (cx, cy) = node.bounds.center();
+                return Ok(ScrollMatch {
+                    ref_id: node.ref_id,
+                    role: node.role,
+                    label: node.label,
+                    bounds: node.bounds,
+                    center_x: cx,
+                    center_y: cy,
+                    scrolls: attempt,
+                    restabilized,
+                });
+            }
+
+            if attempt == limit {
+                bail!(
+                    "scroll_to did not find matching UI node after {limit} scrolls (text={:?}, resource_id={:?}, role={:?})",
+                    selector.text,
+                    selector.resource_id,
+                    selector.role
+                );
+            }
+
+            let (w, h) = dev.screen_size().await.unwrap_or((1080, 2400));
+            let (x1, y1, x2, y2) = direction.endpoints(w, h);
+            dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        unreachable!("loop returns or bails on attempt == limit")
     }
 
     /// Types text into the focused input (optionally tapping `ref_id` first and pressing Enter).
@@ -513,19 +865,82 @@ impl MobileSession {
         text: &str,
         submit: bool,
     ) -> Result<()> {
+        self.type_text_ex(serial_override, ref_id, None, text, false, submit)
+            .await
+    }
+
+    /// Types Unicode/emoji text into a focused or ref/selector-targeted input with optional clear + submit.
+    pub async fn type_text_ex(
+        &mut self,
+        serial_override: Option<&str>,
+        ref_id: Option<&str>,
+        selector: Option<&UiSelector>,
+        text: &str,
+        clear: bool,
+        submit: bool,
+    ) -> Result<()> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_mutation_policy("type", &dev).await?;
+        let serial = dev.serial().to_string();
 
-        if let Some(r) = ref_id {
-            let (x, y) = self.resolve_cached_ref(dev.serial(), r)?;
+        if ref_id.is_some() || selector.is_some() {
+            let (x, y) = self
+                .resolve_target_coords(serial_override, &serial, ref_id, selector, None, "type")
+                .await?;
             dev.tap(x, y).await?;
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
-        dev.input_text(text).await?;
+        dev.type_text_ex(text, clear).await?;
         if submit {
             dev.key_event(MobileKey::Enter).await?;
         }
         Ok(())
+    }
+
+    /// Dismisses the on-screen IME keyboard only when currently visible.
+    pub async fn hide_keyboard(&mut self, serial_override: Option<&str>) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("hide_keyboard", &dev).await?;
+        dev.hide_keyboard().await?;
+        Ok(())
+    }
+
+    /// Writes UTF-8 text to the device clipboard via `papz-helper.dex`.
+    pub async fn clipboard_set(
+        &mut self,
+        serial_override: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("clipboard_set", &dev).await?;
+        dev.clipboard_set(text).await?;
+        Ok(())
+    }
+
+    /// Reads and sanitizes the device clipboard via `papz-helper.dex`.
+    pub async fn clipboard_get(&mut self, serial_override: Option<&str>) -> Result<String> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("clipboard_get", &dev).await?;
+        let raw = dev.clipboard_get().await?;
+        Ok(self.policy.sanitize_untrusted(&raw))
+    }
+
+    /// Reads and sanitizes recent ephemeral accessibility events (Toasts, window changes) from `papz-helper.dex`.
+    pub async fn recent_events(
+        &mut self,
+        serial_override: Option<&str>,
+        since_seq: Option<u64>,
+    ) -> Result<(u64, Vec<HelperEvent>)> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("recent_events", &dev).await?;
+        let cursor = since_seq.unwrap_or(self.last_event_seq);
+        let (latest_seq, mut events) = dev.recent_events(cursor).await?;
+        self.last_event_seq = latest_seq;
+        for ev in &mut events {
+            ev.text = self.policy.sanitize_untrusted(&ev.text);
+            ev.package = self.policy.sanitize_untrusted(&ev.package);
+        }
+        Ok((latest_seq, events))
     }
 
     pub async fn swipe(
@@ -604,6 +1019,201 @@ impl MobileSession {
             .map_err(|e| anyhow!("{e}"))?;
         let res = dev.install_apk(apk_path, grant_permissions).await?;
         Ok(res)
+    }
+
+    /// Pushes a local file to `remote_path` on the device over pure-Rust ADB sync.
+    pub async fn push_file(
+        &mut self,
+        serial_override: Option<&str>,
+        local_path: &Path,
+        remote_path: &str,
+    ) -> Result<u64> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("push_file", &dev).await?;
+        Ok(dev.push_file(local_path, remote_path).await?)
+    }
+
+    /// Pulls a remote device file over pure-Rust ADB sync and saves it safely via atomic writer.
+    pub async fn pull_file(
+        &mut self,
+        serial_override: Option<&str>,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> Result<u64> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("pull_file", &dev).await?;
+        let bytes = dev.pull_file_bytes(remote_path, 128 * 1024 * 1024).await?;
+        save_output_bytes(local_path, &bytes)?;
+        Ok(bytes.len() as u64)
+    }
+
+    /// Broadcasts `MEDIA_SCANNER_SCAN_FILE` so newly pushed media shows up in gallery/pickers.
+    pub async fn media_scan(
+        &mut self,
+        serial_override: Option<&str>,
+        remote_path: &str,
+    ) -> Result<String> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("media_scan", &dev).await?;
+        Ok(dev.media_scan(remote_path).await?.trim().to_string())
+    }
+
+    /// Clears app data & cache for `package` (enforcing read-only, package allowlist, and lease).
+    pub async fn clear_app_data(
+        &mut self,
+        serial_override: Option<&str>,
+        package: &str,
+    ) -> Result<String> {
+        let dev = self.active_device(serial_override).await?;
+        self.policy
+            .check_scoped_action("clear_app_data", LeaseScope::Control, Some(package))
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(dev.clear_app_data(package).await?)
+    }
+
+    /// Lists installed Android packages (all or third-party only).
+    pub async fn list_packages(
+        &mut self,
+        serial_override: Option<&str>,
+        third_party_only: bool,
+    ) -> Result<Vec<String>> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("list_packages", &dev).await?;
+        let pkgs = dev.list_packages(third_party_only).await?;
+        Ok(pkgs
+            .into_iter()
+            .map(|p| self.policy.sanitize_untrusted(&p))
+            .collect())
+    }
+
+    /// Uninstalls an Android package (enforcing read-only, package allowlist, and Install+package lease).
+    pub async fn uninstall_package(
+        &mut self,
+        serial_override: Option<&str>,
+        package: &str,
+    ) -> Result<String> {
+        let dev = self.active_device(serial_override).await?;
+        // Enforce target-package allowlist + lease package fence AND Install scope.
+        self.policy
+            .check_scoped_action("uninstall_package", LeaseScope::Control, Some(package))
+            .map_err(|e| anyhow!("{e}"))?;
+        self.policy
+            .check_scoped_action("uninstall_package", LeaseScope::Install, Some(package))
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(dev.uninstall_package(package).await?)
+    }
+
+    /// Grants a runtime Android permission to `package`.
+    pub async fn grant_permission(
+        &mut self,
+        serial_override: Option<&str>,
+        package: &str,
+        perm: &str,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.policy
+            .check_scoped_action("grant_permission", LeaseScope::Control, Some(package))
+            .map_err(|e| anyhow!("{e}"))?;
+        dev.grant_permission(package, perm).await?;
+        Ok(())
+    }
+
+    /// Revokes a runtime Android permission from `package`.
+    pub async fn revoke_permission(
+        &mut self,
+        serial_override: Option<&str>,
+        package: &str,
+        perm: &str,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.policy
+            .check_scoped_action("revoke_permission", LeaseScope::Control, Some(package))
+            .map_err(|e| anyhow!("{e}"))?;
+        dev.revoke_permission(package, perm).await?;
+        Ok(())
+    }
+
+    /// Sets device screen orientation (`portrait`, `landscape`, `reverse-portrait`, `reverse-landscape`, `auto`).
+    pub async fn set_orientation(
+        &mut self,
+        serial_override: Option<&str>,
+        mode: &str,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("set_orientation", &dev).await?;
+        dev.set_orientation(mode).await?;
+        Ok(())
+    }
+
+    /// Enables or exits Android SystemUI Demo Mode for deterministic status-bar baselines.
+    pub async fn set_demo_mode(
+        &mut self,
+        serial_override: Option<&str>,
+        enabled: bool,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("set_demo_mode", &dev).await?;
+        dev.set_demo_mode(enabled).await?;
+        Ok(())
+    }
+
+    /// Enables (`1.0`) or disables (`0.0`) Android global animation scales.
+    pub async fn set_animations_enabled(
+        &mut self,
+        serial_override: Option<&str>,
+        enabled: bool,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("set_animations_enabled", &dev)
+            .await?;
+        dev.set_animations_enabled(enabled).await?;
+        Ok(())
+    }
+
+    /// Reads and sanitizes active posted notifications (`dumpsys notification --noredact`).
+    pub async fn read_notifications(
+        &mut self,
+        serial_override: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DeviceNotification>> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("read_notifications", &dev).await?;
+        let mut items = dev.read_notifications(limit).await?;
+        for n in &mut items {
+            n.package = self.policy.sanitize_untrusted(&n.package);
+            n.title = self.policy.sanitize_untrusted(&n.title);
+            n.text = self.policy.sanitize_untrusted(&n.text);
+        }
+        Ok(items)
+    }
+
+    /// Sets a mock GPS location fix (Android 12+ `cmd location providers`).
+    pub async fn set_mock_location(
+        &mut self,
+        serial_override: Option<&str>,
+        lat: f64,
+        lon: f64,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("set_mock_location", &dev)
+            .await?;
+        dev.set_mock_location(lat, lon).await?;
+        Ok(())
+    }
+
+    /// Sets per-app locale tag (Android 13+ `cmd locale set-app-locales`).
+    pub async fn set_app_locale(
+        &mut self,
+        serial_override: Option<&str>,
+        package: &str,
+        locale_tag: &str,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.policy
+            .check_scoped_action("set_app_locale", LeaseScope::Control, Some(package))
+            .map_err(|e| anyhow!("{e}"))?;
+        dev.set_app_locale(package, locale_tag).await?;
+        Ok(())
     }
 
     pub async fn logcat(
@@ -802,8 +1412,8 @@ impl MobileSession {
         })
     }
 
-    /// Runs an automated mobile QA sweep across (light/dark) × font_scales, capturing settled
-    /// WebP screenshots and UI audit reports, then restores default light/1.0x settings.
+    /// Runs an automated mobile QA sweep across (light/dark) × font_scales, disabling global
+    /// animations during the sweep and always restoring display + animation scales afterward.
     pub async fn qa_matrix(
         &mut self,
         serial_override: Option<&str>,
@@ -814,37 +1424,61 @@ impl MobileSession {
         self.enforce_mutation_policy("qa_matrix", &dev).await?;
         std::fs::create_dir_all(out_dir)?;
 
-        let mut entries = Vec::new();
-        for &dark in &[false, true] {
-            let _ = dev.set_dark_mode(dark).await;
-            for &scale in font_scales {
-                let _ = dev.set_font_scale(scale).await;
-                tokio::time::sleep(Duration::from_millis(450)).await;
+        // 1. Save current animation scales and disable animations for fast, deterministic captures.
+        let saved_scales = dev.get_animation_scales().await.ok();
+        let _ = dev.set_animations_enabled(false).await;
 
-                let theme = if dark { "dark" } else { "light" };
-                let scale_slug = format!("{scale:.2}").replace('.', "_");
-                let shot_path = out_dir.join(format!("{theme}_scale_{scale_slug}.webp"));
-                let img = self
-                    .screenshot(None, Some("webp"), None, None, true, Some(&shot_path))
-                    .await?;
-                let report = self.audit(None).await?;
-                entries.push(QaMatrixEntry {
-                    theme: theme.to_string(),
-                    font_scale: scale,
-                    screenshot_path: shot_path,
-                    width: img.width,
-                    height: img.height,
-                    errors: report.errors,
-                    warnings: report.warnings,
-                });
+        // 2. Sweep (light, dark) x font_scales, capturing result so restore always executes.
+        let sweep_res: Result<Vec<QaMatrixEntry>> = async {
+            let mut entries = Vec::new();
+            for &dark in &[false, true] {
+                let _ = dev.set_dark_mode(dark).await;
+                for &scale in font_scales {
+                    let _ = dev.set_font_scale(scale).await;
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+
+                    let theme = if dark { "dark" } else { "light" };
+                    let scale_slug = format!("{scale:.2}").replace('.', "_");
+                    let shot_path = out_dir.join(format!("{theme}_scale_{scale_slug}.webp"));
+                    let img = self
+                        .screenshot(None, Some("webp"), None, None, true, Some(&shot_path))
+                        .await?;
+                    let report = self.audit(None).await?;
+                    entries.push(QaMatrixEntry {
+                        theme: theme.to_string(),
+                        font_scale: scale,
+                        screenshot_path: shot_path,
+                        width: img.width,
+                        height: img.height,
+                        errors: report.errors,
+                        warnings: report.warnings,
+                    });
+                }
             }
+            Ok(entries)
         }
+        .await;
 
-        // Restore neutral display defaults so the dev phone isn't left in huge font / inverted theme.
+        // 3. Always restore display defaults and saved animation scales (RAII cleanup semantics).
         let _ = dev.set_font_scale(1.0).await;
         let _ = dev.set_dark_mode(false).await;
-        Ok(entries)
+        if let Some(scales) = saved_scales {
+            let _ = dev.set_animation_scales(scales).await;
+        }
+        sweep_res
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScrollMatch {
+    pub ref_id: String,
+    pub role: String,
+    pub label: String,
+    pub bounds: Rect,
+    pub center_x: i32,
+    pub center_y: i32,
+    pub scrolls: usize,
+    pub restabilized: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

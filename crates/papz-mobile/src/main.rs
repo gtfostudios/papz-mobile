@@ -10,12 +10,13 @@ mod suite;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use papz_mobile_core::CidrSet;
-use mcp::{run_stdio_server, McpMode};
+use mcp::{run_stdio_server, McpCapabilities, McpMode};
 use papz_mobile_core::{
     default_lease_store_path, default_local_approver_key_path, now_unix_secs, parse_duration_secs,
-    AdminCommandClaims, LeaseScope, LocalApproverKey, MobileConfig, SessionLeaseStore,
+    AdminCommandClaims, CropRegion, LeaseScope, LocalApproverKey, MobileConfig, SessionLeaseStore,
     SwipeDirection,
 };
+use papz_mobile_ui::UiSelector;
 use papz_mobile_media::{inspect_lmirec, run_watch_server, WatchOptions};
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status,
@@ -79,9 +80,12 @@ struct Cli {
 enum Commands {
     /// Start the stdio JSON-RPC 2.0 MCP server
     Mcp {
-        /// MCP tool profile: "standard" (18 tools) or "code" (2-tool batch mode)
+        /// MCP tool profile: "standard" (modular --caps) or "code" (2-tool batch mode)
         #[arg(long)]
         mode: Option<String>,
+        /// Comma-separated MCP capability groups for standard mode (core,device,flutter,webview,media,all)
+        #[arg(long, default_value = "core")]
+        caps: String,
     },
     /// Verify ADB daemon connectivity, active config, and attached dev devices
     Doctor,
@@ -247,10 +251,16 @@ enum Commands {
         #[arg(long)]
         max_chars: Option<usize>,
     },
-    /// Capture a downscaled WebP/PNG screenshot
+    /// Capture a downscaled WebP/PNG screenshot (optionally cropped by --ref or --clip x,y,w,h)
     Shot {
         #[arg(long, short = 'o')]
         out: PathBuf,
+        /// Optional snapshot ref (e.g. `e11`) to crop screenshot to its bounds
+        #[arg(long = "ref")]
+        ref_id: Option<String>,
+        /// Optional pixel crop region in `x,y,w,h` format
+        #[arg(long)]
+        clip: Option<String>,
         #[arg(long)]
         format: Option<String>,
         #[arg(long)]
@@ -280,14 +290,133 @@ enum Commands {
         #[arg(long)]
         long_press_ms: Option<u32>,
     },
-    /// Type text into the focused field (optionally tapping `--ref e19` first)
+    /// Type text into the focused field (optionally tapping `--ref e19` and/or `--clear` first)
     Type {
         text: String,
         /// Optional snapshot ref (e.g. `e19`) to tap before typing
         #[arg(long = "ref")]
         ref_id: Option<String>,
+        /// Clear existing text in the focused field before typing
+        #[arg(long)]
+        clear: bool,
         #[arg(long)]
         submit: bool,
+    },
+    /// Double-tap by semantic ref (`double-tap e11`) OR raw pixel coordinates (`double-tap 540 1077`)
+    DoubleTap {
+        /// Snapshot ref (e.g. `e11`) or raw X pixel coordinate
+        target: String,
+        /// Optional Y pixel coordinate (required when `target` is an X coordinate)
+        y: Option<i32>,
+    },
+    /// Long-press drag between two refs (`drag e1 e5`) OR pixel coordinates (`drag x1 y1 x2 y2`)
+    Drag {
+        /// Start ref (e.g. `e1`) or start X pixel coordinate
+        from: String,
+        /// End ref (e.g. `e5`) or start Y pixel coordinate
+        to: String,
+        /// End X pixel coordinate (required for 4-coordinate pixel drag)
+        x2: Option<i32>,
+        /// End Y pixel coordinate (required for 4-coordinate pixel drag)
+        y2: Option<i32>,
+        #[arg(long, default_value_t = 400)]
+        duration_ms: u32,
+    },
+    /// 2-finger pinch/zoom centered on `--ref`, `--cx/--cy`, or screen center
+    Pinch {
+        /// Optional snapshot ref to center the pinch gesture on
+        #[arg(long = "ref")]
+        ref_id: Option<String>,
+        #[arg(long)]
+        cx: Option<i32>,
+        #[arg(long)]
+        cy: Option<i32>,
+        #[arg(long, default_value_t = 120)]
+        start_dist: u32,
+        #[arg(long, default_value_t = 360)]
+        end_dist: u32,
+        #[arg(long, default_value_t = 300)]
+        duration_ms: u32,
+    },
+    /// Scroll until a semantic UI selector matches, with momentum bounds re-stabilization
+    ScrollTo {
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        resource_id: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        #[arg(long, default_value = "up")]
+        direction: String,
+        #[arg(long, default_value_t = 6)]
+        max_scrolls: usize,
+        #[arg(long, default_value_t = 300)]
+        duration_ms: u32,
+    },
+    /// Cleanly dismiss the on-screen soft keyboard if currently visible
+    HideKeyboard,
+    /// Read or write the device clipboard via `papz-helper.dex`
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardAction,
+    },
+    /// Push a local file to the device over pure-Rust ADB sync
+    Push {
+        local: PathBuf,
+        remote: String,
+        /// Trigger Android MediaScanner on the pushed remote file
+        #[arg(long)]
+        media_scan: bool,
+    },
+    /// Pull a remote file from the device over pure-Rust ADB sync
+    Pull {
+        remote: String,
+        local: PathBuf,
+    },
+    /// Clear app data and cache for a package (`pm clear`)
+    AppClear { package: String },
+    /// List installed Android packages (`pm list packages`)
+    Packages {
+        /// List only third-party installed packages (`-3`)
+        #[arg(long)]
+        third_party: bool,
+        /// Max rows shown in --ai mode
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+    },
+    /// Uninstall an Android package (`pm uninstall`)
+    Uninstall { package: String },
+    /// Grant or revoke a runtime Android permission for a package
+    Permission {
+        #[command(subcommand)]
+        action: PermissionAction,
+    },
+    /// Set device screen orientation (portrait|landscape|reverse-portrait|reverse-landscape|auto)
+    Orientation { mode: String },
+    /// Enable or disable Android SystemUI Demo Mode (on|off)
+    DemoMode { state: String },
+    /// Enable or disable Android global animation scales (on|off)
+    Animations { state: String },
+    /// Read secret-redacted active device notifications
+    Notifications {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    /// Inject a mock GPS fix (Android 12+ `cmd location providers`)
+    Location {
+        #[arg(allow_hyphen_values = true)]
+        lat: f64,
+        #[arg(allow_hyphen_values = true)]
+        lon: f64,
+    },
+    /// Set per-app locale tag (Android 13+ `cmd locale set-app-locales`)
+    Locale {
+        package: String,
+        tag: String,
     },
     /// Poll UI snapshots until a node matching `query` appears (returns matched ref & coords)
     WaitFor {
@@ -468,6 +597,22 @@ enum Commands {
     DumpConfig,
 }
 
+#[derive(Debug, Subcommand)]
+enum ClipboardAction {
+    /// Read and sanitize the current device clipboard text
+    Get,
+    /// Write UTF-8 text to the device clipboard
+    Set { text: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum PermissionAction {
+    /// Grant a runtime permission to a package (`pm grant`)
+    Grant { package: String, permission: String },
+    /// Revoke a runtime permission from a package (`pm revoke`)
+    Revoke { package: String, permission: String },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -578,13 +723,18 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         return Ok(());
     }
 
-    if let Commands::Mcp { mode: mcp_mode_arg } = cli.command {
+    if let Commands::Mcp {
+        mode: mcp_mode_arg,
+        caps,
+    } = cli.command
+    {
         let effective = mcp_mode_arg
             .as_deref()
             .unwrap_or(&loaded.config.mcp.mode);
         let mcp_mode = McpMode::from_str_lossy(effective);
+        let parsed_caps = McpCapabilities::parse(&caps)?;
         let sess = Arc::new(Mutex::new(MobileSession::new(loaded.config, cli.serial)?));
-        return run_stdio_server(sess, mcp_mode).await;
+        return run_stdio_server(sess, mcp_mode, parsed_caps).await;
     }
 
     let mut sess = MobileSession::new(loaded.config, cli.serial)?;
@@ -746,14 +896,19 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         }
         Commands::Shot {
             out,
+            ref_id,
+            clip,
             format,
             quality,
             max_dimension,
             settle,
         } => {
-            let img = sess
-                .screenshot(
+            let parsed_clip = clip.as_deref().map(parse_clip_spec).transpose()?;
+            let (img, hint) = sess
+                .screenshot_cropped(
                     None,
+                    ref_id.as_deref(),
+                    parsed_clip,
                     format.as_deref(),
                     quality,
                     max_dimension,
@@ -761,6 +916,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                     Some(&out),
                 )
                 .await?;
+            let hint_line = hint.format_one_line();
             match mode {
                 OutputMode::Json => println!(
                     "{}",
@@ -770,27 +926,33 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                         "height": img.height,
                         "mime": img.mime_type,
                         "bytes": img.bytes.len(),
-                        "dhash": img.dhash
+                        "dhash": img.dhash,
+                        "coord_scale": hint,
+                        "coord_hint": hint_line
                     }))?
                 ),
                 OutputMode::Ai => println!(
-                    "@papz-mobile cmd=shot path={} w={} h={} mime={} bytes={} dhash={}",
+                    "@papz-mobile cmd=shot path={} w={} h={} mime={} bytes={} dhash={} hint={}",
                     sanitize_field(&out.display().to_string()),
                     img.width,
                     img.height,
                     img.mime_type,
                     img.bytes.len(),
-                    img.dhash
+                    img.dhash,
+                    sanitize_field(&hint_line)
                 ),
-                OutputMode::Human => println!(
-                    "Saved {} ({}x{}, {}, {} bytes, dhash={})",
-                    out.display(),
-                    img.width,
-                    img.height,
-                    img.mime_type,
-                    img.bytes.len(),
-                    img.dhash
-                ),
+                OutputMode::Human => {
+                    println!(
+                        "Saved {} ({}x{}, {}, {} bytes, dhash={})",
+                        out.display(),
+                        img.width,
+                        img.height,
+                        img.mime_type,
+                        img.bytes.len(),
+                        img.dhash
+                    );
+                    println!("  {hint_line}");
+                }
             }
         }
         Commands::Annotate {
@@ -878,15 +1040,356 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         Commands::Type {
             text,
             ref_id,
+            clear,
             submit,
         } => {
-            sess.type_text(None, ref_id.as_deref(), &text, submit)
+            sess.type_text_ex(None, ref_id.as_deref(), None, &text, clear, submit)
                 .await?;
             print_simple(
                 mode,
                 "type",
-                &format!("typed {} chars", text.chars().count()),
-                json!({ "ref": ref_id, "chars": text.chars().count(), "submit": submit }),
+                &format!("typed {} chars (clear={clear}, submit={submit})", text.chars().count()),
+                json!({ "ref": ref_id, "chars": text.chars().count(), "clear": clear, "submit": submit }),
+            )?;
+        }
+        Commands::DoubleTap { target, y } => {
+            let (tx, ty) = if let Some(y_coord) = y {
+                let x_coord = target.parse::<i32>().map_err(|_| {
+                    anyhow::anyhow!(
+                        "expected numeric X coordinate before Y ({y_coord}), got {target:?}"
+                    )
+                })?;
+                sess.double_tap(None, None, None, Some((x_coord, y_coord)))
+                    .await?
+            } else {
+                sess.double_tap(None, Some(&target), None, None).await?
+            };
+            print_simple(
+                mode,
+                "double-tap",
+                &format!("double-tapped ({tx},{ty})"),
+                json!({ "target": target, "x": tx, "y": ty }),
+            )?;
+        }
+        Commands::Drag {
+            from,
+            to,
+            x2,
+            y2,
+            duration_ms,
+        } => {
+            let (sx, sy, ex, ey) = if let (Some(ex), Some(ey)) = (x2, y2) {
+                let sx = from.parse::<i32>().map_err(|_| {
+                    anyhow::anyhow!("expected numeric x1 before y1 x2 y2, got {from:?}")
+                })?;
+                let sy = to.parse::<i32>().map_err(|_| {
+                    anyhow::anyhow!("expected numeric y1 before x2 y2, got {to:?}")
+                })?;
+                sess.drag(None, None, None, Some((sx, sy, ex, ey)), duration_ms)
+                    .await?
+            } else {
+                sess.drag(None, Some(&from), Some(&to), None, duration_ms)
+                    .await?
+            };
+            print_simple(
+                mode,
+                "drag",
+                &format!("dragged ({sx},{sy})->({ex},{ey}) {duration_ms}ms"),
+                json!({ "x1": sx, "y1": sy, "x2": ex, "y2": ey, "duration_ms": duration_ms }),
+            )?;
+        }
+        Commands::Pinch {
+            ref_id,
+            cx,
+            cy,
+            start_dist,
+            end_dist,
+            duration_ms,
+        } => {
+            let center = match (cx, cy) {
+                (Some(x), Some(y)) => Some((x, y)),
+                (None, None) => None,
+                _ => bail!("specify both --cx and --cy, or neither"),
+            };
+            let (px, py) = sess
+                .pinch(
+                    None,
+                    ref_id.as_deref(),
+                    center,
+                    start_dist,
+                    end_dist,
+                    duration_ms,
+                )
+                .await?;
+            print_simple(
+                mode,
+                "pinch",
+                &format!("pinched ({px},{py}) {start_dist}->{end_dist}px {duration_ms}ms"),
+                json!({ "cx": px, "cy": py, "start_dist": start_dist, "end_dist": end_dist, "duration_ms": duration_ms }),
+            )?;
+        }
+        Commands::ScrollTo {
+            text,
+            resource_id,
+            role,
+            index,
+            direction,
+            max_scrolls,
+            duration_ms,
+        } => {
+            let dir = SwipeDirection::parse(&direction).ok_or_else(|| {
+                anyhow::anyhow!("invalid direction '{direction}' (use up|down|left|right)")
+            })?;
+            let sel = UiSelector {
+                text,
+                resource_id,
+                role,
+                index,
+            };
+            let m = sess
+                .scroll_to(None, &sel, dir, max_scrolls, duration_ms)
+                .await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&m)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=scroll-to ok=true ref={} role={} x={} y={} scrolls={} restabilized={} label={}",
+                    m.ref_id,
+                    m.role,
+                    m.center_x,
+                    m.center_y,
+                    m.scrolls,
+                    m.restabilized,
+                    sanitize_field(&m.label)
+                ),
+                OutputMode::Human => println!(
+                    "Found {} ({} {:?}) @({},{}) after {} scrolls (restabilized={})",
+                    m.ref_id, m.role, m.label, m.center_x, m.center_y, m.scrolls, m.restabilized
+                ),
+            }
+        }
+        Commands::HideKeyboard => {
+            sess.hide_keyboard(None).await?;
+            print_simple(
+                mode,
+                "hide-keyboard",
+                "keyboard dismissed (if visible)",
+                json!({ "ok": true }),
+            )?;
+        }
+        Commands::Clipboard { action } => match action {
+            ClipboardAction::Get => {
+                let text = sess.clipboard_get(None).await?;
+                match mode {
+                    OutputMode::Json => {
+                        println!("{}", serde_json::to_string_pretty(&json!({ "text": text }))?)
+                    }
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=clipboard-get chars={} text={}",
+                        text.chars().count(),
+                        sanitize_field(&text)
+                    ),
+                    OutputMode::Human => println!("{text}"),
+                }
+            }
+            ClipboardAction::Set { text } => {
+                sess.clipboard_set(None, &text).await?;
+                print_simple(
+                    mode,
+                    "clipboard-set",
+                    &format!("clipboard set ({} chars)", text.chars().count()),
+                    json!({ "ok": true, "chars": text.chars().count() }),
+                )?;
+            }
+        },
+        Commands::Push {
+            local,
+            remote,
+            media_scan,
+        } => {
+            let bytes = sess.push_file(None, &local, &remote).await?;
+            let scan_out = if media_scan {
+                Some(sess.media_scan(None, &remote).await?)
+            } else {
+                None
+            };
+            print_simple(
+                mode,
+                "push",
+                &format!("pushed {} -> {} ({bytes} bytes)", local.display(), remote),
+                json!({
+                    "local": local,
+                    "remote": remote,
+                    "bytes": bytes,
+                    "media_scan": scan_out
+                }),
+            )?;
+        }
+        Commands::Pull { remote, local } => {
+            let bytes = sess.pull_file(None, &remote, &local).await?;
+            print_simple(
+                mode,
+                "pull",
+                &format!("pulled {} -> {} ({bytes} bytes)", remote, local.display()),
+                json!({ "remote": remote, "local": local, "bytes": bytes }),
+            )?;
+        }
+        Commands::AppClear { package } => {
+            let res = sess.clear_app_data(None, &package).await?;
+            print_simple(
+                mode,
+                "app-clear",
+                &format!("cleared {package}: {res}"),
+                json!({ "package": package, "result": res }),
+            )?;
+        }
+        Commands::Packages { third_party, top } => {
+            let pkgs = sess.list_packages(None, third_party).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&pkgs)?),
+                OutputMode::Ai => {
+                    let total = pkgs.len();
+                    let shown = total.min(top.max(1));
+                    println!(
+                        "@papz-mobile cmd=packages total={} third_party={}",
+                        total, third_party
+                    );
+                    println!("#packages[{shown}/{total}]\tpackage");
+                    for p in pkgs.iter().take(shown) {
+                        println!("{}", sanitize_field(p));
+                    }
+                    if total > shown {
+                        println!(
+                            "> omitted={} next=\"papz-mobile packages --top {} --ai\"",
+                            total - shown,
+                            total
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    for p in &pkgs {
+                        println!("{p}");
+                    }
+                }
+            }
+        }
+        Commands::Uninstall { package } => {
+            let res = sess.uninstall_package(None, &package).await?;
+            print_simple(
+                mode,
+                "uninstall",
+                &format!("uninstalled {package}: {res}"),
+                json!({ "package": package, "result": res }),
+            )?;
+        }
+        Commands::Permission { action } => match action {
+            PermissionAction::Grant {
+                package,
+                permission,
+            } => {
+                sess.grant_permission(None, &package, &permission).await?;
+                print_simple(
+                    mode,
+                    "permission-grant",
+                    &format!("granted {permission} to {package}"),
+                    json!({ "package": package, "permission": permission, "action": "grant" }),
+                )?;
+            }
+            PermissionAction::Revoke {
+                package,
+                permission,
+            } => {
+                sess.revoke_permission(None, &package, &permission).await?;
+                print_simple(
+                    mode,
+                    "permission-revoke",
+                    &format!("revoked {permission} from {package}"),
+                    json!({ "package": package, "permission": permission, "action": "revoke" }),
+                )?;
+            }
+        },
+        Commands::Orientation { mode: orient_mode } => {
+            sess.set_orientation(None, &orient_mode).await?;
+            print_simple(
+                mode,
+                "orientation",
+                &format!("orientation={orient_mode}"),
+                json!({ "orientation": orient_mode }),
+            )?;
+        }
+        Commands::DemoMode { state } => {
+            let enabled = parse_toggle_state(&state)?;
+            sess.set_demo_mode(None, enabled).await?;
+            print_simple(
+                mode,
+                "demo-mode",
+                &format!("demo_mode={enabled}"),
+                json!({ "enabled": enabled }),
+            )?;
+        }
+        Commands::Animations { state } => {
+            let enabled = parse_toggle_state(&state)?;
+            sess.set_animations_enabled(None, enabled).await?;
+            print_simple(
+                mode,
+                "animations",
+                &format!("animations={enabled}"),
+                json!({ "enabled": enabled }),
+            )?;
+        }
+        Commands::Notifications { limit, top } => {
+            let notifs = sess.read_notifications(None, limit).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&notifs)?),
+                OutputMode::Ai => {
+                    let total = notifs.len();
+                    let shown = total.min(top.max(1));
+                    println!("@papz-mobile cmd=notifications total={total}");
+                    println!("#notifications[{shown}/{total}]\tpackage\ttitle\ttext\tpost_time");
+                    for n in notifs.iter().take(shown) {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            sanitize_field(&n.package),
+                            sanitize_field(&n.title),
+                            sanitize_field(&n.text),
+                            n.post_time
+                        );
+                    }
+                    if total > shown {
+                        println!(
+                            "> omitted={} next=\"papz-mobile notifications --limit {} --top {} --ai\"",
+                            total - shown,
+                            limit,
+                            total
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    if notifs.is_empty() {
+                        println!("No active notifications.");
+                    } else {
+                        for n in &notifs {
+                            println!("  [{}] {} — {}", n.package, n.title, n.text);
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Location { lat, lon } => {
+            sess.set_mock_location(None, lat, lon).await?;
+            print_simple(
+                mode,
+                "location",
+                &format!("mock GPS set to {lat:.6},{lon:.6}"),
+                json!({ "lat": lat, "lon": lon }),
+            )?;
+        }
+        Commands::Locale { package, tag } => {
+            sess.set_app_locale(None, &package, &tag).await?;
+            print_simple(
+                mode,
+                "locale",
+                &format!("locale for {package} set to {tag}"),
+                json!({ "package": package, "locale": tag }),
             )?;
         }
         Commands::WaitFor {
@@ -2143,6 +2646,42 @@ fn select_paired_companion(
             .ok_or_else(|| anyhow::anyhow!("no paired companion device matching '{q}'"))
     } else {
         Ok(devices.into_iter().next().expect("checked non-empty"))
+    }
+}
+
+fn parse_clip_spec(raw: &str) -> Result<CropRegion> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        bail!("invalid --clip {raw:?}: expected x,y,w,h (4 comma-separated non-negative integers)");
+    }
+    let x = parts[0]
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("invalid clip x {:?}", parts[0]))?;
+    let y = parts[1]
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("invalid clip y {:?}", parts[1]))?;
+    let width = parts[2]
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("invalid clip width {:?}", parts[2]))?;
+    let height = parts[3]
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("invalid clip height {:?}", parts[3]))?;
+    if width == 0 || height == 0 {
+        bail!("invalid --clip {raw:?}: width and height must be > 0");
+    }
+    Ok(CropRegion {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+fn parse_toggle_state(raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" | "enable" | "enabled" => Ok(true),
+        "off" | "false" | "0" | "no" | "disable" | "disabled" => Ok(false),
+        other => bail!("invalid toggle state '{other}' (expected on|off|true|false)"),
     }
 }
 

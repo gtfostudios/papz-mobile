@@ -2,8 +2,9 @@
 //! lossy quality-controlled WebP/PNG encoding, 64-bit `dHash`, `8×8` SSIM visual regression
 //! thermal heatmaps) plus crisp Set-of-Mark `[1]..[N]` overlay rendering (`#![forbid(unsafe_code)]`).
 
-use image::{ImageFormat, RgbaImage};
-use papz_mobile_core::UiNode;
+use image::{ImageFormat, ImageReader, RgbaImage};
+pub use papz_mobile_core::{CoordScaleHint, CropRegion};
+use papz_mobile_core::{Rect, UiNode};
 pub use piccy::diff::SsimDiffResult;
 use piccy::diff::compare_png_ssim_heatmap;
 use piccy::{analyze_image, process_image, ProcessOptions};
@@ -17,6 +18,8 @@ pub enum VisionError {
     Piccy(u32),
     #[error("image decode/encode failed: {0}")]
     Image(String),
+    #[error("invalid crop region: {0}")]
+    InvalidCropRegion(String),
     #[error("visual regression SSIM comparison failed (invalid PNG inputs)")]
     SsimFailed,
 }
@@ -82,6 +85,108 @@ pub fn encode_for_agent(
         mime_type,
         dhash,
     })
+}
+
+/// Crops a raw PNG screenshot to `rect` (clamped to image bounds) and returns the cropped
+/// lossless PNG bytes alongside the exact clamped `CropRegion`.
+pub fn crop_png_bytes(png_bytes: &[u8], rect: Rect) -> Result<(Vec<u8>, CropRegion), VisionError> {
+    let img = image::load_from_memory(png_bytes).map_err(|e| VisionError::Image(e.to_string()))?;
+    let orig_w = img.width();
+    let orig_h = img.height();
+
+    let x0 = rect.left.clamp(0, orig_w as i32) as u32;
+    let y0 = rect.top.clamp(0, orig_h as i32) as u32;
+    let x1 = rect.right.clamp(0, orig_w as i32) as u32;
+    let y1 = rect.bottom.clamp(0, orig_h as i32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return Err(VisionError::InvalidCropRegion(format!(
+            "crop rect [{},{}..{},{}] has zero area inside {}x{} image",
+            rect.left, rect.top, rect.right, rect.bottom, orig_w, orig_h
+        )));
+    }
+
+    let crop_w = x1 - x0;
+    let crop_h = y1 - y0;
+    let cropped = img.crop_imm(x0, y0, crop_w, crop_h);
+    let mut png_buf = Cursor::new(Vec::with_capacity((crop_w * crop_h / 4).max(1024) as usize));
+    cropped
+        .write_to(&mut png_buf, ImageFormat::Png)
+        .map_err(|e| VisionError::Image(e.to_string()))?;
+
+    Ok((
+        png_buf.into_inner(),
+        CropRegion {
+            x: x0,
+            y: y0,
+            width: crop_w,
+            height: crop_h,
+        },
+    ))
+}
+
+/// Computes the deterministic coordinate-mapping hint from output image pixels back to native
+/// device pixels, accounting for both optional cropping and downscaling.
+#[must_use]
+pub fn compute_coord_scale_hint(
+    orig_w: u32,
+    orig_h: u32,
+    out_w: u32,
+    out_h: u32,
+    crop: Option<CropRegion>,
+) -> CoordScaleHint {
+    let (crop_x, crop_y, src_w, src_h) = match crop {
+        Some(region) => (region.x, region.y, region.width, region.height),
+        None => (0, 0, orig_w, orig_h),
+    };
+    let scale_x = if out_w == 0 {
+        1.0
+    } else {
+        src_w as f32 / out_w as f32
+    };
+    let scale_y = if out_h == 0 {
+        1.0
+    } else {
+        src_h as f32 / out_h as f32
+    };
+    CoordScaleHint {
+        orig_width: orig_w,
+        orig_height: orig_h,
+        out_width: out_w,
+        out_height: out_h,
+        crop_x,
+        crop_y,
+        scale_x,
+        scale_y,
+    }
+}
+
+/// Optionally crops and encodes a raw PNG screenshot for agent transport, returning both the
+/// encoded image and its exact `CoordScaleHint` for tap-coordinate reconstruction.
+pub fn crop_and_prepare_screenshot(
+    raw_png: &[u8],
+    crop: Option<Rect>,
+    format: &str,
+    quality: u8,
+    max_dimension: u32,
+) -> Result<(EncodedImage, CoordScaleHint), VisionError> {
+    let (orig_w, orig_h) = ImageReader::new(Cursor::new(raw_png))
+        .with_guessed_format()
+        .map_err(|e| VisionError::Image(e.to_string()))?
+        .into_dimensions()
+        .map_err(|e| VisionError::Image(e.to_string()))?;
+
+    let (encoded, applied_crop) = if let Some(rect) = crop {
+        let (cropped_png, region) = crop_png_bytes(raw_png, rect)?;
+        let encoded = encode_for_agent(&cropped_png, format, quality, max_dimension)?;
+        (encoded, Some(region))
+    } else {
+        let encoded = encode_for_agent(raw_png, format, quality, max_dimension)?;
+        (encoded, None)
+    };
+
+    let hint =
+        compute_coord_scale_hint(orig_w, orig_h, encoded.width, encoded.height, applied_crop);
+    Ok((encoded, hint))
 }
 
 /// Wraps an already-encoded on-device WebP screenshot (`SCREENCAP_WEBP`) with its `piccy` `dHash`.
@@ -343,5 +448,77 @@ mod tests {
         assert!(diff.changed_blocks > 0);
         assert!(diff.heatmap_png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(dhash_distance("0000000000000000", "0000000000000003"), 2);
+    }
+
+    #[test]
+    fn crop_png_bytes_clamps_bounds_and_rejects_empty_regions() {
+        let png = solid_png(200, 400, [10, 20, 30, 255]);
+
+        // Partially out-of-bounds rect clamps cleanly.
+        let (cropped_bytes, region) =
+            crop_png_bytes(&png, Rect::new(-20, 100, 120, 500)).expect("clamped crop");
+        assert_eq!(
+            region,
+            CropRegion {
+                x: 0,
+                y: 100,
+                width: 120,
+                height: 300
+            }
+        );
+        let decoded = image::load_from_memory(&cropped_bytes).unwrap();
+        assert_eq!(decoded.width(), 120);
+        assert_eq!(decoded.height(), 300);
+
+        // Zero-area and completely off-screen rects fail cleanly.
+        assert!(matches!(
+            crop_png_bytes(&png, Rect::new(50, 50, 50, 100)),
+            Err(VisionError::InvalidCropRegion(_))
+        ));
+        assert!(matches!(
+            crop_png_bytes(&png, Rect::new(300, 500, 400, 600)),
+            Err(VisionError::InvalidCropRegion(_))
+        ));
+    }
+
+    #[test]
+    fn crop_and_prepare_screenshot_computes_exact_coord_scale_hint() {
+        let png = solid_png(200, 400, [120, 130, 140, 255]);
+
+        // Uncropped 1:1.
+        let (img_1x, hint_1x) =
+            crop_and_prepare_screenshot(&png, None, "png", 90, 0).expect("1:1");
+        assert_eq!(img_1x.width, 200);
+        assert_eq!(img_1x.height, 400);
+        assert!(hint_1x.format_one_line().contains("1:1"));
+
+        // Uncropped 2x downscale.
+        let (img_half, hint_half) =
+            crop_and_prepare_screenshot(&png, None, "webp", 80, 200).expect("downscale");
+        assert_eq!(img_half.width, 100);
+        assert_eq!(img_half.height, 200);
+        assert_eq!(hint_half.to_device_coords(50.0, 100.0), (100, 200));
+        let line_half = hint_half.format_one_line();
+        assert!(line_half.contains("image=100x200"));
+        assert!(line_half.contains("device=200x400"));
+        assert!(line_half.contains("2.000"));
+
+        // Cropped + 2x downscale.
+        let (img_crop, hint_crop) = crop_and_prepare_screenshot(
+            &png,
+            Some(Rect::new(40, 80, 160, 320)),
+            "webp",
+            80,
+            120,
+        )
+        .expect("cropped downscale");
+        assert_eq!(img_crop.width, 60);
+        assert_eq!(img_crop.height, 120);
+        assert_eq!(hint_crop.crop_x, 40);
+        assert_eq!(hint_crop.crop_y, 80);
+        assert_eq!(hint_crop.to_device_coords(30.0, 60.0), (100, 200));
+        let line_crop = hint_crop.format_one_line();
+        assert!(line_crop.contains("crop=(40,80)"));
+        assert!(line_crop.contains("device_x=40+round(x*2.000)"));
     }
 }

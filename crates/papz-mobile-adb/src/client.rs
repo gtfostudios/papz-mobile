@@ -1,11 +1,40 @@
 //! High-level Android device operations built on `AdbWire` (USB + Wireless ADB + Emulators).
 
+use crate::helper::HelperEvent;
 use crate::wire::{resolve_adb_binary, AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES};
 use papz_mobile_core::{
     AdbConfig, DeviceDetails, DeviceInfo, DeviceState, MobileKey, Platform, Transport,
 };
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
+
+/// Android global animation scale triple (`window`, `transition`, `animator`), used for RAII restore.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AnimationScales {
+    pub window: f32,
+    pub transition: f32,
+    pub animator: f32,
+}
+
+impl Default for AnimationScales {
+    fn default() -> Self {
+        Self {
+            window: 1.0,
+            transition: 1.0,
+            animator: 1.0,
+        }
+    }
+}
+
+/// Active Android notification parsed from `dumpsys notification --noredact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceNotification {
+    pub package: String,
+    pub title: String,
+    pub text: String,
+    pub post_time: u64,
+}
 
 /// High-level async ADB client managing device discovery, wireless pairing, and per-device actions.
 #[derive(Debug, Clone)]
@@ -217,11 +246,24 @@ impl AndroidDevice {
     /// Dumps the live Android Accessibility XML hierarchy (fast stall-free `app_process` UiAutomation
     /// path with `uiautomator dump` fallback).
     pub async fn dump_ui_xml(&self) -> Result<String, AdbError> {
-        // 0. Fast path: stall-free UiAutomation tree via persistent `papz-helper.dex`.
+        self.dump_ui_xml_for_display(None).await
+    }
+
+    /// Dumps the live multi-window Android Accessibility XML hierarchy, optionally filtered to `display_id`.
+    pub async fn dump_ui_xml_for_display(
+        &self,
+        display_id: Option<u32>,
+    ) -> Result<String, AdbError> {
+        // 0. Fast path: stall-free multi-window UiAutomation tree via persistent `papz-helper.dex`.
         if self.ensure_helper().await.is_ok() {
-            if let Ok(xml) = self.helper_ui_xml().await {
+            if let Ok(xml) = self.helper_ui_xml_for_display(display_id).await {
                 return Ok(xml);
             }
+        }
+        if let Some(id) = display_id.filter(|&id| id != 0) {
+            return Err(AdbError::HelperFailed(format!(
+                "display {id} UI_XML requires papz-helper.dex (uiautomator dump only supports display 0)"
+            )));
         }
         // 1. Secondary fast path: stream XML straight to stdout with zero flash writes.
         if let Ok(raw) = self.exec_text("uiautomator dump /dev/tty").await {
@@ -336,6 +378,16 @@ impl AndroidDevice {
         Ok(())
     }
 
+    /// Performs a double tap (~60 ms between taps), falling back to two shell `input tap` calls.
+    pub async fn double_tap(&self, x: i32, y: i32) -> Result<(), AdbError> {
+        if self.ensure_helper().await.is_ok() && self.helper_double_tap(x, y).await.is_ok() {
+            return Ok(());
+        }
+        self.exec_text(&format!("input tap {x} {y} && sleep 0.06 && input tap {x} {y}"))
+            .await?;
+        Ok(())
+    }
+
     pub async fn long_press(&self, x: i32, y: i32, duration_ms: u32) -> Result<(), AdbError> {
         let dur = duration_ms.clamp(250, 10_000);
         if self.ensure_helper().await.is_ok() && self.helper_tap(x, y, dur).await.is_ok() {
@@ -365,6 +417,47 @@ impl AndroidDevice {
         Ok(())
     }
 
+    /// Performs a long-press drag from `(x1, y1)` to `(x2, y2)` (300 ms hold + smooth move).
+    pub async fn drag(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+    ) -> Result<(), AdbError> {
+        let dur = duration_ms.clamp(100, 10_000);
+        if self.ensure_helper().await.is_ok()
+            && self.helper_drag(x1, y1, x2, y2, dur).await.is_ok()
+        {
+            return Ok(());
+        }
+        let out = self
+            .exec_text(&format!(
+                "input draganddrop {x1} {y1} {x2} {y2} {dur} 2>&1 || input swipe {x1} {y1} {x2} {y2} {dur}"
+            ))
+            .await?;
+        if out.contains("Unknown command") {
+            self.exec_text(&format!("input swipe {x1} {y1} {x2} {y2} {dur}"))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Performs a true 2-finger pinch/zoom centered on `(cx, cy)` via `papz-helper.dex`.
+    pub async fn pinch(
+        &self,
+        cx: i32,
+        cy: i32,
+        start_dist: u32,
+        end_dist: u32,
+        duration_ms: u32,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_pinch(cx, cy, start_dist, end_dist, duration_ms)
+            .await
+    }
+
     pub async fn key_event(&self, key: MobileKey) -> Result<(), AdbError> {
         let code = key.to_android_keycode();
         self.exec_text(&format!("input keyevent {code}")).await?;
@@ -373,15 +466,98 @@ impl AndroidDevice {
 
     /// Types UTF-8 text into the focused field (uses fast `papz-helper` Unicode path with `input text` fallback).
     pub async fn input_text(&self, text: &str) -> Result<(), AdbError> {
-        if text.is_empty() {
+        self.type_text_ex(text, false).await
+    }
+
+    /// Alias for [`AndroidDevice::input_text`].
+    pub async fn type_text(&self, text: &str) -> Result<(), AdbError> {
+        self.type_text_ex(text, false).await
+    }
+
+    /// Types UTF-8/emoji text into the focused field, optionally clearing existing text first.
+    pub async fn type_text_ex(&self, text: &str, clear: bool) -> Result<(), AdbError> {
+        if text.is_empty() && !clear {
             return Ok(());
         }
-        if self.ensure_helper().await.is_ok() && self.helper_type_utf8(text).await.is_ok() {
+        if self.ensure_helper().await.is_ok()
+            && self.helper_type_utf8_ex(text, clear).await.is_ok()
+        {
             return Ok(());
         }
-        let escaped = escape_android_input_text(text);
-        self.exec_text(&format!("input text {escaped}")).await?;
+        if clear {
+            // Select-all (Ctrl+A = 113 + 29) and delete (67) fallback when helper is unavailable.
+            let _ = self
+                .exec_text(
+                    "(input keycombination 113 29 2>/dev/null || input keyevent 123) && input keyevent 67",
+                )
+                .await;
+        }
+        if !text.is_empty() {
+            let escaped = escape_android_input_text(text);
+            self.exec_text(&format!("input text {escaped}")).await?;
+        }
         Ok(())
+    }
+
+    /// Reads the device clipboard as UTF-8 text via `papz-helper.dex` (`ShellContext`).
+    pub async fn clipboard_get(&self) -> Result<String, AdbError> {
+        if self.ensure_helper().await.is_ok() {
+            if let Ok(text) = self.helper_clipboard_get().await {
+                return Ok(text);
+            }
+        }
+        let out = self.exec_text("cmd clipboard get-text 2>&1").await?;
+        if out.contains("Unknown command")
+            || out.contains("Can't find service")
+            || out.contains("No shell command")
+        {
+            return Err(AdbError::HelperFailed(
+                "clipboard_get requires papz-helper.dex (ShellContext) on this Android version"
+                    .to_string(),
+            ));
+        }
+        Ok(out.trim_end_matches(['\r', '\n']).to_string())
+    }
+
+    /// Writes UTF-8 text to the device clipboard via `papz-helper.dex` (`ShellContext`).
+    pub async fn clipboard_set(&self, text: &str) -> Result<(), AdbError> {
+        if self.ensure_helper().await.is_ok() && self.helper_clipboard_set(text).await.is_ok() {
+            return Ok(());
+        }
+        let quoted = posix_single_quote(text);
+        let out = self
+            .exec_text(&format!("cmd clipboard set-text {quoted} 2>&1"))
+            .await?;
+        if out.contains("Unknown command")
+            || out.contains("Can't find service")
+            || out.contains("No shell command")
+        {
+            return Err(AdbError::HelperFailed(
+                "clipboard_set requires papz-helper.dex (ShellContext) on this Android version"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cleanly dismisses the soft keyboard only if an IME window is currently visible.
+    pub async fn hide_keyboard(&self) -> Result<(), AdbError> {
+        if self.ensure_helper().await.is_ok() && self.helper_hide_keyboard().await.is_ok() {
+            return Ok(());
+        }
+        let out = self
+            .exec_text("dumpsys input_method 2>/dev/null | grep -E 'mInputShown=true' || true")
+            .await?;
+        if out.contains("mInputShown=true") {
+            self.exec_text("input keyevent 4").await?;
+        }
+        Ok(())
+    }
+
+    /// Fetches ephemeral accessibility events (Toasts, notifications, window changes) with `seq > since_seq`.
+    pub async fn recent_events(&self, since_seq: u64) -> Result<(u64, Vec<HelperEvent>), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_recent_events(since_seq).await
     }
 
     /// Launches an app by package name (or explicit `package/activity`).
@@ -529,6 +705,275 @@ impl AndroidDevice {
         self.wire
             .sync_pull_bytes(&self.serial, remote_path, max_bytes)
             .await
+    }
+
+    /// Pushes a local file to `remote_path` on the device over pure-Rust `sync:SEND` (0o644).
+    pub async fn push_file(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+    ) -> Result<u64, AdbError> {
+        self.wire
+            .sync_push_file(&self.serial, local_path, remote_path, 0o100644)
+            .await
+    }
+
+    /// Pulls `remote_path` over pure-Rust `sync:RECV` and writes it to `local_path` (128 MiB cap).
+    pub async fn pull_file(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> Result<u64, AdbError> {
+        let bytes = self
+            .wire
+            .sync_pull_bytes(&self.serial, remote_path, 128 * 1024 * 1024)
+            .await?;
+        if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| AdbError::LocalFile(format!("{}: {e}", parent.display())))?;
+        }
+        tokio::fs::write(local_path, &bytes)
+            .await
+            .map_err(|e| AdbError::LocalFile(format!("{}: {e}", local_path.display())))?;
+        Ok(bytes.len() as u64)
+    }
+
+    /// Triggers Android MediaScanner on a pushed file so gallery/photo pickers index it immediately.
+    pub async fn media_scan(&self, remote_path: &str) -> Result<String, AdbError> {
+        let uri = if remote_path.starts_with("file://") {
+            remote_path.to_string()
+        } else {
+            format!("file://{remote_path}")
+        };
+        let quoted = posix_single_quote(&uri);
+        self.exec_text(&format!(
+            "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {quoted}"
+        ))
+        .await
+    }
+
+    /// Clears all app data & caches for `package` (`pm clear`).
+    pub async fn clear_app_data(&self, package: &str) -> Result<String, AdbError> {
+        validate_android_ident(package)?;
+        let out = self.exec_text(&format!("pm clear {package}")).await?;
+        if out.contains("Failed") {
+            return Err(AdbError::ProtocolFail(out.trim().to_string()));
+        }
+        Ok(out.trim().to_string())
+    }
+
+    /// Lists installed Android package names (`pm list packages [-3]`).
+    pub async fn list_packages(&self, third_party_only: bool) -> Result<Vec<String>, AdbError> {
+        let cmd = if third_party_only {
+            "pm list packages -3"
+        } else {
+            "pm list packages"
+        };
+        let out = self.exec_text(cmd).await?;
+        Ok(parse_package_list(&out))
+    }
+
+    /// Uninstalls an Android package (`pm uninstall`).
+    pub async fn uninstall_package(&self, package: &str) -> Result<String, AdbError> {
+        validate_android_ident(package)?;
+        let out = self.exec_text(&format!("pm uninstall {package}")).await?;
+        if out.contains("Failure") {
+            return Err(AdbError::ProtocolFail(out.trim().to_string()));
+        }
+        Ok(out.trim().to_string())
+    }
+
+    /// Grants a runtime Android permission to `package` (`pm grant <package> <perm>`).
+    pub async fn grant_permission(&self, package: &str, perm: &str) -> Result<(), AdbError> {
+        validate_android_ident(package)?;
+        validate_android_ident(perm)?;
+        let out = self
+            .exec_text(&format!("pm grant {package} {perm} 2>&1"))
+            .await?;
+        if out.contains("Exception") || out.contains("Unknown permission") || out.contains("Error") {
+            return Err(AdbError::ProtocolFail(out.trim().to_string()));
+        }
+        Ok(())
+    }
+
+    /// Revokes a runtime Android permission from `package` (`pm revoke <package> <perm>`).
+    pub async fn revoke_permission(&self, package: &str, perm: &str) -> Result<(), AdbError> {
+        validate_android_ident(package)?;
+        validate_android_ident(perm)?;
+        let out = self
+            .exec_text(&format!("pm revoke {package} {perm} 2>&1"))
+            .await?;
+        if out.contains("Exception") || out.contains("Unknown permission") || out.contains("Error") {
+            return Err(AdbError::ProtocolFail(out.trim().to_string()));
+        }
+        Ok(())
+    }
+
+    /// Sets device orientation: `"portrait"`, `"landscape"`, `"reverse-portrait"`, `"reverse-landscape"`, or `"auto"`.
+    pub async fn set_orientation(&self, mode: &str) -> Result<(), AdbError> {
+        let normalized = mode.trim().to_ascii_lowercase().replace('_', "-");
+        let cmd = match normalized.as_str() {
+            "auto" => "settings put system accelerometer_rotation 1".to_string(),
+            "portrait" => {
+                "settings put system accelerometer_rotation 0 && settings put system user_rotation 0"
+                    .to_string()
+            }
+            "landscape" => {
+                "settings put system accelerometer_rotation 0 && settings put system user_rotation 1"
+                    .to_string()
+            }
+            "reverse-portrait" => {
+                "settings put system accelerometer_rotation 0 && settings put system user_rotation 2"
+                    .to_string()
+            }
+            "reverse-landscape" => {
+                "settings put system accelerometer_rotation 0 && settings put system user_rotation 3"
+                    .to_string()
+            }
+            _ => {
+                return Err(AdbError::ProtocolFail(format!(
+                    "invalid orientation mode {mode:?}; expected portrait, landscape, reverse-portrait, reverse-landscape, or auto"
+                )));
+            }
+        };
+        self.exec_text(&cmd).await?;
+        Ok(())
+    }
+
+    /// Enables or exits Android SystemUI Demo Mode for deterministic SSIM status-bar baselines
+    /// (clock 12:00, battery 100%, full Wi-Fi, notifications hidden).
+    pub async fn set_demo_mode(&self, enabled: bool) -> Result<(), AdbError> {
+        if enabled {
+            self.exec_text(
+                "settings put global sysui_demo_allowed 1 && \
+                 am broadcast -a com.android.systemui.demo -e command enter >/dev/null && \
+                 am broadcast -a com.android.systemui.demo -e command clock -e hhmm 1200 >/dev/null && \
+                 am broadcast -a com.android.systemui.demo -e command battery -e level 100 -e plugged false >/dev/null && \
+                 am broadcast -a com.android.systemui.demo -e command network -e wifi show -e level 4 -e mobile hide -e airplane hide >/dev/null && \
+                 am broadcast -a com.android.systemui.demo -e command notifications -e visible false >/dev/null",
+            )
+            .await?;
+        } else {
+            self.exec_text(
+                "am broadcast -a com.android.systemui.demo -e command exit >/dev/null",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the current global window, transition, and animator scales for RAII restore.
+    pub async fn get_animation_scales(&self) -> Result<AnimationScales, AdbError> {
+        let out = self
+            .exec_text(
+                "settings get global window_animation_scale; \
+                 settings get global transition_animation_scale; \
+                 settings get global animator_duration_scale",
+            )
+            .await?;
+        Ok(parse_animation_scales(&out))
+    }
+
+    /// Restores explicit global animation scales.
+    pub async fn set_animation_scales(&self, scales: AnimationScales) -> Result<(), AdbError> {
+        let w = scales.window.clamp(0.0, 10.0);
+        let t = scales.transition.clamp(0.0, 10.0);
+        let a = scales.animator.clamp(0.0, 10.0);
+        self.exec_text(&format!(
+            "settings put global window_animation_scale {w:.2} && \
+             settings put global transition_animation_scale {t:.2} && \
+             settings put global animator_duration_scale {a:.2}"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Enables (`1.0`) or disables (`0.0`) all three Android global animation scales.
+    pub async fn set_animations_enabled(&self, enabled: bool) -> Result<(), AdbError> {
+        let v = if enabled { 1.0 } else { 0.0 };
+        self.set_animation_scales(AnimationScales {
+            window: v,
+            transition: v,
+            animator: v,
+        })
+        .await
+    }
+
+    /// Reads active posted notifications via `dumpsys notification --noredact`.
+    pub async fn read_notifications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<DeviceNotification>, AdbError> {
+        let raw = self.exec_text("dumpsys notification --noredact").await?;
+        Ok(parse_notifications_dumpsys(&raw, limit))
+    }
+
+    /// Injects a mock GPS fix using Android 12+ (API 31+) `cmd location providers` (zero APK).
+    pub async fn set_mock_location(&self, lat: f64, lon: f64) -> Result<(), AdbError> {
+        if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            return Err(AdbError::ProtocolFail(format!(
+                "latitude {lat} out of valid range [-90, 90]"
+            )));
+        }
+        if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+            return Err(AdbError::ProtocolFail(format!(
+                "longitude {lon} out of valid range [-180, 180]"
+            )));
+        }
+        let out = self
+            .exec_text(&format!(
+                "cmd location providers add-test-provider gps 2>/dev/null || true; \
+                 cmd location providers set-test-provider-enabled gps true 2>&1 && \
+                 cmd location providers set-test-provider-location gps --location {lat:.6},{lon:.6} 2>&1"
+            ))
+            .await?;
+        if out.contains("Unknown command")
+            || out.contains("No shell command")
+            || out.contains("Can't find service")
+            || out.contains("Exception")
+            || out.contains("Error")
+        {
+            return Err(AdbError::ProtocolFail(format!(
+                "set_mock_location requires Android 12+ (API 31+) `cmd location providers`: {}",
+                out.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Sets per-app locales using Android 13+ (API 33+) `cmd locale set-app-locales`.
+    pub async fn set_app_locale(&self, package: &str, locale_tag: &str) -> Result<(), AdbError> {
+        validate_android_ident(package)?;
+        validate_locale_tag(locale_tag)?;
+        let out = self
+            .exec_text(&format!(
+                "cmd locale set-app-locales {package} --locales {locale_tag} 2>&1"
+            ))
+            .await?;
+        if out.contains("Unknown command")
+            || out.contains("No shell command")
+            || out.contains("Can't find service")
+            || out.contains("Exception")
+            || out.contains("Error")
+        {
+            return Err(AdbError::ProtocolFail(format!(
+                "set_app_locale requires Android 13+ (API 33+) `cmd locale`: {}",
+                out.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Queries `Total frames rendered:` from `dumpsys gfxinfo <package>` for hardware frame-idle settle checks.
+    pub async fn gfxinfo_frame_count(&self, package: &str) -> Result<u64, AdbError> {
+        validate_android_ident(package)?;
+        let out = self.exec_text(&format!("dumpsys gfxinfo {package}")).await?;
+        parse_gfxinfo_frame_count(&out).ok_or_else(|| {
+            AdbError::MalformedResponse(format!(
+                "could not find `Total frames rendered:` in dumpsys gfxinfo {package}"
+            ))
+        })
     }
 
     /// Records a hardware-encoded H.264 `.mp4` screen video on-device via `screenrecord` and pulls
@@ -733,6 +1178,209 @@ fn validate_android_component(comp: &str) -> Result<(), AdbError> {
     Ok(())
 }
 
+fn validate_locale_tag(tag: &str) -> Result<(), AdbError> {
+    if tag.is_empty()
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ',')
+    {
+        return Err(AdbError::ProtocolFail(format!(
+            "invalid BCP-47 locale tag: {tag:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses `pm list packages` output lines (`package:com.example.app`) into sorted unique package names.
+#[must_use]
+pub fn parse_package_list(raw: &str) -> Vec<String> {
+    let mut pkgs: Vec<String> = raw
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let rest = trimmed.strip_prefix("package:")?;
+            // Handle `pm list packages -f` (`package:/path/base.apk=com.foo`) as well as plain output.
+            let pkg = rest.rsplit_once('=').map_or(rest, |(_, p)| p).trim();
+            if pkg.is_empty() {
+                None
+            } else {
+                Some(pkg.to_string())
+            }
+        })
+        .collect();
+    pkgs.sort();
+    pkgs.dedup();
+    pkgs
+}
+
+/// Parses three `settings get global *_scale` lines into `AnimationScales` (defaulting `null` to `1.0`).
+#[must_use]
+pub fn parse_animation_scales(raw: &str) -> AnimationScales {
+    let mut vals = raw.lines().map(|l| l.trim().parse::<f32>().ok().unwrap_or(1.0));
+    AnimationScales {
+        window: vals.next().unwrap_or(1.0),
+        transition: vals.next().unwrap_or(1.0),
+        animator: vals.next().unwrap_or(1.0),
+    }
+}
+
+/// Parses `Total frames rendered: <N>` from `dumpsys gfxinfo <package>`.
+#[must_use]
+pub fn parse_gfxinfo_frame_count(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Total frames rendered:") {
+            let num = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(count) = num.parse::<u64>() {
+                return Some(count);
+            }
+        }
+    }
+    None
+}
+
+/// Parses active `NotificationRecord(...)` entries from `dumpsys notification --noredact`.
+#[must_use]
+pub fn parse_notifications_dumpsys(raw: &str, limit: usize) -> Vec<DeviceNotification> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur_pkg: Option<String> = None;
+    let mut cur_title = String::new();
+    let mut cur_text = String::new();
+    let mut cur_big_text = String::new();
+    let mut cur_post_time: u64 = 0;
+
+    let flush = |out: &mut Vec<DeviceNotification>,
+                 cur_pkg: &mut Option<String>,
+                 cur_title: &mut String,
+                 cur_text: &mut String,
+                 cur_big_text: &mut String,
+                 cur_post_time: &mut u64| {
+        if let Some(pkg) = cur_pkg.take() {
+            let body = if !cur_big_text.is_empty() {
+                std::mem::take(cur_big_text)
+            } else {
+                std::mem::take(cur_text)
+            };
+            let title = std::mem::take(cur_title);
+            if !title.is_empty() || !body.is_empty() {
+                let item = DeviceNotification {
+                    package: pkg,
+                    title,
+                    text: body,
+                    post_time: *cur_post_time,
+                };
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+        cur_title.clear();
+        cur_text.clear();
+        cur_big_text.clear();
+        *cur_post_time = 0;
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        // Stop before historical/snoozed dumps so only currently active notifications are returned.
+        if trimmed.starts_with("Historical Notifications:")
+            || trimmed.starts_with("Snoozed notifications:")
+            || trimmed.starts_with("Archive (")
+        {
+            break;
+        }
+        if trimmed.starts_with("NotificationRecord(") {
+            flush(
+                &mut out,
+                &mut cur_pkg,
+                &mut cur_title,
+                &mut cur_text,
+                &mut cur_big_text,
+                &mut cur_post_time,
+            );
+            if out.len() >= limit {
+                break;
+            }
+            cur_pkg = extract_notification_pkg(trimmed);
+            continue;
+        }
+        if cur_pkg.is_none() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("postTime=") {
+            if let Ok(ts) = rest.split_whitespace().next().unwrap_or("").parse::<u64>() {
+                cur_post_time = ts;
+            }
+        } else if cur_post_time == 0 {
+            if let Some(rest) = trimmed.strip_prefix("when=") {
+                if let Ok(ts) = rest.split_whitespace().next().unwrap_or("").parse::<u64>() {
+                    cur_post_time = ts;
+                }
+            }
+        }
+        if let Some(val) = extract_notification_extra(trimmed, "android.title=") {
+            cur_title = val;
+        } else if let Some(val) = extract_notification_extra(trimmed, "android.bigText=") {
+            cur_big_text = val;
+        } else if let Some(val) = extract_notification_extra(trimmed, "android.text=") {
+            cur_text = val;
+        }
+    }
+
+    if out.len() < limit {
+        flush(
+            &mut out,
+            &mut cur_pkg,
+            &mut cur_title,
+            &mut cur_text,
+            &mut cur_big_text,
+            &mut cur_post_time,
+        );
+    }
+    out.truncate(limit);
+    out
+}
+
+fn extract_notification_pkg(header_line: &str) -> Option<String> {
+    let idx = header_line.find("pkg=")?;
+    let rest = &header_line[idx + 4..];
+    let pkg = rest
+        .split(|c: char| c.is_whitespace() || c == ':' || c == ')')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if pkg.is_empty() {
+        None
+    } else {
+        Some(pkg.to_string())
+    }
+}
+
+fn extract_notification_extra(line: &str, key: &str) -> Option<String> {
+    let rhs = line.strip_prefix(key)?.trim();
+    if rhs.is_empty() || rhs == "null" {
+        return None;
+    }
+    // Android prints typed extras as `String (value)` or `SpannableString (value)` or `CharSequence (value)`.
+    if let (Some(open), Some(close)) = (rhs.find('('), rhs.rfind(')')) {
+        let prefix = rhs[..open].trim();
+        if close > open
+            && !prefix.is_empty()
+            && prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        {
+            let inner = rhs[open + 1..close].trim();
+            if !inner.is_empty() && inner != "null" {
+                return Some(inner.to_string());
+            }
+            return None;
+        }
+    }
+    Some(rhs.to_string())
+}
+
 fn posix_single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -841,5 +1489,98 @@ emulator-5554          offline transport_id:3
         assert_eq!(devs[0].transport, Transport::WirelessTcp);
         assert_eq!(devs[0].model.as_deref(), Some("Pixel_8"));
         server.await.expect("server join");
+    }
+
+    #[test]
+    fn parse_package_list_handles_plain_and_path_lines() {
+        let raw = "\
+package:com.gtfostudios.radio
+package:com.example.app
+package:/data/app/base.apk=com.example.other
+package:com.gtfostudios.radio
+";
+        let pkgs = parse_package_list(raw);
+        assert_eq!(
+            pkgs,
+            vec![
+                "com.example.app",
+                "com.example.other",
+                "com.gtfostudios.radio"
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_gfxinfo_frame_count_extracts_total_frames() {
+        let raw = "\
+Applications Graphics Acceleration Info:
+Uptime: 123456 Realtime: 123456
+
+** Graphics info for pid 9412 [com.gtfostudios.app] **
+
+Stats since: 88123456789ns
+Total frames rendered: 428
+Janky frames: 12 (2.80%)
+50th percentile: 6ms
+";
+        assert_eq!(parse_gfxinfo_frame_count(raw), Some(428));
+        assert_eq!(parse_gfxinfo_frame_count("No stats available"), None);
+    }
+
+    #[test]
+    fn parse_notifications_dumpsys_extracts_active_records_and_stops_at_history() {
+        let raw = "\
+  Notification List:
+    NotificationRecord(0x11aa22: pkg=com.example.auth user=UserHandle{0} id=1 tag=null key=0|com.example.auth|1|null|10200: Notification(channel=otp))
+      uid=10200 userId=0
+      postTime=1710000123456
+      extras={
+        android.title=String (Sign-in Code)
+        android.text=String (Your code is 482910)
+        android.bigText=String (Your one-time code is 482910. Valid for 5 min.)
+      }
+    NotificationRecord(0x33bb44: pkg=com.android.systemui user=UserHandle{0} id=2 tag=null)
+      postTime=1710000123999
+      extras={
+        android.title=null
+        android.text=null
+      }
+    NotificationRecord(0x55cc66: pkg=com.example.chat user=UserHandle{0} id=7 tag=dm)
+      postTime=1710000125000
+      extras={
+        android.title=SpannableString (Alex)
+        android.text=String (Meet at 3pm?)
+      }
+  Historical Notifications:
+    NotificationRecord(0x99ff00: pkg=com.example.old user=UserHandle{0} id=9 tag=null)
+      postTime=1700000000000
+      extras={
+        android.title=String (Old Alert)
+        android.text=String (Should be ignored)
+      }
+";
+        let notes = parse_notifications_dumpsys(raw, 10);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].package, "com.example.auth");
+        assert_eq!(notes[0].title, "Sign-in Code");
+        assert_eq!(
+            notes[0].text,
+            "Your one-time code is 482910. Valid for 5 min."
+        );
+        assert_eq!(notes[0].post_time, 1_710_000_123_456);
+        assert_eq!(notes[1].package, "com.example.chat");
+        assert_eq!(notes[1].title, "Alex");
+        assert_eq!(notes[1].text, "Meet at 3pm?");
+
+        let capped = parse_notifications_dumpsys(raw, 1);
+        assert_eq!(capped.len(), 1);
+    }
+
+    #[test]
+    fn parse_animation_scales_defaults_null_to_one() {
+        let s = parse_animation_scales("0.0\nnull\n1.5\n");
+        assert_eq!(s.window, 0.0);
+        assert_eq!(s.transition, 1.0);
+        assert_eq!(s.animator, 1.5);
     }
 }
