@@ -9,7 +9,7 @@ mod suite;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use gtfo_net::CidrSet;
+use papz_mobile_core::CidrSet;
 use mcp::{run_stdio_server, McpMode};
 use papz_mobile_core::{
     default_lease_store_path, default_local_approver_key_path, now_unix_secs, parse_duration_secs,

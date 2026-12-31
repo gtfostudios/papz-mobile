@@ -1,10 +1,10 @@
-//! Zero-copy Android Accessibility XML -> ref-addressed `UiSnapshot` parser (`yabby-xml`),
+//! Zero-copy Android Accessibility XML -> ref-addressed `UiSnapshot` parser (`roxmltree`),
 //! compact formatter, and token-saving snapshot diff engine.
 
 use papz_mobile_core::{Platform, PolicyGuard, Rect, UiNode, UiSnapshot};
+use roxmltree::{Document, Node};
 use std::collections::BTreeSet;
 use thiserror::Error;
-use yabby_xml::{Document, Node};
 
 #[derive(Debug, Error)]
 pub enum UiParseError {
@@ -20,7 +20,7 @@ pub struct ParseUiOptions {
     pub include_all: bool,
 }
 
-/// Parses an Android `uiautomator` XML hierarchy using `yabby-xml` into a compact `UiSnapshot`.
+/// Parses an Android `uiautomator` XML hierarchy using `roxmltree` into a compact `UiSnapshot`.
 pub fn parse_android_ui_xml(
     xml: &str,
     policy: &PolicyGuard,
@@ -33,19 +33,17 @@ pub fn parse_android_ui_xml(
     let mut max_right = opts.screen_width as i32;
     let mut max_bottom = opts.screen_height as i32;
 
-    if let Some(root) = doc.root_element() {
-        walk_node(
-            root,
-            0,
-            policy,
-            opts.include_all,
-            &mut total_raw_nodes,
-            &mut detected_package,
-            &mut max_right,
-            &mut max_bottom,
-            &mut nodes,
-        );
-    }
+    walk_node(
+        doc.root_element(),
+        0,
+        policy,
+        opts.include_all,
+        &mut total_raw_nodes,
+        &mut detected_package,
+        &mut max_right,
+        &mut max_bottom,
+        &mut nodes,
+    );
 
     Ok(UiSnapshot {
         platform: Platform::Android,
@@ -69,7 +67,7 @@ fn walk_node(
     max_bottom: &mut i32,
     out: &mut Vec<UiNode>,
 ) {
-    if node.is_element() && node.tag_name() == "node" {
+    if node.is_element() && node.tag_name().name() == "node" {
         *total_raw_nodes += 1;
         let bounds = node
             .attribute("bounds")
@@ -229,7 +227,7 @@ fn collect_descendant_parts(
         return;
     }
     for child in node.children() {
-        if !child.is_element() || child.tag_name() != "node" {
+        if !child.is_element() || child.tag_name().name() != "node" {
             continue;
         }
         if child.attribute("visible-to-user") == Some("false") {

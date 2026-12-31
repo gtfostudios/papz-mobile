@@ -18,18 +18,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-# GTFO Studios reusable crates (Tier-1 Public + Tier-2 Private)
-gtfo-config = { path = "../gtfo-config" }
-gtfo-font = { path = "../gtfo-font" }
-gtfo-net = { path = "../gtfo-services/crates/gtfo-net", default-features = false, features = ["cidr", "ssrf", "ratelimit"] }
-gtfo-os = { path = "../gtfo-services/crates/gtfo-os", default-features = false, features = ["cmd", "lock"] }
-gtfo-sec = { path = "../gtfo-services/crates/gtfo-sec", default-features = false, features = ["ct", "path", "fs", "redact", "hash", "token"] }
-lemmein-proto = { path = "../lemmein/crates/lemmein-proto" }
-lemmein-record = { path = "../lemmein/crates/lemmein-record" }
-piccy = { path = "../piccy", default-features = false }
-yabby-xml = { path = "../yabby-xml", default-features = false, features = ["dom"] }
-
-# Core Rust dependencies
+# Core Rust dependencies (100% crates.io standalone, #![forbid(unsafe_code)] workspace)
 anyhow = "1"
 aws-lc-rs = "1"
 axum = { version = "0.7", features = ["ws"] }
@@ -38,6 +27,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+roxmltree = "0.21"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }

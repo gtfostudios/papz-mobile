@@ -14,7 +14,7 @@ use aws_lc_rs::signature::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use gtfo_sec::{atomic_write_file, random_bytes_32, sha256_hex};
+use crate::sec::{atomic_write_file, random_bytes_32, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};

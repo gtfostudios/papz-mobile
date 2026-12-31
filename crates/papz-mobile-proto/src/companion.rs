@@ -1,5 +1,5 @@
 //! Host-to-Phone (`Host -> Phone:8466`) companion client with pinned TLS 1.3 certificate
-//! verification (`rustls` + `gtfo-sec` constant-time SHA-256 fingerprint pinning).
+//! verification (`rustls` + constant-time SHA-256 fingerprint pinning).
 //!
 //! Why Host -> Phone is the default public flow:
 //! - Works natively across WSL2 NAT, macOS Application Firewall, Windows Defender Firewall,
@@ -10,11 +10,9 @@
 
 use crate::discover::COMPANION_DEFAULT_PORT;
 use crate::pairing::{PairedDeviceRecord, PairedDeviceStore};
-use gtfo_net::CidrSet;
-use gtfo_sec::{ct_eq_str, sha256_hex};
 use papz_mobile_core::{
-    now_unix_secs, LeaseScope, SessionLeaseStore, SignedAdminCommand, SignedSessionLease,
-    TrustedApprover,
+    ct_eq_str, now_unix_secs, sha256_hex, CidrSet, LeaseScope, SessionLeaseStore,
+    SignedAdminCommand, SignedSessionLease, TrustedApprover,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{

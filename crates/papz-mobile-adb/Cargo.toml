@@ -8,8 +8,6 @@ description = "Pure-Rust async ADB smart-socket wire protocol client (USB, Wirel
 
 [dependencies]
 base64.workspace = true
-gtfo-os.workspace = true
-gtfo-sec.workspace = true
 papz-mobile-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

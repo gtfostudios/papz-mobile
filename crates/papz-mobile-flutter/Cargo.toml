@@ -8,7 +8,6 @@ description = "Direct Dart VM Service WebSocket JSON-RPC 2.0 client for Flutter 
 
 [dependencies]
 futures-util.workspace = true
-gtfo-sec.workspace = true
 papz-mobile-adb.workspace = true
 papz-mobile-core.workspace = true
 serde.workspace = true

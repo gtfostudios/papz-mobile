@@ -1,9 +1,9 @@
-//! 4-tier TOML v1.1 configuration (`CLI > ENV > TOML > Default`) backed by `gtfo-config`.
+//! 4-tier TOML v1.1 configuration (`CLI > ENV > TOML > Default`).
 
-use gtfo_config::{
-    discover_config_file, redact_toml_secrets, EnvOverrides, ValidationReport,
-};
+use crate::net::IpCidr;
+use crate::sec::redact_secrets;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -165,10 +165,9 @@ impl MobileConfig {
     /// Loads configuration with 4-tier precedence (`CLI > PAPZ_MOBILE_* > TOML > Default`).
     pub fn load(cli_config: Option<&Path>) -> Result<LoadedConfig, ConfigError> {
         let cwd = std::env::current_dir().ok();
-        let discovered = discover_config_file("papz-mobile", cli_config, cwd.as_deref());
+        let discovered = discover_config_path("papz-mobile", cli_config, cwd.as_deref());
         let (mut cfg, source_path) = match discovered {
-            Some(source) => {
-                let p = source.path().to_path_buf();
+            Some(p) => {
                 let raw = std::fs::read_to_string(&p).map_err(|source| ConfigError::Io {
                     path: p.clone(),
                     source,
@@ -187,33 +186,24 @@ impl MobileConfig {
         if let Some(host) = env.get_string("adb_host") {
             cfg.adb.host = host;
         }
-        if let Some(port) = env
-            .get_u16("adb_port")
-            .map_err(|e| ConfigError::Env(e.to_string()))?
-        {
+        if let Some(port) = env.get_u16("adb_port").map_err(ConfigError::Env)? {
             cfg.adb.port = port;
         }
-        if let Some(ro) = env
-            .get_bool("read_only")
-            .map_err(|e| ConfigError::Env(e.to_string()))?
-        {
+        if let Some(ro) = env.get_bool("read_only").map_err(ConfigError::Env)? {
             cfg.policy.read_only = ro;
         }
         if let Some(enforce) = env
             .get_bool("enforce_package_allowlist")
-            .map_err(|e| ConfigError::Env(e.to_string()))?
+            .map_err(ConfigError::Env)?
         {
             cfg.policy.enforce_package_allowlist = enforce;
         }
-        if let Some(req_lease) = env
-            .get_bool("require_lease")
-            .map_err(|e| ConfigError::Env(e.to_string()))?
-        {
+        if let Some(req_lease) = env.get_bool("require_lease").map_err(ConfigError::Env)? {
             cfg.policy.require_lease = req_lease;
         }
         if let Some(req_bio) = env
             .get_bool("require_biometric_lease")
-            .map_err(|e| ConfigError::Env(e.to_string()))?
+            .map_err(ConfigError::Env)?
         {
             cfg.policy.require_biometric_lease = req_bio;
         }
@@ -226,8 +216,7 @@ impl MobileConfig {
         if let Some(lock_dir) = env.get_string("lock_dir") {
             cfg.policy.lock_dir = lock_dir;
         }
-        env.finish_strict()
-            .map_err(|e| ConfigError::Env(e.to_string()))?;
+        env.finish_strict().map_err(ConfigError::Env)?;
 
         cfg.validate()?;
         Ok(LoadedConfig {
@@ -238,72 +227,77 @@ impl MobileConfig {
 
     /// Fail-closed validation accumulating all startup errors in one pass.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let mut v = ValidationReport::new();
-        v.require_non_empty("adb.host", &self.adb.host);
-        v.require_range_u64("adb.port", u64::from(self.adb.port), 1, 65_535);
-        v.require_range_u64(
-            "adb.connect_timeout_ms",
-            self.adb.connect_timeout_ms,
-            100,
-            60_000,
-        );
-        v.require_range_u64(
-            "adb.command_timeout_ms",
-            self.adb.command_timeout_ms,
-            500,
-            300_000,
-        );
-        v.require_range_u64(
-            "capture.default_quality",
-            u64::from(self.capture.default_quality),
-            40,
-            100,
-        );
-        v.require_range_u64(
-            "capture.max_snapshot_chars",
-            self.capture.max_snapshot_chars as u64,
-            1_024,
-            512_000,
-        );
+        let mut errors: Vec<String> = Vec::new();
+        if self.adb.host.trim().is_empty() {
+            errors.push("adb.host: must not be empty".to_string());
+        }
+        if self.adb.port == 0 {
+            errors.push("adb.port: must be in 1..=65535".to_string());
+        }
+        if !(100..=60_000).contains(&self.adb.connect_timeout_ms) {
+            errors.push(format!(
+                "adb.connect_timeout_ms: {} out of range 100..=60000",
+                self.adb.connect_timeout_ms
+            ));
+        }
+        if !(500..=300_000).contains(&self.adb.command_timeout_ms) {
+            errors.push(format!(
+                "adb.command_timeout_ms: {} out of range 500..=300000",
+                self.adb.command_timeout_ms
+            ));
+        }
+        if !(40..=100).contains(&self.capture.default_quality) {
+            errors.push(format!(
+                "capture.default_quality: {} out of range 40..=100",
+                self.capture.default_quality
+            ));
+        }
+        if !(1_024..=512_000).contains(&self.capture.max_snapshot_chars) {
+            errors.push(format!(
+                "capture.max_snapshot_chars: {} out of range 1024..=512000",
+                self.capture.max_snapshot_chars
+            ));
+        }
 
         let fmt = self.capture.default_format.to_ascii_lowercase();
         if fmt != "webp" && fmt != "png" {
-            v.push(
-                "capture.default_format",
-                format!("must be \"webp\" or \"png\", got {:?}", self.capture.default_format),
-            );
+            errors.push(format!(
+                "capture.default_format: must be \"webp\" or \"png\", got {:?}",
+                self.capture.default_format
+            ));
         }
 
         let mode = self.mcp.mode.to_ascii_lowercase();
         if mode != "standard" && mode != "code" {
-            v.push(
-                "mcp.mode",
-                format!("must be \"standard\" or \"code\", got {:?}", self.mcp.mode),
-            );
+            errors.push(format!(
+                "mcp.mode: must be \"standard\" or \"code\", got {:?}",
+                self.mcp.mode
+            ));
         }
 
-        // Validate every configured wireless CIDR with gtfo-net.
         for cidr in &self.network.allowed_wireless_cidrs {
-            if gtfo_net::IpCidr::parse(cidr).is_none() {
-                v.push(
-                    "network.allowed_wireless_cidrs",
-                    format!("invalid CIDR entry: {cidr:?}"),
-                );
+            if IpCidr::parse(cidr).is_none() {
+                errors.push(format!(
+                    "network.allowed_wireless_cidrs: invalid CIDR entry: {cidr:?}"
+                ));
             }
         }
 
-        v.finish()
-            .map_err(|e| ConfigError::Validation(e.to_string()))
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Validation(errors.join("\n")))
+        }
     }
 
     /// Serializes the active config as redacted TOML for `--dump-config`.
     #[must_use]
     pub fn dump_redacted_toml(&self) -> String {
         let raw = toml::to_string_pretty(self).unwrap_or_default();
-        redact_toml_secrets(&raw)
+        redact_secrets(&raw)
     }
 
-    /// Resolves the directory used for exclusive per-device `flock` leases.
+    /// Resolves the directory used for exclusive per-device lockfiles.
     #[must_use]
     pub fn resolved_lock_dir(&self) -> PathBuf {
         if !self.policy.lock_dir.trim().is_empty() {
@@ -311,6 +305,108 @@ impl MobileConfig {
         } else {
             std::env::temp_dir().join("papz-mobile-locks")
         }
+    }
+}
+
+fn discover_config_path(app: &str, cli_path: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = cli_path {
+        return Some(p.to_path_buf());
+    }
+    let env_key = format!("{}_CONFIG", app.to_ascii_uppercase().replace('-', "_"));
+    if let Ok(val) = std::env::var(&env_key) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(dir) = cwd {
+        let local = dir.join(format!("{app}.toml"));
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let candidate = PathBuf::from(xdg).join(app).join("config.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = PathBuf::from(home)
+            .join(".config")
+            .join(app)
+            .join("config.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+struct EnvOverrides {
+    prefix: String,
+    remaining: BTreeMap<String, String>,
+}
+
+impl EnvOverrides {
+    fn from_env(prefix: &str) -> Self {
+        let full = format!("{prefix}_");
+        let mut remaining = BTreeMap::new();
+        for (k, v) in std::env::vars() {
+            if let Some(suffix) = k.strip_prefix(&full) {
+                let norm = suffix.to_ascii_lowercase();
+                if norm != "config" {
+                    remaining.insert(norm, v);
+                }
+            }
+        }
+        Self {
+            prefix: prefix.to_string(),
+            remaining,
+        }
+    }
+
+    fn get_string(&mut self, key: &str) -> Option<String> {
+        self.remaining.remove(&key.to_ascii_lowercase())
+    }
+
+    fn get_u16(&mut self, key: &str) -> Result<Option<u16>, String> {
+        match self.get_string(key) {
+            Some(v) => v
+                .trim()
+                .parse::<u16>()
+                .map(Some)
+                .map_err(|_| format!("{}_{}: invalid u16 {:?}", self.prefix, key.to_ascii_uppercase(), v)),
+            None => Ok(None),
+        }
+    }
+
+    fn get_bool(&mut self, key: &str) -> Result<Option<bool>, String> {
+        match self.get_string(key) {
+            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Ok(Some(true)),
+                "0" | "false" | "no" | "off" => Ok(Some(false)),
+                _ => Err(format!(
+                    "{}_{}: invalid boolean {:?}",
+                    self.prefix,
+                    key.to_ascii_uppercase(),
+                    v
+                )),
+            },
+            None => Ok(None),
+        }
+    }
+
+    fn finish_strict(self) -> Result<(), String> {
+        if self.remaining.is_empty() {
+            return Ok(());
+        }
+        let unknown: Vec<String> = self
+            .remaining
+            .keys()
+            .map(|k| format!("{}_{}", self.prefix, k.to_ascii_uppercase()))
+            .collect();
+        Err(format!("unknown environment variable(s): {}", unknown.join(", ")))
     }
 }
 

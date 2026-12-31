@@ -3,7 +3,7 @@
 //! - Tier 2: Fixed-port `8466` (Companion App) + `5555` (TCP ADB) parallel `/24` sweep + optional `stickybeak --json`
 //! - Tier 3: Opt-in paced single-host Wireless ADB ephemeral port finder (`30000..=49151`, CIDR-guarded)
 
-use gtfo_net::{CidrSet, IpCidr};
+use papz_mobile_core::{CidrSet, IpCidr};
 use papz_mobile_core::PolicyGuard;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -412,7 +412,7 @@ async fn probe_companion_hello(ip: Ipv4Addr, port: u16) -> Option<DiscoveredEndp
 async fn query_stickybeak_lan_ips(allowed_cidrs: &CidrSet) -> Option<Vec<Ipv4Addr>> {
     // Bounded invocation of GTFO's `stickybeak --json` (gracefully skipped if not installed).
     let res = tokio::task::spawn_blocking(|| {
-        gtfo_os::run_cmd("stickybeak", &["--json", "--quick"], None, 4)
+        papz_mobile_core::run_cmd("stickybeak", &["--json", "--quick"], None, 4)
     })
     .await
     .ok()?

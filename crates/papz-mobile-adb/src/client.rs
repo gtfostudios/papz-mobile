@@ -113,7 +113,7 @@ impl AdbClient {
                 let code_owned = code.to_string();
                 let res = tokio::task::spawn_blocking(move || {
                     let adb_bin = resolve_adb_binary();
-                    gtfo_os::run_cmd(&adb_bin, &["pair", &target, &code_owned], None, 15)
+                    papz_mobile_core::run_cmd(&adb_bin, &["pair", &target, &code_owned], None, 15)
                 })
                 .await
                 .map_err(|e| AdbError::HelperFailed(e.to_string()))?

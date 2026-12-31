@@ -2,9 +2,9 @@
 //! package allowlist matching, and untrusted text/logcat secret scrubbing.
 
 use crate::config::{NetworkConfig, PolicyConfig};
+use crate::net::{normalize_ip, parse_ip, CidrSet};
+use crate::sec::{redact_secrets, scrub_untrusted_text};
 use crate::session_lease::{now_unix_secs, LeaseScope, SignedSessionLease};
-use gtfo_net::{normalize_ip, parse_ip, CidrSet};
-use gtfo_sec::{redact_secrets, scrub_untrusted_text};
 use std::net::{IpAddr, ToSocketAddrs};
 use thiserror::Error;
 
@@ -208,7 +208,7 @@ impl PolicyGuard {
     /// Scrubs Trojan-Source bidi/zero-width/tag characters and optionally redacts secrets.
     #[must_use]
     pub fn sanitize_untrusted(&self, raw: &str) -> String {
-        let scrubbed = scrub_untrusted_text(raw, raw.len().max(1));
+        let scrubbed = scrub_untrusted_text(raw);
         if self.redact_secrets {
             redact_secrets(&scrubbed)
         } else {

@@ -4,7 +4,7 @@
 //! `UiSnapshot` state (for `diff: true` and `tap(ref_id)`), and `dHash` settle waits.
 
 use anyhow::{anyhow, bail, Context, Result};
-use gtfo_sec::{atomic_write_file, ensure_confined_output_path};
+use papz_mobile_core::{atomic_write_file, ensure_confined_output_path};
 use papz_mobile_adb::{AdbClient, AndroidDevice};
 use papz_mobile_core::{
     default_lease_store_path, default_local_approver_key_path, now_unix_secs, DeviceDetails,
@@ -882,7 +882,7 @@ fn load_cached_snapshot(serial: &str) -> Option<UiSnapshot> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Safely writes output artifacts using `gtfo-sec`'s symlink-refusing atomic writer.
+/// Safely writes output artifacts using the symlink-refusing atomic writer.
 pub fn save_output_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let resolved = if path.is_absolute() {
         path.to_path_buf()

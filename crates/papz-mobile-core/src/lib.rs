@@ -1,11 +1,15 @@
 //! `papz-mobile-core` — Platform-agnostic mobile automation types, TOML v1.1 config,
-//! LAN/package/read-only safety policies, and exclusive per-device `flock` leases.
+//! LAN/package/read-only safety policies, cryptographic session leases, and standalone
+//! zero-unsafe security/network/OS primitives.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod lease;
+pub mod net;
+pub mod os;
 pub mod policy;
+pub mod sec;
 pub mod session_lease;
 pub mod types;
 
@@ -14,7 +18,13 @@ pub use config::{
     PolicyConfig,
 };
 pub use lease::{DeviceLease, LeaseError};
+pub use net::{normalize_ip, parse_ip, CidrSet, GcraLimiter, IpCidr};
+pub use os::{run_cmd, CmdOutput, FileLock};
 pub use policy::{PolicyError, PolicyGuard};
+pub use sec::{
+    atomic_write_file, ct_eq_str, ensure_confined_output_path, random_bytes_32,
+    random_token_b64url, redact_secrets, scrub_untrusted_text, sha256_hex,
+};
 pub use session_lease::{
     default_lease_store_path, default_local_approver_key_path, now_unix_secs, parse_duration_secs,
     verify_ecdsa_p256_spki, AdminCommandClaims, LeaseAuthLevel, LeaseScope, LocalApproverKey,

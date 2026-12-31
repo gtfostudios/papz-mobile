@@ -1,7 +1,7 @@
 //! Universal LAN APK & `version.json` update server (`papz-mobile serve-apk`).
 //!
 //! Serves a local `.apk` plus a SHA-256-verified `version.json` manifest over local LAN
-//! (enforcing a `gtfo-net` `CidrSet` allowlist on every request) so any developer can
+//! (enforcing a `CidrSet` allowlist on every request) so any developer can
 //! sideload or test the Beta self-updater over Wi-Fi with zero cloud dependencies.
 
 use crate::discover::detect_primary_lan_ipv4;
@@ -11,8 +11,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use gtfo_net::CidrSet;
-use gtfo_sec::sha256_hex;
+use papz_mobile_core::{sha256_hex, CidrSet};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;

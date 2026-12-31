@@ -1,17 +1,15 @@
 //! Live browser watch & human takeover server (`papz-mobile watch`) with `LMI1` framing support.
 //!
 //! Serves a zero-CDN dark-mode mobile viewport over HTTP/1.1 + WebSocket on loopback/LAN,
-//! gated by constant-time `gtfo-sec` token auth, with `dHash` idle deduplication, interactive
-//! click/swipe takeover, hardware Back/Home/Recents controls, and optional `.lmirec` recording.
+//! gated by constant-time token auth, with `dHash` idle deduplication, interactive
+//! click/swipe takeover, hardware Back, Home, and Recents controls, and optional `.lmirec` recording.
 
-use crate::recorder::MobileRecorder;
+use crate::recorder::{Frame, MobileRecorder, SessionEncoder, TileCodec};
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use gtfo_sec::{ct_eq_str, random_token_b64url};
-use lemmein_proto::{Frame, SessionEncoder, TileCodec};
 use papz_mobile_adb::AndroidDevice;
-use papz_mobile_core::MobileKey;
+use papz_mobile_core::{ct_eq_str, random_token_b64url, MobileKey};
 use papz_mobile_ui::{dhash_distance, encode_for_agent};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

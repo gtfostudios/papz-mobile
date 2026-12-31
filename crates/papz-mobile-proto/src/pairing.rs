@@ -1,5 +1,5 @@
-//! Host-initiated pairing code + QR onboarding, BLAKE3/SHA-256 token ledger (`paired_devices.toml`),
-//! `gtfo-net` CIDR + GCRA brute-force guards, and authenticated companion reverse-WebSocket server.
+//! Host-initiated pairing code + QR onboarding, SHA-256 token ledger (`paired_devices.toml`),
+//! CIDR + GCRA brute-force guards, and authenticated companion reverse-WebSocket server.
 
 use crate::discover::detect_primary_lan_ipv4;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -9,9 +9,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use gtfo_net::{CidrSet, GcraLimiter};
-use gtfo_sec::{atomic_write_file, ct_eq_str, random_bytes_32, random_token_b64url, sha256_hex};
-use papz_mobile_core::TrustedApprover;
+use papz_mobile_core::{
+    atomic_write_file, ct_eq_str, random_bytes_32, random_token_b64url, sha256_hex, CidrSet,
+    GcraLimiter, TrustedApprover,
+};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -179,7 +180,7 @@ pub fn default_paired_store_path() -> PathBuf {
     PathBuf::from("paired_devices.toml")
 }
 
-/// Generates a CSPRNG 6-digit pairing code (`000000..=999999`) via `gtfo-sec`.
+/// Generates a CSPRNG 6-digit pairing code (`000000..=999999`).
 #[must_use]
 pub fn generate_six_digit_code() -> String {
     let bytes = random_bytes_32();

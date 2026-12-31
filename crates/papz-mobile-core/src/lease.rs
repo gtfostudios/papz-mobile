@@ -1,8 +1,8 @@
-//! Exclusive per-device advisory `flock` leases backed by `gtfo-os::FileLock`.
+//! Exclusive per-device RAII leases backed by `crate::os::FileLock`.
 //!
 //! Prevents concurrent AI agents or swarm workers from interleaving taps on the same physical phone.
 
-use gtfo_os::FileLock;
+use crate::os::FileLock;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 

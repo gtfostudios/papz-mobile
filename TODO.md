@@ -2,7 +2,7 @@
 
 ## Phase 1 — Pure-Rust ADB Wire Client, Semantic UI, MCP & `--ai` CLI (`v0.1.0`) — Complete
 - [x] Private Rust workspace (`#![forbid(unsafe_code)]`) with `core`, `adb`, `ui`, and CLI/MCP binary
-- [x] TOML v1.1 4-tier config (`gtfo-config`) + LAN CIDR guardrails (`gtfo-net`) + secret scrubbing (`gtfo-sec`) + exclusive RAII device locks (`gtfo-os`)
+- [x] TOML v1.1 4-tier config + LAN CIDR guardrails + secret scrubbing + exclusive RAII device locks
 - [x] Pure-Rust async ADB smart-socket wire client supporting USB, Wireless ADB (`pair`/`connect`/`disconnect`), and Emulators
 - [x] Pure-Rust ADB `sync:SEND` APK transfer & `pm install -r -t`
 - [x] Direct `exec:screencap -p` PNG capture + `piccy` downscaled WebP/PNG encoding + `dHash` settle detection
@@ -50,13 +50,12 @@
 - [x] Universal LAN `papz-mobile serve-apk` CLI (`/` browser installer + `/version.json` + `/papz-mobile-beta.apk`, CIDR-locked, `--ai`/`--json`/Human)
 - [x] TLS-pinned QR pairing (`papz-mobile://pair?ip=...&port=8466&code=...&fp=...` via pure-JVM `zxing:core`, zero `CAMERA` permission) + Controller Mode inline remote CIDR & Paired Host management
 
-## Phase 7 — Standalone Public Release, Workstation Passkey & `lemmein` Uplink (`v0.1.6`+)
-- [ ] Decouple small Tier-2 private Rust helpers (`CidrSet`, `GcraLimiter`, `FileLock`, `ct_eq_str`/`atomic_write_file`) into `papz-mobile-core` for 100% standalone GitHub Actions CI + automated GitHub Releases (`version.json` + signed Beta APK + CLI binaries)
-- [ ] Google Play Internal Testing release (`play` `.aab` signed via `gtfo-vault`)
+## Phase 7 — Standalone Public Release, Workstation Passkey & Multi-Device Polish (`v0.1.6`+)
+- [x] Decouple all external sibling path dependencies into 100% standalone `#![forbid(unsafe_code)]` crates + GitHub Actions CI (Rust clippy/test + Android `play`/`beta` permission audit)
+- [ ] Google Play Internal Testing release (`play` `.aab` signed with release upload key)
 - [ ] Optional Workstation Passkey / WebAuthn local biometric approval fallback + MCP lease tools
-- [ ] Upstream `lemmein` gateway WebSocket uplink & optional `dinkydb` run history / visual-regression baseline store
+- [ ] Local run history & visual-regression baseline store
 
 ## Phase 8 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
 - [ ] `papz-mobile-ios`: iOS Simulator (`xcrun simctl` / `IDB`) + physical iPhone/iPad (`usbmuxd` / `CoreDevice` / `WebDriverAgent`) behind the shared `UiSnapshot` / `DeviceInfo` contract
-- [ ] Fleet device pool integration via `~/.config/gtfo/fleet.toml` (USB hubs + Wireless dev phones + Emulators)
-- [ ] `lemmein-mate` mobile target adapter
+- [ ] Multi-device fleet pool configuration (USB hubs + Wireless dev phones + Emulators)

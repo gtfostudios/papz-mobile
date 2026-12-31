@@ -6,7 +6,7 @@
 use crate::session::MobileSession;
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
-use gtfo_net::CidrSet;
+use papz_mobile_core::CidrSet;
 use papz_mobile_core::SwipeDirection;
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, DiscoverOptions, PairedDeviceStore,

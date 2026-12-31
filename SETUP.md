@@ -58,7 +58,7 @@ Giving your dev phone a fixed LAN IP (e.g. `192.168.1.50` / `dev-phone.lan`) pre
    - By default, Android uses a **per-network randomized MAC** (first octet has bit `0x02` set, e.g. `66:ac:...`).
    - That randomized MAC stays stable across normal Wi-Fi disconnects/reconnects on the same SSID, **unless** you forget the network, factory reset, or change Wi-Fi **Privacy** to **Use device MAC**.
    - **Best practice for permanent lab phones:** Set Wi-Fi **Privacy → Use device MAC** *before* creating your DHCP reservation, or note that changing Privacy later requires updating the reserved MAC.
-3. **Add a static DHCP reservation + local DNS record** on your DNS/DHCP server (e.g. `bunyip-dns` / router):
+3. **Add a static DHCP reservation + local DNS record** on your router / local DNS server:
    - Reserve the MAC → your chosen static IP (e.g. `192.168.1.50`).
    - Add an A/PTR host record (e.g. `192.168.1.50 dev-phone.lan`).
 4. **Toggle Wi-Fi off and back on** on the phone to pick up the new static IP (the DHCP server will `DHCPNAK` the old lease and issue the static IP immediately).
@@ -236,7 +236,7 @@ Add `papz-mobile` to your MCP client config:
   {
     "mcpServers": {
       "papz-mobile": {
-        "command": "/home/newlander/.local/bin/papz-mobile",
+        "command": "papz-mobile",
         "args": ["mcp", "--mode", "standard"]
       }
     }
@@ -247,7 +247,7 @@ Add `papz-mobile` to your MCP client config:
   {
     "mcpServers": {
       "papz-mobile": {
-        "command": "/home/newlander/.local/bin/papz-mobile",
+        "command": "papz-mobile",
         "args": ["mcp", "--mode", "code"]
       }
     }

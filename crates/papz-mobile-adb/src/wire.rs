@@ -112,7 +112,7 @@ impl AdbWire {
                 // Best-effort bounded start of local ADB server, then retry TCP connect once.
                 let _ = tokio::task::spawn_blocking(|| {
                     let adb_bin = resolve_adb_binary();
-                    gtfo_os::run_cmd(&adb_bin, &["start-server"], None, 10)
+                    papz_mobile_core::run_cmd(&adb_bin, &["start-server"], None, 10)
                 })
                 .await;
                 match timeout(self.connect_timeout, TcpStream::connect(&addr)).await {
