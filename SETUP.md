@@ -178,15 +178,28 @@ papz-mobile qa-matrix -o ./qa-out \
   --font-scales 1.0,1.3 --ai                  # Light/Dark x font scale sweep + audit
 ```
 
-### Interaction & App Lifecycle
+### Interaction, Test Suites & Signed Session Leases
 ```bash
-papz-mobile tap 540 1789 --ai                 # Tap pixel coordinates (MCP `mobile_tap` also accepts `ref: "e12"`)
-papz-mobile type "hello@example.com" --submit # Type text safely
+papz-mobile tap e11 --ai                      # Tap by cached snapshot ref (or raw `tap 540 1789`)
+papz-mobile type "hello@example.com" --ref e19 --submit --ai
+papz-mobile wait-for "Checkout" --timeout-ms 8000 --ai
+papz-mobile assert-text "Order confirmed" --ai
+papz-mobile assert-audit --max-errors 0 --ai
+papz-mobile test ./smoke.toml --ai            # Run a declarative TOML v1.1 AI test suite
 papz-mobile swipe up --ai                     # Directional swipe (up|down|left|right)
 papz-mobile key back --ai                     # Hardware/nav keys: back, home, recents, enter, wake
 papz-mobile install ./app-debug.apk --grant-permissions
 papz-mobile launch --package com.example.app --ai
 papz-mobile logcat --package com.example.app --lines 100 --ai
+
+# Biometric / Controller-Signed Time-Boxed Session Leases (v0.1.4+)
+papz-mobile request-lease --scope control --ttl 30m \
+  --packages "com.example.*" --reason "Checkout E2E QA" --wait --ai
+papz-mobile leases --ai                       # Inspect active verified leases
+papz-mobile --require-lease --require-biometric-lease tap e11 --ai
+papz-mobile pair-approver 123456 --host 192.168.1.50 --ai
+papz-mobile remote-admin pause --ai           # Signed remote Kill Switch
+papz-mobile remote-admin resume --ai
 ```
 
 ### Video, Live Watch & Human Takeover (`lemmein` engine)

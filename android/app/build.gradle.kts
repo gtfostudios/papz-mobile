@@ -12,8 +12,8 @@ android {
         applicationId = "com.gtfostudios.papzmobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.3"
+        versionCode = 3
+        versionName = "0.1.4"
     }
 
     buildTypes {
@@ -47,6 +47,7 @@ kotlin {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
 
     // Pin coroutines 1.11.0 to match Kotlin 2.4 bytecode

@@ -7,9 +7,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use gtfo_sec::{atomic_write_file, ensure_confined_output_path};
 use papz_mobile_adb::{AdbClient, AndroidDevice};
 use papz_mobile_core::{
-    DeviceDetails, DeviceInfo, DeviceLease, DeviceState, MobileConfig, MobileKey, PolicyGuard,
-    SwipeDirection, UiSnapshot,
+    default_lease_store_path, default_local_approver_key_path, now_unix_secs, DeviceDetails,
+    DeviceInfo, DeviceLease, DeviceState, LeaseScope, LocalApproverKey, MobileConfig, MobileKey,
+    PolicyGuard, SessionLeaseStore, SwipeDirection, TrustedApprover, UiSnapshot,
 };
+use papz_mobile_proto::{default_paired_store_path, PairedDeviceStore};
 use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
 };
@@ -102,7 +104,52 @@ impl MobileSession {
             self.last_density_dpi = None;
         }
         self.active_serial = Some(chosen.serial.clone());
+        self.sync_active_session_lease(&chosen.serial);
         Ok(chosen)
+    }
+
+    /// Loads any cryptographically verified, unexpired Approver-signed Session Lease for `serial`
+    /// from `~/.config/papz-mobile/leases.toml` and attaches it to `self.policy`.
+    fn sync_active_session_lease(&mut self, serial: &str) {
+        let paired_store = PairedDeviceStore::open(default_paired_store_path());
+        let paired = paired_store.list().unwrap_or_default();
+        let serial_ip = serial.rsplit_once(':').map(|(ip, _)| ip);
+
+        let matched = serial_ip
+            .and_then(|ip| paired.iter().find(|d| d.last_ip == ip))
+            .or_else(|| if paired.len() == 1 { paired.first() } else { None });
+
+        let mut approvers: Vec<TrustedApprover> = Vec::new();
+        let target_device_id = if let Some(rec) = matched {
+            if rec.require_lease {
+                self.policy.require_lease = true;
+            }
+            approvers.extend(rec.trusted_approvers.iter().cloned());
+            Some(rec.device_id.as_str())
+        } else {
+            for rec in &paired {
+                approvers.extend(rec.trusted_approvers.iter().cloned());
+            }
+            None
+        };
+
+        // Also include the local workstation approver key if already initialized.
+        let local_key_path = default_local_approver_key_path();
+        if local_key_path.exists() {
+            if let Ok(key) = LocalApproverKey::load_or_create(&local_key_path, "workstation-local") {
+                let rec = key.trusted_record();
+                if !approvers.iter().any(|a| a.approver_id == rec.approver_id) {
+                    approvers.push(rec);
+                }
+            }
+        }
+
+        let lease_store = SessionLeaseStore::open(default_lease_store_path());
+        let active = lease_store
+            .find_valid_lease(target_device_id, &approvers, now_unix_secs())
+            .ok()
+            .flatten();
+        self.policy.set_active_lease(active);
     }
 
     pub async fn active_device(&mut self, serial_override: Option<&str>) -> Result<AndroidDevice> {
@@ -153,9 +200,15 @@ impl MobileSession {
         Ok(details)
     }
 
-    /// Enforces Read-Only and optional Foreground Package Allowlist before mutating actions.
+    /// Enforces Read-Only, Foreground Package Allowlist, and any active/required Signed Session Lease.
     async fn enforce_mutation_policy(&mut self, action: &str, dev: &AndroidDevice) -> Result<()> {
-        let fg = if self.policy.enforce_package_allowlist {
+        let lease_has_pkgs = self
+            .policy
+            .active_lease
+            .as_ref()
+            .map(|l| !l.claims.allowed_packages.is_empty())
+            .unwrap_or(false);
+        let fg = if self.policy.enforce_package_allowlist || lease_has_pkgs {
             dev.foreground_app()
                 .await
                 .ok()
@@ -165,7 +218,7 @@ impl MobileSession {
             None
         };
         self.policy
-            .check_mutation(action, fg.as_deref())
+            .check_scoped_action(action, LeaseScope::Control, fg.as_deref())
             .map_err(|e| anyhow!("{e}"))
     }
 
@@ -472,13 +525,10 @@ impl MobileSession {
         uri: Option<&str>,
     ) -> Result<String> {
         let dev = self.active_device(serial_override).await?;
-        if self.policy.read_only {
-            bail!("mutating action 'launch' blocked: papz-mobile is in read-only mode");
-        }
+        self.policy
+            .check_scoped_action("launch", LeaseScope::Control, package)
+            .map_err(|e| anyhow!("{e}"))?;
         if let Some(pkg) = package {
-            if self.policy.enforce_package_allowlist && !self.policy.is_package_allowed(pkg) {
-                bail!("package '{pkg}' is not in policy.allowed_packages");
-            }
             return Ok(dev.launch_app(pkg, activity).await?.trim().to_string());
         }
         if let Some(link) = uri {
@@ -489,12 +539,9 @@ impl MobileSession {
 
     pub async fn stop_app(&mut self, serial_override: Option<&str>, package: &str) -> Result<()> {
         let dev = self.active_device(serial_override).await?;
-        if self.policy.read_only {
-            bail!("mutating action 'stop' blocked: papz-mobile is in read-only mode");
-        }
-        if self.policy.enforce_package_allowlist && !self.policy.is_package_allowed(package) {
-            bail!("package '{package}' is not in policy.allowed_packages");
-        }
+        self.policy
+            .check_scoped_action("stop", LeaseScope::Control, Some(package))
+            .map_err(|e| anyhow!("{e}"))?;
         dev.stop_app(package).await?;
         Ok(())
     }
@@ -506,9 +553,9 @@ impl MobileSession {
         grant_permissions: bool,
     ) -> Result<String> {
         let dev = self.active_device(serial_override).await?;
-        if self.policy.read_only {
-            bail!("mutating action 'install' blocked: papz-mobile is in read-only mode");
-        }
+        self.policy
+            .check_scoped_action("install", LeaseScope::Install, None)
+            .map_err(|e| anyhow!("{e}"))?;
         let res = dev.install_apk(apk_path, grant_permissions).await?;
         Ok(res)
     }

@@ -6,6 +6,7 @@
 pub mod config;
 pub mod lease;
 pub mod policy;
+pub mod session_lease;
 pub mod types;
 
 pub use config::{
@@ -14,6 +15,12 @@ pub use config::{
 };
 pub use lease::{DeviceLease, LeaseError};
 pub use policy::{PolicyError, PolicyGuard};
+pub use session_lease::{
+    default_lease_store_path, default_local_approver_key_path, now_unix_secs, parse_duration_secs,
+    verify_ecdsa_p256_spki, AdminCommandClaims, LeaseAuthLevel, LeaseScope, LocalApproverKey,
+    SessionLeaseClaims, SessionLeaseError, SessionLeaseStore, SignedAdminCommand,
+    SignedSessionLease, TrustedApprover,
+};
 pub use types::{
     DeviceDetails, DeviceInfo, DeviceState, MobileKey, Platform, Rect, SwipeDirection, Transport,
     UiNode, UiSnapshot,

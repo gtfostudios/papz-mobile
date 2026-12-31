@@ -7,8 +7,11 @@ pub mod discover;
 pub mod pairing;
 
 pub use companion::{
-    fetch_companion_hello, fetch_companion_status, pair_with_companion, resolve_companion_addr,
-    CompanionError, CompanionHelloInfo, CompanionPairResult, CompanionStatusInfo,
+    fetch_companion_hello, fetch_companion_status, pair_approver_with_companion,
+    pair_with_companion, poll_companion_lease, request_and_wait_lease, request_companion_lease,
+    resolve_companion_addr, send_signed_admin_command, AdminCommandResult, CompanionError,
+    CompanionHelloInfo, CompanionPairResult, CompanionStatusInfo, LeaseRequestParams,
+    LeaseRequestStatus,
 };
 pub use discover::{
     discover_devices, probe_single_host_adb_ports, DiscoverOptions, DiscoverReport,

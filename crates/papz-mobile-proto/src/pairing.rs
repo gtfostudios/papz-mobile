@@ -11,6 +11,7 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use gtfo_net::{CidrSet, GcraLimiter};
 use gtfo_sec::{atomic_write_file, ct_eq_str, random_bytes_32, random_token_b64url, sha256_hex};
+use papz_mobile_core::TrustedApprover;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -54,6 +55,12 @@ pub struct PairedDeviceRecord {
     pub adb_connect_port: Option<u16>,
     #[serde(default)]
     pub adb_pair_port: Option<u16>,
+    /// Whether this Dev Target requires a signed Approver Session Lease before granting access.
+    #[serde(default)]
+    pub require_lease: bool,
+    /// Trusted Approver ECDSA P-256 public keys synced from the Dev Target.
+    #[serde(default)]
+    pub trusted_approvers: Vec<TrustedApprover>,
     pub paired_at_unix: u64,
     pub last_seen_unix: u64,
 }
@@ -397,6 +404,8 @@ async fn redeem_handler(
         },
         adb_connect_port: req.adb_connect_port,
         adb_pair_port: req.adb_pair_port,
+        require_lease: false,
+        trusted_approvers: Vec::new(),
         paired_at_unix: now,
         last_seen_unix: now,
     };
@@ -546,6 +555,8 @@ mod tests {
             allowed_cidrs: vec!["192.168.1.0/24".to_string()],
             adb_connect_port: Some(45115),
             adb_pair_port: None,
+            require_lease: false,
+            trusted_approvers: Vec::new(),
             paired_at_unix: 1_700_000_000,
             last_seen_unix: 1_700_000_000,
         };

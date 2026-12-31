@@ -66,6 +66,8 @@ impl Default for NetworkConfig {
 pub struct PolicyConfig {
     pub read_only: bool,
     pub enforce_package_allowlist: bool,
+    pub require_lease: bool,
+    pub require_biometric_lease: bool,
     pub allowed_packages: Vec<String>,
     pub scrub_passwords: bool,
     pub redact_secrets: bool,
@@ -77,6 +79,8 @@ impl Default for PolicyConfig {
         Self {
             read_only: false,
             enforce_package_allowlist: false,
+            require_lease: false,
+            require_biometric_lease: false,
             allowed_packages: vec![
                 "com.gtfostudios.*".to_string(),
                 "com.android.permissioncontroller".to_string(),
@@ -200,6 +204,18 @@ impl MobileConfig {
             .map_err(|e| ConfigError::Env(e.to_string()))?
         {
             cfg.policy.enforce_package_allowlist = enforce;
+        }
+        if let Some(req_lease) = env
+            .get_bool("require_lease")
+            .map_err(|e| ConfigError::Env(e.to_string()))?
+        {
+            cfg.policy.require_lease = req_lease;
+        }
+        if let Some(req_bio) = env
+            .get_bool("require_biometric_lease")
+            .map_err(|e| ConfigError::Env(e.to_string()))?
+        {
+            cfg.policy.require_biometric_lease = req_bio;
         }
         if let Some(fmt) = env.get_string("capture_format") {
             cfg.capture.default_format = fmt;

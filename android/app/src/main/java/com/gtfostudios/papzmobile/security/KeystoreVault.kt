@@ -16,6 +16,17 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+enum class AppMode(val wire: String) {
+    DEV_TARGET("dev_target"),
+    CONTROLLER("controller"),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): AppMode =
+            if (raw.equals("controller", ignoreCase = true)) CONTROLLER else DEV_TARGET
+    }
+}
+
 data class PairedHostRecord(
     val hostId: String,
     val hostName: String,
@@ -24,15 +35,38 @@ data class PairedHostRecord(
     val pairedAtUnix: Long,
 )
 
+data class TrustedApproverRecord(
+    val approverId: String,
+    val approverName: String,
+    val pubkeySpkiB64: String,
+    val addedAtUnix: Long,
+)
+
+data class ManagedTargetRecord(
+    val deviceId: String,
+    val deviceName: String,
+    val hostIp: String,
+    val port: Int,
+    val clientToken: String,
+    val pinnedCertSha256: String,
+    val pairedAtUnix: Long,
+)
+
 data class VaultData(
     val deviceId: String,
+    val appMode: AppMode = AppMode.DEV_TARGET,
+    val requireLease: Boolean = false,
+    val webhookUrl: String = "",
     val allowedCidrs: List<String>,
     val pairedHosts: List<PairedHostRecord>,
+    val trustedApprovers: List<TrustedApproverRecord> = emptyList(),
+    val managedTargets: List<ManagedTargetRecord> = emptyList(),
 )
 
 /**
  * Hardware-backed AndroidKeyStore (StrongBox preferred, TEE fallback) AES-256-GCM vault.
- * Zero private dependencies; stores only SHA-256 hashes of issued bearer tokens.
+ * Zero private dependencies; stores only SHA-256 hashes of issued Dev-Target bearer tokens
+ * and encrypts Controller-mode pinned target credentials at rest.
  */
 class KeystoreVault(context: Context) {
     private val vaultFile = File(context.filesDir, "papz_mobile_vault.enc")
@@ -59,6 +93,9 @@ class KeystoreVault(context: Context) {
             val plain = decrypt(raw)
             val json = JSONObject(String(plain, Charsets.UTF_8))
             val deviceId = json.optString("device_id").ifBlank { generateDeviceId() }
+            val appMode = AppMode.fromWire(json.optString("app_mode"))
+            val requireLease = json.optBoolean("require_lease", false)
+            val webhookUrl = json.optString("webhook_url", "")
 
             val cidrsArr = json.optJSONArray("allowed_cidrs") ?: JSONArray()
             val cidrs = buildList {
@@ -83,7 +120,58 @@ class KeystoreVault(context: Context) {
                     )
                 }
             }
-            VaultData(deviceId, cidrs, hosts)
+
+            val approversArr = json.optJSONArray("trusted_approvers") ?: JSONArray()
+            val approvers = buildList {
+                for (i in 0 until approversArr.length()) {
+                    val o = approversArr.optJSONObject(i) ?: continue
+                    val id = o.optString("approver_id")
+                    val pub = o.optString("pubkey_spki_b64")
+                    if (id.isNotBlank() && pub.isNotBlank()) {
+                        add(
+                            TrustedApproverRecord(
+                                approverId = id,
+                                approverName = o.optString("approver_name", id),
+                                pubkeySpkiB64 = pub,
+                                addedAtUnix = o.optLong("added_at_unix"),
+                            )
+                        )
+                    }
+                }
+            }
+
+            val targetsArr = json.optJSONArray("managed_targets") ?: JSONArray()
+            val targets = buildList {
+                for (i in 0 until targetsArr.length()) {
+                    val o = targetsArr.optJSONObject(i) ?: continue
+                    val id = o.optString("device_id")
+                    val ip = o.optString("host_ip")
+                    if (id.isNotBlank() && ip.isNotBlank()) {
+                        add(
+                            ManagedTargetRecord(
+                                deviceId = id,
+                                deviceName = o.optString("device_name", ip),
+                                hostIp = ip,
+                                port = o.optInt("port", 8466),
+                                clientToken = o.optString("client_token"),
+                                pinnedCertSha256 = o.optString("pinned_cert_sha256"),
+                                pairedAtUnix = o.optLong("paired_at_unix"),
+                            )
+                        )
+                    }
+                }
+            }
+
+            VaultData(
+                deviceId = deviceId,
+                appMode = appMode,
+                requireLease = requireLease,
+                webhookUrl = webhookUrl,
+                allowedCidrs = cidrs,
+                pairedHosts = hosts,
+                trustedApprovers = approvers,
+                managedTargets = targets,
+            )
         }.getOrElse {
             // Recover gracefully if keystore was wiped after device reset.
             val fallback = VaultData(
@@ -103,7 +191,11 @@ class KeystoreVault(context: Context) {
     fun save(data: VaultData) {
         val root = JSONObject().apply {
             put("device_id", data.deviceId)
+            put("app_mode", data.appMode.wire)
+            put("require_lease", data.requireLease)
+            put("webhook_url", data.webhookUrl)
             put("allowed_cidrs", JSONArray(data.allowedCidrs))
+
             val hostsJson = JSONArray()
             for (h in data.pairedHosts) {
                 hostsJson.put(
@@ -117,6 +209,35 @@ class KeystoreVault(context: Context) {
                 )
             }
             put("paired_hosts", hostsJson)
+
+            val approversJson = JSONArray()
+            for (a in data.trustedApprovers) {
+                approversJson.put(
+                    JSONObject().apply {
+                        put("approver_id", a.approverId)
+                        put("approver_name", a.approverName)
+                        put("pubkey_spki_b64", a.pubkeySpkiB64)
+                        put("added_at_unix", a.addedAtUnix)
+                    }
+                )
+            }
+            put("trusted_approvers", approversJson)
+
+            val targetsJson = JSONArray()
+            for (t in data.managedTargets) {
+                targetsJson.put(
+                    JSONObject().apply {
+                        put("device_id", t.deviceId)
+                        put("device_name", t.deviceName)
+                        put("host_ip", t.hostIp)
+                        put("port", t.port)
+                        put("client_token", t.clientToken)
+                        put("pinned_cert_sha256", t.pinnedCertSha256)
+                        put("paired_at_unix", t.pairedAtUnix)
+                    }
+                )
+            }
+            put("managed_targets", targetsJson)
         }
         val encrypted = encrypt(root.toString().toByteArray(Charsets.UTF_8))
         val tmp = File(vaultFile.parentFile, "${vaultFile.name}.tmp")
@@ -163,7 +284,6 @@ class KeystoreVault(context: Context) {
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
 
-        // Prefer hardware StrongBox when present; cleanly fall back to TEE on devices without StrongBox.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching {
                 kg.init(baseSpec.setIsStrongBoxBacked(true).build())

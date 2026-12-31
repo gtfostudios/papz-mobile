@@ -12,6 +12,10 @@ use crate::discover::COMPANION_DEFAULT_PORT;
 use crate::pairing::{PairedDeviceRecord, PairedDeviceStore};
 use gtfo_net::CidrSet;
 use gtfo_sec::{ct_eq_str, sha256_hex};
+use papz_mobile_core::{
+    now_unix_secs, LeaseScope, SessionLeaseStore, SignedAdminCommand, SignedSessionLease,
+    TrustedApprover,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
     aws_lc_rs, verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms,
@@ -84,6 +88,10 @@ pub struct CompanionPairResult {
     pub allowed_cidrs: Vec<String>,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub require_lease: bool,
+    #[serde(default)]
+    pub trusted_approvers: Vec<TrustedApprover>,
 }
 
 /// Authenticated `GET /api/status` response from the Android Companion App (`:8466`).
@@ -98,6 +106,8 @@ pub struct CompanionStatusInfo {
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
+    pub require_lease: bool,
+    #[serde(default)]
     pub adb_connect_port: Option<u16>,
     #[serde(default)]
     pub adb_pair_port: Option<u16>,
@@ -105,6 +115,59 @@ pub struct CompanionStatusInfo {
     pub allowed_cidrs: Vec<String>,
     #[serde(default)]
     pub wifi_ip: String,
+    #[serde(default)]
+    pub trusted_approvers: Vec<TrustedApprover>,
+    #[serde(default)]
+    pub active_leases: usize,
+    #[serde(default)]
+    pub pending_requests: usize,
+}
+
+/// Parameters for requesting a time-boxed, package-scoped Session Lease from a Dev Target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseRequestParams {
+    pub scope: LeaseScope,
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub allowed_packages: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Response from `POST /api/lease/request` and `GET /api/lease/request/<id>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseRequestStatus {
+    pub request_id: String,
+    /// `"pending"`, `"approved"`, `"denied"`, or `"expired"`.
+    pub status: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub lease: Option<SignedSessionLease>,
+    #[serde(default)]
+    pub approver: Option<TrustedApprover>,
+}
+
+/// Response from `POST /api/admin/command` on the Dev Target (`:8466`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminCommandResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub require_lease: bool,
+    #[serde(default)]
+    pub allowed_cidrs: Vec<String>,
+    #[serde(default)]
+    pub message: String,
 }
 
 fn default_android() -> String {
@@ -243,6 +306,8 @@ pub async fn pair_with_companion(
         allowed_cidrs: res.allowed_cidrs.clone(),
         adb_connect_port: res.adb_connect_port,
         adb_pair_port: res.adb_pair_port,
+        require_lease: res.require_lease,
+        trusted_approvers: res.trusted_approvers.clone(),
         paired_at_unix: now,
         last_seen_unix: now,
     };
@@ -305,11 +370,254 @@ pub async fn fetch_companion_status(
     }
     updated.adb_connect_port = info.adb_connect_port;
     updated.adb_pair_port = info.adb_pair_port;
+    updated.require_lease = info.require_lease;
+    if !info.trusted_approvers.is_empty() {
+        updated.trusted_approvers = info.trusted_approvers.clone();
+    }
     if !info.allowed_cidrs.is_empty() {
         updated.allowed_cidrs = info.allowed_cidrs.clone();
     }
     store.upsert(updated)?;
     Ok(info)
+}
+
+/// Enrolls an Approver ECDSA P-256 public key on a Dev Target using a 6-digit pairing code
+/// (used by local workstation approver fallback or CLI automation; Android Controller Mode uses
+/// the exact same `POST /api/pair/redeem` wire contract with `role = "approver"`).
+pub async fn pair_approver_with_companion(
+    host: &str,
+    port: u16,
+    code: &str,
+    approver: &TrustedApprover,
+    allowed_cidrs: &CidrSet,
+    store: &PairedDeviceStore,
+) -> Result<(PairedDeviceRecord, CompanionPairResult), CompanionError> {
+    let addr = resolve_companion_addr(host, port, allowed_cidrs)?;
+    let payload = serde_json::json!({
+        "code": code.trim(),
+        "host_name": approver.approver_name.trim(),
+        "role": "approver",
+        "approver_id": approver.approver_id.trim(),
+        "approver_name": approver.approver_name.trim(),
+        "approver_pubkey_spki_b64": approver.pubkey_spki_b64.trim(),
+    })
+    .to_string();
+
+    let (status, body, observed_fp) =
+        http_json_request(addr, "POST", "/api/pair/redeem", &[], Some(&payload), None).await?;
+    if status == 423 {
+        return Err(CompanionError::Paused);
+    }
+    if status != 200 && status != 201 {
+        return Err(CompanionError::Http { status, body });
+    }
+    let res: CompanionPairResult =
+        serde_json::from_str(&body).map_err(|e| CompanionError::Protocol(e.to_string()))?;
+
+    let pinned_fp = match (&observed_fp, res.cert_sha256.trim()) {
+        (Some(obs), claimed) if !claimed.is_empty() => {
+            if !ct_eq_str(obs, &claimed.to_ascii_lowercase()) {
+                return Err(CompanionError::TlsPinMismatch {
+                    addr: addr.to_string(),
+                    detail: "observed TLS certificate SHA-256 did not match pairing payload"
+                        .to_string(),
+                });
+            }
+            obs.clone()
+        }
+        (Some(obs), _) => obs.clone(),
+        (None, claimed) => claimed.to_ascii_lowercase(),
+    };
+
+    let now = now_unix();
+    let mut approvers = res.trusted_approvers.clone();
+    if !approvers.iter().any(|a| a.approver_id == approver.approver_id) {
+        approvers.push(approver.clone());
+    }
+    let record = PairedDeviceRecord {
+        device_id: res.device_id.clone(),
+        device_name: if res.device_name.is_empty() {
+            addr.ip().to_string()
+        } else {
+            res.device_name.clone()
+        },
+        platform: res.platform.clone(),
+        token_sha256: sha256_hex(res.client_token.as_bytes()),
+        client_token: Some(res.client_token.clone()),
+        companion_port: port,
+        pinned_cert_sha256: pinned_fp,
+        last_ip: addr.ip().to_string(),
+        allowed_cidrs: res.allowed_cidrs.clone(),
+        adb_connect_port: res.adb_connect_port,
+        adb_pair_port: res.adb_pair_port,
+        require_lease: res.require_lease,
+        trusted_approvers: approvers,
+        paired_at_unix: now,
+        last_seen_unix: now,
+    };
+    store.upsert(record.clone())?;
+    Ok((record, res))
+}
+
+/// Submits a Session Lease access request (`POST /api/lease/request`) to a paired Dev Target.
+pub async fn request_companion_lease(
+    record: &PairedDeviceRecord,
+    params: &LeaseRequestParams,
+    allowed_cidrs: &CidrSet,
+) -> Result<LeaseRequestStatus, CompanionError> {
+    let (addr, auth_val, pinned) = companion_auth_target(record, allowed_cidrs)?;
+    let headers = [
+        ("X-Papz-Device-Id", record.device_id.as_str()),
+        ("Authorization", auth_val.as_str()),
+    ];
+    let payload = serde_json::json!({
+        "scope": params.scope.as_wire(),
+        "ttl_secs": params.ttl_secs,
+        "allowed_packages": params.allowed_packages,
+        "reason": params.reason,
+    })
+    .to_string();
+    let (status, body, _) = http_json_request(
+        addr,
+        "POST",
+        "/api/lease/request",
+        &headers,
+        Some(&payload),
+        pinned.as_deref(),
+    )
+    .await?;
+    if status == 423 {
+        return Err(CompanionError::Paused);
+    }
+    if status != 200 && status != 201 && status != 202 {
+        return Err(CompanionError::Http { status, body });
+    }
+    serde_json::from_str(&body).map_err(|e| CompanionError::Protocol(e.to_string()))
+}
+
+/// Polls a pending Session Lease request (`GET /api/lease/request/<request_id>`).
+pub async fn poll_companion_lease(
+    record: &PairedDeviceRecord,
+    request_id: &str,
+    allowed_cidrs: &CidrSet,
+) -> Result<LeaseRequestStatus, CompanionError> {
+    let (addr, auth_val, pinned) = companion_auth_target(record, allowed_cidrs)?;
+    let headers = [
+        ("X-Papz-Device-Id", record.device_id.as_str()),
+        ("Authorization", auth_val.as_str()),
+    ];
+    let path = format!("/api/lease/request/{}", request_id.trim());
+    let (status, body, _) = http_json_request(
+        addr,
+        "GET",
+        &path,
+        &headers,
+        None,
+        pinned.as_deref(),
+    )
+    .await?;
+    if status == 423 {
+        return Err(CompanionError::Paused);
+    }
+    if status != 200 {
+        return Err(CompanionError::Http { status, body });
+    }
+    serde_json::from_str(&body).map_err(|e| CompanionError::Protocol(e.to_string()))
+}
+
+/// Requests a Session Lease, waits up to `wait_timeout` for biometric/on-device approval,
+/// verifies the returned ECDSA P-256 signature locally via `aws-lc-rs`, and stores it (`0600`).
+pub async fn request_and_wait_lease(
+    record: &PairedDeviceRecord,
+    params: &LeaseRequestParams,
+    wait_timeout: Duration,
+    allowed_cidrs: &CidrSet,
+    paired_store: &PairedDeviceStore,
+    lease_store: &SessionLeaseStore,
+) -> Result<LeaseRequestStatus, CompanionError> {
+    let mut cur = request_companion_lease(record, params, allowed_cidrs).await?;
+    let deadline = tokio::time::Instant::now() + wait_timeout;
+
+    while cur.status == "pending" && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        cur = poll_companion_lease(record, &cur.request_id, allowed_cidrs).await?;
+    }
+
+    if cur.status == "approved" {
+        let lease = cur.lease.as_ref().ok_or_else(|| {
+            CompanionError::Protocol("companion marked lease approved without signed lease payload".to_string())
+        })?;
+
+        // Build candidate trusted approver list (already-paired approvers + self-reported approver if present).
+        let mut approvers = record.trusted_approvers.clone();
+        if let Some(ref apr) = cur.approver {
+            if !approvers.iter().any(|a| a.approver_id == apr.approver_id) {
+                approvers.push(apr.clone());
+                let mut updated = record.clone();
+                updated.trusted_approvers = approvers.clone();
+                let _ = paired_store.upsert(updated);
+            }
+        }
+        lease
+            .verify_with_approvers(&approvers, Some(&record.device_id), now_unix_secs())
+            .map_err(|e| CompanionError::Protocol(format!("signed lease verification failed: {e}")))?;
+
+        lease_store
+            .upsert(lease.clone())
+            .map_err(|e| CompanionError::Protocol(format!("failed to persist verified lease: {e}")))?;
+    }
+    Ok(cur)
+}
+
+/// Sends an ECDSA P-256 signed remote Admin command (`POST /api/admin/command`) to a paired Dev Target.
+pub async fn send_signed_admin_command(
+    record: &PairedDeviceRecord,
+    cmd: &SignedAdminCommand,
+    allowed_cidrs: &CidrSet,
+) -> Result<AdminCommandResult, CompanionError> {
+    let (addr, auth_val, pinned) = companion_auth_target(record, allowed_cidrs)?;
+    let headers = [
+        ("X-Papz-Device-Id", record.device_id.as_str()),
+        ("Authorization", auth_val.as_str()),
+    ];
+    let payload = serde_json::to_string(cmd)
+        .map_err(|e| CompanionError::Protocol(e.to_string()))?;
+    let (status, body, _) = http_json_request(
+        addr,
+        "POST",
+        "/api/admin/command",
+        &headers,
+        Some(&payload),
+        pinned.as_deref(),
+    )
+    .await?;
+    if status != 200 {
+        return Err(CompanionError::Http { status, body });
+    }
+    serde_json::from_str(&body).map_err(|e| CompanionError::Protocol(e.to_string()))
+}
+
+fn companion_auth_target(
+    record: &PairedDeviceRecord,
+    allowed_cidrs: &CidrSet,
+) -> Result<(SocketAddr, String, Option<String>), CompanionError> {
+    let token = record.client_token.as_deref().ok_or_else(|| {
+        CompanionError::Protocol(
+            "paired record has no outbound client_token (pair via `pair-app` first)".to_string(),
+        )
+    })?;
+    let port = if record.companion_port == 0 {
+        COMPANION_DEFAULT_PORT
+    } else {
+        record.companion_port
+    };
+    let addr = resolve_companion_addr(&record.last_ip, port, allowed_cidrs)?;
+    let pinned = if record.pinned_cert_sha256.trim().is_empty() {
+        None
+    } else {
+        Some(record.pinned_cert_sha256.trim().to_string())
+    };
+    Ok((addr, format!("Bearer {token}"), pinned))
 }
 
 type ObservedFp = Arc<Mutex<Option<String>>>;

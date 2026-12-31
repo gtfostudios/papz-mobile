@@ -38,13 +38,18 @@
   - Direct `UiAutomation.takeScreenshot()` fast capture with automatic fallback
 - [x] Hardware-backed AndroidKeyStore ECDSA P-256 TLS 1.3 on `:8466` + `rustls` constant-time SHA-256 certificate fingerprint pinning (`pinned_cert_sha256`, no plaintext downgrade)
 
-## Phase 5 — Biometric Session Leases, Controller/Approver Mode & `lemmein` Uplink (`v0.1.4`)
-- [ ] Dual-mode Companion App: **Controller / Approver Mode** for personal everyday phones (`BiometricPrompt` + `setUserAuthenticationRequired(true)` hardware ECDSA signing key)
-- [ ] Time-boxed & package-scoped cryptographically signed Session Leases (`15m`/`30m`/`2h`, step-up biometric approval for `install` & CIDR edits) + remote Kill Switch & CIDR management
+## Phase 5 — Biometric Session Leases & Controller/Approver Mode (`v0.1.4`) — Complete
+- [x] Dual-mode Companion App (`versionCode = 3`): **Dev Target Mode** (`:8466` ON) vs **Controller / Approver Mode** for everyday personal phones (`:8466` OFF, `BiometricPrompt.CryptoObject` + `setUserAuthenticationRequired(true)` hardware ECDSA P-256 signing key)
+- [x] Time-boxed & package-scoped cryptographically signed Session Leases (`papz-lease-v1`, `read_only` < `control` < `install` < `admin`, `biometric_strong` / `device_credential` / `dev_unlocked`) verified bidirectionally between `AndroidKeyStore` and Rust `aws-lc-rs`
+- [x] Signed replay-protected remote Admin commands (`papz-admin-v1`): remote Kill Switch (`pause`/`resume`), `Require Signed Lease` gate toggle, CIDR management, host revocation, and optional `ntfy`/UnifiedPush webhook alerts
+- [x] `--require-lease` / `--require-biometric-lease` enforcement in `PolicyGuard` + `MobileSession` + CLI (`request-lease`, `leases`, `pair-approver`, `remote-admin`)
+
+## Phase 6 — Workstation Passkey, `lemmein` Uplink & Public Release Prep (`v0.1.5`+)
 - [ ] Optional Workstation Passkey / WebAuthn local biometric approval fallback
 - [ ] Upstream `lemmein` gateway WebSocket uplink & optional `dinkydb` run history / visual-regression baseline store
+- [ ] Public GitHub & Google Play Store release prep (adapter/publish cleanup for private GTFO crates, Play signing key via `gtfo-vault`, CI release artifacts)
 
-## Phase 6 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
+## Phase 7 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
 - [ ] `papz-mobile-ios`: iOS Simulator (`xcrun simctl` / `IDB`) + physical iPhone/iPad (`usbmuxd` / `CoreDevice` / `WebDriverAgent`) behind the shared `UiSnapshot` / `DeviceInfo` contract
 - [ ] Fleet device pool integration via `~/.config/gtfo/fleet.toml` (USB hubs + Wireless dev phones + Emulators)
 - [ ] `lemmein-mate` mobile target adapter

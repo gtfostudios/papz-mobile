@@ -3,6 +3,19 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows GTFO SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation approval).
 
+## [0.1.4] - 2026-12-31 (Alpha)
+
+### Added
+- **Dual-Mode Android Companion App (`android/`, `com.gtfostudios.papzmobile`, `versionCode = 3`):**
+  - **Dev Target Mode** (LAN TLS `:8466` ON) vs **Controller / Approver Mode** (`:8466` server strictly OFF — safe for a user's everyday personal phone).
+  - **Hardware Biometric ECDSA P-256 Approver Identity (`ApproverCrypto.kt`):** Uses `AndroidKeyStore` ECDSA P-256 with `setUserAuthenticationRequired(true)` + `BiometricPrompt.CryptoObject` when biometrics/screen-lock are enrolled (`biometric_strong` / `device_credential`), falling back cleanly to an explicitly tagged `dev_unlocked` key on unlocked dev phones without ever spoofing biometric strength.
+  - **Controller Mode Remote Management (`ControllerClient.kt`):** Pair one or more Dev Target phones over pinned TLS 1.3 (`role = "approver"`), poll live status and pending AI access requests, approve time-boxed leases with Fingerprint/Face Unlock, remotely trigger the Kill Switch (`pause`/`resume`), and toggle the Dev Target `Require Signed Lease` gate.
+  - **On-Device Approval & Optional Alert Webhooks:** Dev Target shows a live **Pending AI Access Requests** card + high-priority notification and supports optional self-hosted push webhooks (`ntfy` / UnifiedPush; zero central cloud).
+- **Cryptographically Signed Session Leases & Remote Admin (`crates/papz-mobile-core/src/session_lease.rs`, `papz-mobile-proto`, `papz-mobile`):**
+  - Deterministic cross-language `papz-lease-v1` and `papz-admin-v1` canonical ECDSA P-256 (`SHA256withECDSA` ASN.1 DER) signing & verification via `aws-lc-rs` (`#![forbid(unsafe_code)]`), verified live bidirectionally between `AndroidKeyStore` and Rust.
+  - Scope-aware enforcement in `PolicyGuard` & `MobileSession` (`read_only` < `control` < `install` < `admin`), package allowlist scoping, expiry checks, `--require-lease`, and `--require-biometric-lease` (`PAPZ_MOBILE_REQUIRE_LEASE`, `PAPZ_MOBILE_REQUIRE_BIOMETRIC_LEASE`).
+  - New `--ai` / `--json` / Human CLI subcommands: `request-lease`, `leases`, `pair-approver`, and `remote-admin` (`pause`, `resume`, `add_cidr`, `remove_cidr`, `revoke_host`, `set_require_lease`) with `0600` local lease & approver key storage.
+
 ## [0.1.3] - 2026-12-31 (Alpha)
 
 ### Added

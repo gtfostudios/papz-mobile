@@ -11,12 +11,17 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use gtfo_net::CidrSet;
 use mcp::{run_stdio_server, McpMode};
-use papz_mobile_core::{MobileConfig, SwipeDirection};
+use papz_mobile_core::{
+    default_lease_store_path, default_local_approver_key_path, now_unix_secs, parse_duration_secs,
+    AdminCommandClaims, LeaseScope, LocalApproverKey, MobileConfig, SessionLeaseStore,
+    SwipeDirection,
+};
 use papz_mobile_media::{inspect_lmirec, run_watch_server, WatchOptions};
 use papz_mobile_proto::{
-    default_paired_store_path, discover_devices, fetch_companion_status, pair_with_companion,
-    run_pair_host_server, DiscoverOptions, PairHostOptions, PairedDeviceStore,
-    COMPANION_DEFAULT_PORT,
+    default_paired_store_path, discover_devices, fetch_companion_status,
+    pair_approver_with_companion, pair_with_companion, request_and_wait_lease,
+    request_companion_lease, run_pair_host_server, send_signed_admin_command, DiscoverOptions,
+    LeaseRequestParams, PairHostOptions, PairedDeviceStore, COMPANION_DEFAULT_PORT,
 };
 use serde_json::json;
 use session::MobileSession;
@@ -49,6 +54,14 @@ struct Cli {
     /// Enforce read-only inspection mode (blocks all taps, typing, installs, and launches)
     #[arg(long, global = true)]
     read_only: bool,
+
+    /// Require a cryptographically signed Approver Session Lease before mutating actions
+    #[arg(long, global = true)]
+    require_lease: bool,
+
+    /// Require biometric/device-credential strength on Session Leases (rejects dev_unlocked)
+    #[arg(long, global = true)]
+    require_biometric_lease: bool,
 
     /// Machine-readable JSON output
     #[arg(long, global = true, conflicts_with = "ai")]
@@ -150,6 +163,63 @@ enum Commands {
         /// Max rows displayed in --ai mode
         #[arg(long, default_value_t = 20)]
         top: usize,
+    },
+    /// Request a time-boxed & package-scoped Session Lease (approved via Controller phone fingerprint or Dev Target)
+    RequestLease {
+        /// Optional device_id, name, or IP filter (defaults to the first paired Companion device)
+        #[arg(long)]
+        device: Option<String>,
+        /// Capability scope: read_only, control, install, or admin
+        #[arg(long, default_value = "control")]
+        scope: String,
+        /// Lease duration (e.g. 15m, 30m, 2h, 900s)
+        #[arg(long, default_value = "30m")]
+        ttl: String,
+        /// Optional comma-separated package patterns (e.g. com.gtfostudios.*)
+        #[arg(long)]
+        packages: Option<String>,
+        /// Human-readable reason displayed on the Approver prompt
+        #[arg(long, default_value = "AI development & QA session")]
+        reason: String,
+        /// Poll and wait until approved, denied, or timed out (verifies signature & saves lease)
+        #[arg(long)]
+        wait: bool,
+        /// Max wait timeout in seconds when --wait is set
+        #[arg(long, default_value_t = 120)]
+        timeout_s: u64,
+    },
+    /// Inspect or revoke active verified Approver-signed Session Leases
+    Leases {
+        /// Revoke a single local lease by lease_id
+        #[arg(long)]
+        revoke: Option<String>,
+        /// Clear all locally stored Session Leases
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Enroll this workstation's local ECDSA P-256 Approver key on a Dev Target (solo/CI admin fallback)
+    PairApprover {
+        /// 6-digit pairing code displayed in the Papz Mobile Dev Target app
+        code: String,
+        /// Dev Target LAN IP or hostname
+        #[arg(long)]
+        host: String,
+        /// Dev Target Companion App port (default 8466)
+        #[arg(long, default_value_t = COMPANION_DEFAULT_PORT)]
+        port: u16,
+        /// Display name for this Approver key
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Send a cryptographically signed remote Admin command (pause, resume, add_cidr, remove_cidr, revoke_host, set_require_lease)
+    RemoteAdmin {
+        /// Action: pause, resume, add_cidr, remove_cidr, revoke_host, set_require_lease
+        action: String,
+        /// Optional action argument (e.g. CIDR, host_id, or true/false)
+        arg: Option<String>,
+        /// Optional device_id, name, or IP filter
+        #[arg(long)]
+        device: Option<String>,
     },
     /// Connect to a Wireless ADB dev phone (LAN CIDRs only)
     Connect {
@@ -415,6 +485,12 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
     let mut loaded = MobileConfig::load(cli.config.as_deref())?;
     if cli.read_only {
         loaded.config.policy.read_only = true;
+    }
+    if cli.require_lease {
+        loaded.config.policy.require_lease = true;
+    }
+    if cli.require_biometric_lease {
+        loaded.config.policy.require_biometric_lease = true;
     }
 
     if let Commands::DumpConfig = cli.command {
@@ -1633,6 +1709,269 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 }
             }
         }
+        Commands::RequestLease {
+            device,
+            scope,
+            ttl,
+            packages,
+            reason,
+            wait,
+            timeout_s,
+        } => {
+            let parsed_scope = LeaseScope::parse_str(&scope).ok_or_else(|| {
+                anyhow::anyhow!("invalid --scope '{scope}' (expected read_only, control, install, or admin)")
+            })?;
+            let ttl_secs = parse_duration_secs(&ttl).ok_or_else(|| {
+                anyhow::anyhow!("invalid --ttl '{ttl}' (expected e.g. 15m, 30m, 2h, 900s)")
+            })?;
+            let allowed_packages: Vec<String> = packages
+                .map(|p| {
+                    p.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let paired_store = PairedDeviceStore::open(default_paired_store_path());
+            let record = select_paired_companion(&paired_store, device.as_deref())?;
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let params = LeaseRequestParams {
+                scope: parsed_scope,
+                ttl_secs,
+                allowed_packages,
+                reason,
+            };
+
+            let res = if wait {
+                let lease_store = SessionLeaseStore::open(default_lease_store_path());
+                request_and_wait_lease(
+                    &record,
+                    &params,
+                    std::time::Duration::from_secs(timeout_s.max(5)),
+                    &allowed,
+                    &paired_store,
+                    &lease_store,
+                )
+                .await?
+            } else {
+                request_companion_lease(&record, &params, &allowed).await?
+            };
+
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&res)?),
+                OutputMode::Ai => {
+                    let lease_id = res
+                        .lease
+                        .as_ref()
+                        .map(|l| l.claims.lease_id.as_str())
+                        .unwrap_or("-");
+                    let auth = res
+                        .lease
+                        .as_ref()
+                        .map(|l| l.claims.auth_level.as_wire())
+                        .unwrap_or("-");
+                    let rem = res
+                        .lease
+                        .as_ref()
+                        .map(|l| l.claims.remaining_secs(now_unix_secs()))
+                        .unwrap_or(0);
+                    println!(
+                        "@papz-mobile cmd=request-lease req_id={} status={} device={} scope={} lease_id={} auth={} rem_s={}",
+                        sanitize_field(&res.request_id),
+                        sanitize_field(&res.status),
+                        sanitize_field(&record.device_id),
+                        parsed_scope.as_wire(),
+                        sanitize_field(lease_id),
+                        auth,
+                        rem
+                    );
+                }
+                OutputMode::Human => {
+                    println!(
+                        "Lease request {} on {} ({}): {}",
+                        res.request_id, record.device_name, record.device_id, res.status
+                    );
+                    if let Some(lease) = &res.lease {
+                        println!(
+                            "  verified lease_id={} scope={} auth={} remaining={}s approver={}",
+                            lease.claims.lease_id,
+                            lease.claims.scope,
+                            lease.claims.auth_level,
+                            lease.claims.remaining_secs(now_unix_secs()),
+                            lease.claims.approver_id
+                        );
+                    } else if res.status == "pending" {
+                        println!("  Approve on your Controller phone or Dev Target screen.");
+                    }
+                }
+            }
+            if wait && res.status != "approved" {
+                bail!("lease request {} ended with status '{}'", res.request_id, res.status);
+            }
+        }
+        Commands::Leases { revoke, clear } => {
+            let store = SessionLeaseStore::open(default_lease_store_path());
+            if clear {
+                store.clear_all()?;
+                print_simple(mode, "leases", "cleared all local session leases", json!({ "cleared": true }))?;
+            } else if let Some(id) = revoke {
+                let removed = store.revoke(&id)?;
+                print_simple(
+                    mode,
+                    "leases",
+                    &format!("revoked={removed} lease_id={id}"),
+                    json!({ "revoked": removed, "lease_id": id }),
+                )?;
+            } else {
+                let now = now_unix_secs();
+                let leases: Vec<_> = store
+                    .list()?
+                    .into_iter()
+                    .filter(|l| l.claims.expires_at > now)
+                    .collect();
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&leases)?),
+                    OutputMode::Ai => {
+                        println!(
+                            "@papz-mobile cmd=leases active={} store={}",
+                            leases.len(),
+                            sanitize_field(&store.path().display().to_string())
+                        );
+                        println!(
+                            "#leases[{}/{}]\tlease_id\tdevice\tscope\tauth\trem_s\tapprover\tpackages",
+                            leases.len(),
+                            leases.len()
+                        );
+                        for l in &leases {
+                            let pkgs = if l.claims.allowed_packages.is_empty() {
+                                "*".to_string()
+                            } else {
+                                l.claims.allowed_packages.join(",")
+                            };
+                            println!(
+                                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                sanitize_field(&l.claims.lease_id),
+                                sanitize_field(&l.claims.target_device_id),
+                                l.claims.scope.as_wire(),
+                                l.claims.auth_level.as_wire(),
+                                l.claims.remaining_secs(now),
+                                sanitize_field(&l.claims.approver_id),
+                                sanitize_field(&pkgs),
+                            );
+                        }
+                    }
+                    OutputMode::Human => {
+                        if leases.is_empty() {
+                            println!("No active session leases.");
+                        } else {
+                            for l in &leases {
+                                println!(
+                                    "  {}  device={}  scope={}  auth={}  rem={}s  approver={}",
+                                    l.claims.lease_id,
+                                    l.claims.target_device_id,
+                                    l.claims.scope,
+                                    l.claims.auth_level,
+                                    l.claims.remaining_secs(now),
+                                    l.claims.approver_id
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Commands::PairApprover {
+            code,
+            host,
+            port,
+            name,
+        } => {
+            let label = name.unwrap_or_else(|| {
+                std::env::var("HOSTNAME")
+                    .or_else(|_| std::env::var("USER"))
+                    .unwrap_or_else(|_| "workstation-approver".to_string())
+            });
+            let key = LocalApproverKey::load_or_create(&default_local_approver_key_path(), &label)?;
+            let approver = key.trusted_record();
+            let store = PairedDeviceStore::open(default_paired_store_path());
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let (rec, _res) =
+                pair_approver_with_companion(&host, port, &code, &approver, &allowed, &store)
+                    .await?;
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "approver_id": approver.approver_id,
+                        "approver_name": approver.approver_name,
+                        "pubkey_fp": approver.pubkey_fingerprint_short(),
+                        "device_id": rec.device_id,
+                        "device_name": rec.device_name,
+                        "tls_pin": rec.pinned_cert_sha256,
+                    }))?
+                ),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=pair-approver ok=true approver_id={} fp={} device={} ip={}",
+                    sanitize_field(&approver.approver_id),
+                    approver.pubkey_fingerprint_short(),
+                    sanitize_field(&rec.device_id),
+                    sanitize_field(&rec.last_ip),
+                ),
+                OutputMode::Human => println!(
+                    "Enrolled Approver {} ({}) on {} ({} @ {})",
+                    approver.approver_name,
+                    approver.approver_id,
+                    rec.device_name,
+                    rec.device_id,
+                    rec.last_ip
+                ),
+            }
+        }
+        Commands::RemoteAdmin {
+            action,
+            arg,
+            device,
+        } => {
+            let key_path = default_local_approver_key_path();
+            if !key_path.exists() {
+                bail!("no workstation approver key found; run `papz-mobile pair-approver <code> --host <ip>` first");
+            }
+            let key = LocalApproverKey::load_or_create(&key_path, "workstation-approver")?;
+            let store = PairedDeviceStore::open(default_paired_store_path());
+            let record = select_paired_companion(&store, device.as_deref())?;
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let now = now_unix_secs();
+            let signed = key.sign_admin(AdminCommandClaims {
+                approver_id: key.approver_id.clone(),
+                target_device_id: record.device_id.clone(),
+                action: action.clone(),
+                arg: arg.clone().unwrap_or_default(),
+                issued_at: now,
+                expires_at: now + 60,
+                nonce: String::new(),
+            })?;
+            let res = send_signed_admin_command(&record, &signed, &allowed).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&res)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=remote-admin ok={} action={} device={} paused={} require_lease={} cidrs={}",
+                    res.ok,
+                    sanitize_field(&res.action),
+                    sanitize_field(&record.device_id),
+                    res.paused,
+                    res.require_lease,
+                    res.allowed_cidrs.len()
+                ),
+                OutputMode::Human => println!(
+                    "Remote admin '{}' on {}: ok={} paused={} require_lease={} ({})",
+                    res.action, record.device_name, res.ok, res.paused, res.require_lease, res.message
+                ),
+            }
+        }
         Commands::Mcp { .. } | Commands::DumpConfig => unreachable!(),
     }
 
@@ -1698,6 +2037,33 @@ fn print_simple(mode: OutputMode, cmd: &str, text: &str, json_val: serde_json::V
         OutputMode::Human => println!("{text}"),
     }
     Ok(())
+}
+
+fn select_paired_companion(
+    store: &PairedDeviceStore,
+    filter: Option<&str>,
+) -> Result<papz_mobile_proto::PairedDeviceRecord> {
+    let devices: Vec<_> = store
+        .list()?
+        .into_iter()
+        .filter(|d| d.client_token.is_some())
+        .collect();
+    if devices.is_empty() {
+        bail!("no Host->Phone paired companion devices found (run `papz-mobile pair-app <code> --host <ip>` first)");
+    }
+    if let Some(q) = filter {
+        let ql = q.trim().to_ascii_lowercase();
+        devices
+            .into_iter()
+            .find(|d| {
+                d.device_id.eq_ignore_ascii_case(&ql)
+                    || d.last_ip.eq_ignore_ascii_case(&ql)
+                    || d.device_name.to_ascii_lowercase().contains(&ql)
+            })
+            .ok_or_else(|| anyhow::anyhow!("no paired companion device matching '{q}'"))
+    } else {
+        Ok(devices.into_iter().next().expect("checked non-empty"))
+    }
 }
 
 fn sanitize_field(raw: &str) -> String {

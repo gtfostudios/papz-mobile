@@ -15,14 +15,16 @@ import com.gtfostudios.papzmobile.MainActivity
 import com.gtfostudios.papzmobile.R
 import com.gtfostudios.papzmobile.net.CompanionServer
 import com.gtfostudios.papzmobile.net.NsdBeacon
+import com.gtfostudios.papzmobile.security.AppMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 
 /**
- * Foreground Service keeping the LAN companion server (:8466) and NsdManager Wireless ADB
- * beacon alive with a persistent, transparent 1-tap [Pause]/[Resume] + [Stop] Kill Switch.
+ * Foreground Service keeping the Dev-Target LAN companion server (:8466) and NsdManager Wireless
+ * ADB beacon alive with a persistent 1-tap [Pause]/[Resume] + [Disconnect] Kill Switch.
+ * Refuses to stay running if the app is in Controller/Approver Mode.
  */
 class CompanionService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -32,8 +34,9 @@ class CompanionService : Service() {
     override fun onCreate() {
         super.onCreate()
         CompanionState.init(this)
-        createNotificationChannel()
+        createNotificationChannels()
         CompanionState.setNotificationRefreshHook { updateNotification() }
+        CompanionState.setLeaseRequestAlertHook { req -> postLeaseAlertNotification(req) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -48,6 +51,11 @@ class CompanionService : Service() {
                 stopCompanionAndSelf()
                 return START_NOT_STICKY
             }
+        }
+
+        if (CompanionState.snapshot().appMode == AppMode.CONTROLLER) {
+            stopCompanionAndSelf()
+            return START_NOT_STICKY
         }
 
         val notification = buildNotification()
@@ -78,6 +86,7 @@ class CompanionService : Service() {
 
     override fun onDestroy() {
         CompanionState.setNotificationRefreshHook(null)
+        CompanionState.setLeaseRequestAlertHook(null)
         nsdBeacon?.stop()
         nsdBeacon = null
         server?.stop()
@@ -91,7 +100,9 @@ class CompanionService : Service() {
 
     private fun stopCompanionAndSelf() {
         nsdBeacon?.stop()
+        nsdBeacon = null
         server?.stop()
+        server = null
         CompanionState.setRunning(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -100,6 +111,25 @@ class CompanionService : Service() {
     private fun updateNotification() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         nm.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun postLeaseAlertNotification(req: PendingLeaseRequest) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val openIntent = PendingIntent.getActivity(
+            this,
+            10,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_vector)
+            .setContentTitle("Approve AI Request (${req.scope}, ${req.ttlSecs / 60}m)?")
+            .setContentText("${req.hostName}: ${req.reason}")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        nm.notify(ALERT_NOTIFICATION_ID, notif)
     }
 
     private fun buildNotification(): Notification {
@@ -129,7 +159,8 @@ class CompanionService : Service() {
             "Papz Mobile — Listening on ${st.wifiIp ?: "LAN"}:${CompanionServer.DEFAULT_PORT}"
         }
         val adbText = st.adbConnectPort?.let { "Wireless ADB :$it" } ?: "Wireless ADB: waiting"
-        val body = "${st.pairedHosts.size} paired host(s) · $adbText"
+        val leaseTag = if (st.requireLease) " · Lease Gate ON" else ""
+        val body = "${st.pairedHosts.size} paired · $adbText$leaseTag"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_vector)
@@ -147,28 +178,41 @@ class CompanionService : Service() {
             .build()
     }
 
-    private fun createNotificationChannel() {
+    private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Papz Mobile Companion",
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "Persistent companion status and 1-tap Kill Switch controls"
-            }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            nm?.createNotificationChannel(channel)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "Papz Mobile Companion",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "Persistent companion status and 1-tap Kill Switch controls"
+                }
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    ALERT_CHANNEL_ID,
+                    "AI Lease Approval Requests",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Alerts when an AI agent requests a time-boxed Session Lease"
+                }
+            )
         }
     }
 
     companion object {
         private const val CHANNEL_ID = "papz_mobile_companion"
+        private const val ALERT_CHANNEL_ID = "papz_mobile_lease_alerts"
         private const val NOTIFICATION_ID = 8466
+        private const val ALERT_NOTIFICATION_ID = 8467
         const val ACTION_START = "com.gtfostudios.papzmobile.START"
         const val ACTION_TOGGLE_PAUSE = "com.gtfostudios.papzmobile.TOGGLE_PAUSE"
         const val ACTION_STOP = "com.gtfostudios.papzmobile.STOP"
 
         fun start(context: Context) {
+            if (CompanionState.snapshot().appMode == AppMode.CONTROLLER) return
             val intent = Intent(context, CompanionService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -178,7 +222,9 @@ class CompanionService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, CompanionService::class.java).setAction(ACTION_STOP))
+            runCatching {
+                context.startService(Intent(context, CompanionService::class.java).setAction(ACTION_STOP))
+            }
         }
     }
 }

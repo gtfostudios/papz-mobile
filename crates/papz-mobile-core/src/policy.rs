@@ -2,6 +2,7 @@
 //! package allowlist matching, and untrusted text/logcat secret scrubbing.
 
 use crate::config::{NetworkConfig, PolicyConfig};
+use crate::session_lease::{now_unix_secs, LeaseScope, SignedSessionLease};
 use gtfo_net::{normalize_ip, parse_ip, CidrSet};
 use gtfo_sec::{redact_secrets, scrub_untrusted_text};
 use std::net::{IpAddr, ToSocketAddrs};
@@ -17,6 +18,13 @@ pub enum PolicyError {
     UnknownForegroundPackage { action: String },
     #[error("wireless target '{target}' rejected: {reason}")]
     WirelessTargetDenied { target: String, reason: String },
+    #[error("action '{action}' requires a valid signed Session Lease (run `papz-mobile request-lease --scope {required_scope} --wait`)")]
+    LeaseRequired {
+        action: String,
+        required_scope: LeaseScope,
+    },
+    #[error("action '{action}' denied by active Session Lease: {reason}")]
+    LeaseDenied { action: String, reason: String },
 }
 
 /// Runtime policy enforcer constructed from `MobileConfig`.
@@ -24,9 +32,12 @@ pub enum PolicyError {
 pub struct PolicyGuard {
     pub read_only: bool,
     pub enforce_package_allowlist: bool,
+    pub require_lease: bool,
+    pub require_biometric_lease: bool,
     pub allowed_packages: Vec<String>,
     pub scrub_passwords: bool,
     pub redact_secrets: bool,
+    pub active_lease: Option<SignedSessionLease>,
     wireless_cidrs: CidrSet,
 }
 
@@ -41,25 +52,44 @@ impl PolicyGuard {
         Ok(Self {
             read_only: policy.read_only,
             enforce_package_allowlist: policy.enforce_package_allowlist,
+            require_lease: policy.require_lease,
+            require_biometric_lease: policy.require_biometric_lease,
             allowed_packages: policy.allowed_packages.clone(),
             scrub_passwords: policy.scrub_passwords,
             redact_secrets: policy.redact_secrets,
+            active_lease: None,
             wireless_cidrs,
         })
     }
 
-    /// Checks whether a mutating device action is allowed under Read-Only and package policy.
+    /// Attaches a verified Approver-signed Session Lease to this guard.
+    pub fn set_active_lease(&mut self, lease: Option<SignedSessionLease>) {
+        self.active_lease = lease;
+    }
+
+    /// Checks whether a mutating device action is allowed under Read-Only, package policy,
+    /// and any active (or required) Approver-signed Session Lease.
     pub fn check_mutation(
         &self,
         action: &str,
         foreground_package: Option<&str>,
     ) -> Result<(), PolicyError> {
-        if self.read_only {
+        self.check_scoped_action(action, LeaseScope::Control, foreground_package)
+    }
+
+    /// Scope-aware policy check (`Control` for taps/typing/launch, `Install` for APK installs, etc.).
+    pub fn check_scoped_action(
+        &self,
+        action: &str,
+        required_scope: LeaseScope,
+        foreground_package: Option<&str>,
+    ) -> Result<(), PolicyError> {
+        if self.read_only && required_scope > LeaseScope::ReadOnly {
             return Err(PolicyError::ReadOnly {
                 action: action.to_string(),
             });
         }
-        if self.enforce_package_allowlist {
+        if self.enforce_package_allowlist && required_scope > LeaseScope::ReadOnly {
             let pkg = foreground_package.ok_or_else(|| PolicyError::UnknownForegroundPackage {
                 action: action.to_string(),
             })?;
@@ -69,6 +99,39 @@ impl PolicyGuard {
                     package: pkg.to_string(),
                 });
             }
+        }
+        // Enforce active Session Lease if present OR mandatory via `require_lease`.
+        if let Some(lease) = &self.active_lease {
+            let now = now_unix_secs();
+            if !lease.claims.allowed_packages.is_empty()
+                && required_scope > LeaseScope::ReadOnly
+                && foreground_package.is_none()
+                && required_scope != LeaseScope::Install
+            {
+                return Err(PolicyError::UnknownForegroundPackage {
+                    action: action.to_string(),
+                });
+            }
+            lease
+                .check_authorization(
+                    required_scope,
+                    if required_scope == LeaseScope::Install {
+                        None
+                    } else {
+                        foreground_package
+                    },
+                    self.require_biometric_lease,
+                    now,
+                )
+                .map_err(|e| PolicyError::LeaseDenied {
+                    action: action.to_string(),
+                    reason: e.to_string(),
+                })?;
+        } else if self.require_lease && required_scope > LeaseScope::ReadOnly {
+            return Err(PolicyError::LeaseRequired {
+                action: action.to_string(),
+                required_scope,
+            });
         }
         Ok(())
     }

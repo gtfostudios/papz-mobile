@@ -7,6 +7,8 @@ publish.workspace = true
 description = "Platform-agnostic mobile device types, TOML v1.1 config, LAN/package policy guard, and RAII device leases for papz-mobile"
 
 [dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
 gtfo-config.workspace = true
 gtfo-net.workspace = true
 gtfo-os.workspace = true
