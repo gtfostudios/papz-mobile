@@ -142,6 +142,7 @@ impl AdbClient {
     }
 
     /// Sets up a local TCP port forward (`host-serial:<serial>:forward:tcp:<local>;<remote>`).
+    /// ADB replies with two `OKAY` headers (transport + forward) before an ephemeral bound port.
     pub async fn forward_port(
         &self,
         serial: &str,
@@ -150,13 +151,13 @@ impl AdbClient {
     ) -> Result<u16, AdbError> {
         let cmd = format!("host-serial:{serial}:forward:tcp:{local_port};{remote_spec}");
         if local_port == 0 {
-            let reply = self.wire.host_query(&cmd).await?;
+            let reply = self.wire.host_double_okay_query(&cmd).await?;
             reply
                 .trim()
                 .parse::<u16>()
                 .map_err(|_| AdbError::MalformedResponse(format!("invalid bound port: {reply:?}")))
         } else {
-            self.wire.host_command_ok(&cmd).await?;
+            self.wire.host_double_okay_cmd(&cmd).await?;
             Ok(local_port)
         }
     }
@@ -164,7 +165,7 @@ impl AdbClient {
     /// Removes a previously forwarded local TCP port.
     pub async fn remove_forward(&self, serial: &str, local_port: u16) -> Result<(), AdbError> {
         let cmd = format!("host-serial:{serial}:killforward:tcp:{local_port}");
-        self.wire.host_command_ok(&cmd).await
+        self.wire.host_double_okay_cmd(&cmd).await
     }
 }
 

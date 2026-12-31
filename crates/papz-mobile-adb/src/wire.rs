@@ -152,6 +152,30 @@ impl AdbWire {
         .await
     }
 
+    /// Sends a `host-serial:<serial>:forward:...` command that returns two `OKAY` statuses
+    /// (transport selection + forward setup) followed by a 4-hex-length-prefixed payload.
+    pub async fn host_double_okay_query(&self, cmd: &str) -> Result<String, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            send_command(&mut stream, cmd).await?;
+            read_status(&mut stream).await?;
+            read_status(&mut stream).await?;
+            read_length_prefixed_string(&mut stream, MAX_TEXT_PAYLOAD_BYTES).await
+        })
+        .await
+    }
+
+    /// Sends a `host-serial:<serial>:*` command that returns two `OKAY` statuses and no payload.
+    pub async fn host_double_okay_cmd(&self, cmd: &str) -> Result<(), AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            send_command(&mut stream, cmd).await?;
+            read_status(&mut stream).await?;
+            read_status(&mut stream).await
+        })
+        .await
+    }
+
     /// Opens a transport stream switched to `serial`, sends `service`, and reads raw bytes until EOF.
     pub async fn device_service_bytes(
         &self,

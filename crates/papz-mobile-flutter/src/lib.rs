@@ -143,9 +143,16 @@ pub async fn connect_via_adb(
         return Ok((client, None));
     }
 
+    // Filter `logcat -d -s flutter:I` first so unrelated Android system log volume never
+    // evicts the Dart VM Service URI from our discovery window.
     let dev = adb.device(serial);
-    let logs = dev.logcat(600, None, Some("I")).await?;
-    let discovered = parse_vm_service_from_logcat(&logs).ok_or(FlutterError::NotFound)?;
+    let flutter_logs = dev.exec_text("logcat -d -s flutter:I").await.unwrap_or_default();
+    let discovered = if let Some(d) = parse_vm_service_from_logcat(&flutter_logs) {
+        d
+    } else {
+        let logs = dev.logcat(1500, None, Some("I")).await?;
+        parse_vm_service_from_logcat(&logs).ok_or(FlutterError::NotFound)?
+    };
     let remote = format!("tcp:{}", discovered.device_port);
     let local_port = adb.forward_port(serial, 0, &remote).await?;
     let ws_uri = discovered.local_ws_uri(local_port);
@@ -229,11 +236,20 @@ impl FlutterVmClient {
                 }
                 if let Some(err) = val.get("error") {
                     let code = err.get("code").and_then(Value::as_i64).unwrap_or(-1);
-                    let message = err
+                    let base_msg = err
                         .get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("unknown Dart VM error")
-                        .to_string();
+                        .unwrap_or("unknown Dart VM error");
+                    let details = err
+                        .get("data")
+                        .and_then(|d| d.get("details"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let message = if details.is_empty() {
+                        base_msg.to_string()
+                    } else {
+                        format!("{base_msg}: {}", details.lines().next().unwrap_or(details))
+                    };
                     return Err(FlutterError::Rpc { code, message });
                 }
                 return val
@@ -388,30 +404,49 @@ impl FlutterVmClient {
     ) -> Result<(FlutterVmSummary, Vec<FlutterWidgetNode>), FlutterError> {
         let summary = self.vm_summary().await?;
         let group_name = "papz-mobile-tree";
+        // Dart `registerExtension` handlers receive `Map<String, String>` — booleans MUST be
+        // string-encoded ("true"/"false") and Flutter uses `groupName` (older) or `objectGroup`.
         let raw = match self
             .call(
-                "ext.flutter.inspector.getRootWidgetSummaryTreeWithPreviews",
+                "ext.flutter.inspector.getRootWidgetTree",
                 json!({
                     "isolateId": summary.isolate_id,
+                    "groupName": group_name,
                     "objectGroup": group_name,
-                    "includeProperties": false
+                    "isSummaryTree": "true",
+                    "withPreviews": "true",
+                    "fullDetails": "false"
                 }),
             )
             .await
         {
             Ok(v) => v,
             Err(_) => {
-                self.call(
-                    "ext.flutter.inspector.getRootWidgetTree",
-                    json!({
-                        "isolateId": summary.isolate_id,
-                        "objectGroup": group_name,
-                        "isSummaryTree": true,
-                        "withPreviews": true,
-                        "fullDetails": false
-                    }),
-                )
-                .await?
+                match self
+                    .call(
+                        "ext.flutter.inspector.getRootWidgetSummaryTreeWithPreviews",
+                        json!({
+                            "isolateId": summary.isolate_id,
+                            "groupName": group_name,
+                            "objectGroup": group_name,
+                            "includeProperties": "false"
+                        }),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.call(
+                            "ext.flutter.inspector.getRootWidget",
+                            json!({
+                                "isolateId": summary.isolate_id,
+                                "groupName": group_name,
+                                "objectGroup": group_name
+                            }),
+                        )
+                        .await?
+                    }
+                }
             }
         };
 
@@ -425,6 +460,7 @@ impl FlutterVmClient {
                 "ext.flutter.inspector.disposeGroup",
                 json!({
                     "isolateId": summary.isolate_id,
+                    "groupName": group_name,
                     "objectGroup": group_name
                 }),
             )
@@ -583,7 +619,8 @@ mod tests {
                     "ext.flutter.reassemble" | "ext.flutter.inspector.disposeGroup" => {
                         json!({ "type": "Success" })
                     }
-                    "ext.flutter.inspector.getRootWidgetSummaryTreeWithPreviews" => json!({
+                    "ext.flutter.inspector.getRootWidgetTree"
+                    | "ext.flutter.inspector.getRootWidgetSummaryTreeWithPreviews" => json!({
                         "result": {
                             "widgetRuntimeType": "Scaffold",
                             "creationLocation": { "file": "lib/home.dart", "line": 42 },
