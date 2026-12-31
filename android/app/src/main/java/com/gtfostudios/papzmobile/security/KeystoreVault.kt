@@ -57,6 +57,7 @@ data class VaultData(
     val appMode: AppMode = AppMode.DEV_TARGET,
     val requireLease: Boolean = false,
     val webhookUrl: String = "",
+    val customUpdateFeedUrl: String = "",
     val allowedCidrs: List<String>,
     val pairedHosts: List<PairedHostRecord>,
     val trustedApprovers: List<TrustedApproverRecord> = emptyList(),
@@ -96,6 +97,7 @@ class KeystoreVault(context: Context) {
             val appMode = AppMode.fromWire(json.optString("app_mode"))
             val requireLease = json.optBoolean("require_lease", false)
             val webhookUrl = json.optString("webhook_url", "")
+            val customUpdateFeedUrl = json.optString("custom_update_feed_url", "")
 
             val cidrsArr = json.optJSONArray("allowed_cidrs") ?: JSONArray()
             val cidrs = buildList {
@@ -167,6 +169,7 @@ class KeystoreVault(context: Context) {
                 appMode = appMode,
                 requireLease = requireLease,
                 webhookUrl = webhookUrl,
+                customUpdateFeedUrl = customUpdateFeedUrl,
                 allowedCidrs = cidrs,
                 pairedHosts = hosts,
                 trustedApprovers = approvers,
@@ -194,6 +197,7 @@ class KeystoreVault(context: Context) {
             put("app_mode", data.appMode.wire)
             put("require_lease", data.requireLease)
             put("webhook_url", data.webhookUrl)
+            put("custom_update_feed_url", data.customUpdateFeedUrl)
             put("allowed_cidrs", JSONArray(data.allowedCidrs))
 
             val hostsJson = JSONArray()

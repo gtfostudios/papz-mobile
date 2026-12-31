@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Beta flavor ONLY: allows local LAN HTTP for `papz-mobile serve-apk`.
+     AppUpdater.kt enforces HTTPS for all non-RFC1918 / non-loopback hosts in Kotlin. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

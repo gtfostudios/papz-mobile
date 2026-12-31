@@ -3,6 +3,27 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows GTFO SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation approval).
 
+## [0.1.5] - 2026-12-31 (Alpha)
+
+### Added
+- **2-Flavor Android Distribution Split (`beta` vs `play`, `versionCode = 4`, `versionName = "0.1.5"`):**
+  - **`beta` flavor (`com.gtfostudios.papzmobile.beta`, "Papz Mobile Beta"):** Ships the polished, universal in-app self-updater (`src/beta/java/.../AppUpdater.kt` + `InstallResultReceiver.kt`) with persistent local release signing (`~/.config/papz-mobile/beta-signing.properties` / `PAPZ_BETA_KEYSTORE_PROPS`, falling back to debug signing for contributors/CI) so sideloaded Beta builds upgrade in-place without uninstalling.
+  - **`play` flavor (`com.gtfostudios.papzmobile`, "Papz Mobile"):** Compile-time strips ALL self-updater bytecode, `REQUEST_INSTALL_PACKAGES`, and cleartext network config (`src/play/java/.../AppUpdater.kt` no-op stub), verified via `aapt2 dump permissions` on both `app-play-release.aab` and `app-beta-release.apk`.
+- **Polished Universal Beta Self-Updater (`src/beta/`):**
+  - Defaults to universal GitHub Releases (`https://github.com/gtfostudios/papz-mobile/releases/latest/download/version.json`) with an optional editable Custom Feed URL (saved in encrypted `KeystoreVault` + 1-tap Reset to GitHub Releases).
+  - Enforces HTTPS for all public hosts (allowing cleartext HTTP strictly for RFC-1918 LAN / loopback `serve-apk`), mandatory fail-closed constant-time SHA-256 verification before install, live download progress, `PackageInstaller.Session` with `FLAG_MUTABLE`, automatic resume from Android "Allow from this source" settings, actionable `InstallResultReceiver` error mapping, and startup APK cache pruning.
+- **TLS-Pinned QR Code Pairing (`QrCodeCard.kt`, `MainActivity.kt`, `ControllerClient.kt`):**
+  - Dev Target renders a crisp pure-JVM QR code (`com.google.zxing:core`, zero `CAMERA` permission needed!) encoding `papz-mobile://pair?ip=<ip>&port=8466&code=<code>&fp=<tls_fp_16>` alongside "Copy CLI" and "Copy Pair Link".
+  - Scanning with a personal phone's native Camera opens `Papz Mobile` straight into Controller Mode, pre-fills IP/port/code/TLS pin prefix, and fail-closes if the observed TLS certificate fingerprint doesn't match the QR prefix. Includes a "Paste Link" clipboard fallback.
+- **Controller Mode Remote Firewall & Host Manager (`CompanionServer.kt`, `ControllerClient.kt`, `CompanionScreen.kt`):**
+  - Added `paired_hosts` list to `/api/admin/overview` and exposed signed remote `add_cidr`, `remove_cidr`, and `revoke_host` controls directly inside each Managed Dev Phone card in Controller Mode.
+- **Universal LAN APK & Update Server CLI (`papz-mobile serve-apk`):**
+  - New `crates/papz-mobile-proto/src/serve_apk.rs` (`#![forbid(unsafe_code)]`) serving a CIDR-locked HTML browser download landing page (`/`), SHA-256-verified `/version.json` manifest, and `/papz-mobile-beta.apk` with full `--ai` / `--json` / Human output for universal developer Wi-Fi sideloading and updater testing.
+
+### Fixed
+- Upgraded explicit `androidx.fragment:fragment-ktx:1.8.5` (fixing release `lintVital` `InvalidFragmentVersionForActivityResult` from `biometric:1.1.0`'s transitive `fragment:1.2.5`).
+- Hardened `CompanionService.onStartCommand` to catch `BindException` gracefully and surface an actionable banner instead of crashing if `Papz Mobile` (Play) and `Papz Mobile Beta` are run side-by-side on port `:8466`.
+
 ## [0.1.4] - 2026-12-31 (Alpha)
 
 ### Added

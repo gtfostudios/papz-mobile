@@ -1,6 +1,7 @@
 package com.gtfostudios.papzmobile
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +16,8 @@ import com.gtfostudios.papzmobile.security.AppMode
 import com.gtfostudios.papzmobile.service.CompanionService
 import com.gtfostudios.papzmobile.service.CompanionState
 import com.gtfostudios.papzmobile.ui.CompanionScreen
+import com.gtfostudios.papzmobile.ui.PairDeepLink
+import com.gtfostudios.papzmobile.update.AppUpdater
 
 class MainActivity : FragmentActivity() {
     private val requestNotifPermission = registerForActivityResult(
@@ -28,6 +31,8 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CompanionState.init(this)
+        AppUpdater.pruneCachedApks(this)
+        handleIncomingPairIntent(intent)
 
         if (CompanionState.snapshot().appMode == AppMode.DEV_TARGET) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -55,8 +60,22 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingPairIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         CompanionState.refreshWifiIp(this)
+        AppUpdater.resumePendingInstall(this)
+    }
+
+    private fun handleIncomingPairIntent(incoming: Intent?) {
+        val parsed = PairDeepLink.parse(incoming?.dataString) ?: return
+        // Scanning a Dev Target QR code switches straight into Controller Mode and pre-fills the TLS pin.
+        CompanionState.setAppMode(this, AppMode.CONTROLLER)
+        CompanionState.setPendingPairLink(parsed)
     }
 }

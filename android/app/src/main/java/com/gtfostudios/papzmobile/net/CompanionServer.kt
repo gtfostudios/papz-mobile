@@ -258,6 +258,17 @@ class CompanionServer(
                 pendingArr.put(req.toJson())
             }
         }
+        val pairedHostsArr = JSONArray()
+        for (h in st.pairedHosts) {
+            pairedHostsArr.put(
+                JSONObject().apply {
+                    put("host_id", h.hostId)
+                    put("host_name", h.hostName)
+                    put("peer_ip", h.peerIp)
+                    put("paired_at_unix", h.pairedAtUnix)
+                }
+            )
+        }
         val resp = JSONObject().apply {
             put("device_id", st.deviceId)
             put("device_name", deviceDisplayName())
@@ -268,6 +279,7 @@ class CompanionServer(
             put("wifi_ip", st.wifiIp ?: "")
             put("allowed_cidrs", JSONArray(st.allowedCidrs))
             put("paired_hosts_count", st.pairedHosts.size)
+            put("paired_hosts", pairedHostsArr)
             put("active_leases_count", st.activeLeases.count { it.expiresAtUnix > now })
             put("pending_requests", pendingArr)
         }

@@ -10,6 +10,7 @@ import com.gtfostudios.papzmobile.security.ManagedTargetRecord
 import com.gtfostudios.papzmobile.security.PairedHostRecord
 import com.gtfostudios.papzmobile.security.TrustedApproverRecord
 import com.gtfostudios.papzmobile.security.VaultData
+import com.gtfostudios.papzmobile.ui.PairDeepLink
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,8 +66,11 @@ data class CompanionUiState(
     val appMode: AppMode = AppMode.DEV_TARGET,
     val running: Boolean = false,
     val paused: Boolean = false,
+    val serviceError: String? = null,
     val requireLease: Boolean = false,
     val webhookUrl: String = "",
+    val customUpdateFeedUrl: String = "",
+    val pendingPairLink: PairDeepLink? = null,
     val deviceId: String = "",
     val approverId: String = "",
     val approverPubkeySpkiB64: String = "",
@@ -147,6 +151,7 @@ object CompanionState {
                 appMode = loaded.appMode,
                 requireLease = loaded.requireLease,
                 webhookUrl = loaded.webhookUrl,
+                customUpdateFeedUrl = loaded.customUpdateFeedUrl,
                 deviceId = loaded.deviceId,
                 approverId = identity?.approverId ?: "",
                 approverPubkeySpkiB64 = identity?.pubkeySpkiB64 ?: "",
@@ -205,9 +210,33 @@ object CompanionState {
         _state.update { it.copy(webhookUrl = clean) }
     }
 
+    @Synchronized
+    fun setCustomUpdateFeedUrl(url: String) {
+        val clean = url.trim()
+        val cur = _state.value
+        persist(cur.copy(customUpdateFeedUrl = clean))
+        _state.update { it.copy(customUpdateFeedUrl = clean) }
+    }
+
+    fun setPendingPairLink(link: PairDeepLink?) {
+        _state.update { it.copy(pendingPairLink = link) }
+    }
+
+    fun consumePendingPairLink(): PairDeepLink? {
+        val link = _state.value.pendingPairLink
+        if (link != null) {
+            _state.update { it.copy(pendingPairLink = null) }
+        }
+        return link
+    }
+
     fun setRunning(running: Boolean) {
-        _state.update { it.copy(running = running) }
+        _state.update { it.copy(running = running, serviceError = if (running) null else it.serviceError) }
         onNotificationRefresh?.invoke()
+    }
+
+    fun setServiceError(error: String?) {
+        _state.update { it.copy(serviceError = error) }
     }
 
     fun setPaused(paused: Boolean) {
@@ -492,6 +521,7 @@ object CompanionState {
                 appMode = ui.appMode,
                 requireLease = ui.requireLease,
                 webhookUrl = ui.webhookUrl,
+                customUpdateFeedUrl = ui.customUpdateFeedUrl,
                 allowedCidrs = ui.allowedCidrs,
                 pairedHosts = ui.pairedHosts,
                 trustedApprovers = ui.trustedApprovers,

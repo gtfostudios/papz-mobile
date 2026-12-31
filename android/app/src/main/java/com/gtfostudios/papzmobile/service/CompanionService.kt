@@ -71,7 +71,19 @@ class CompanionService : Service() {
 
         if (server == null) {
             CompanionState.refreshWifiIp(this)
-            server = CompanionServer(CompanionServer.DEFAULT_PORT, serviceScope).also { it.start() }
+            CompanionState.setServiceError(null)
+            val started = runCatching {
+                CompanionServer(CompanionServer.DEFAULT_PORT, serviceScope).also { it.start() }
+            }
+            if (started.isFailure) {
+                val msg = started.exceptionOrNull()?.message ?: "port ${CompanionServer.DEFAULT_PORT} busy"
+                CompanionState.setServiceError(
+                    "Could not bind :${CompanionServer.DEFAULT_PORT} ($msg). Stop any other Papz Mobile instance and tap Start Service."
+                )
+                stopCompanionAndSelf()
+                return START_NOT_STICKY
+            }
+            server = started.getOrNull()
             nsdBeacon = NsdBeacon(this) { connectPort, pairPort ->
                 CompanionState.updateAdbPorts(connectPort, pairPort)
             }.also {

@@ -17,6 +17,13 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
+data class RemotePairedHost(
+    val hostId: String,
+    val hostName: String,
+    val peerIp: String,
+    val pairedAtUnix: Long,
+)
+
 data class RemoteTargetOverview(
     val deviceId: String,
     val deviceName: String,
@@ -27,6 +34,7 @@ data class RemoteTargetOverview(
     val wifiIp: String,
     val allowedCidrs: List<String>,
     val pairedHostsCount: Int,
+    val pairedHosts: List<RemotePairedHost>,
     val activeLeasesCount: Int,
     val pendingRequests: List<PendingLeaseRequest>,
 )
@@ -43,6 +51,7 @@ object ControllerClient {
         approverId: String,
         approverName: String,
         pubkeySpkiB64: String,
+        expectedCertSha256Prefix: String? = null,
     ): Result<ManagedTargetRecord> = withContext(Dispatchers.IO) {
         runCatching {
             val body = JSONObject().apply {
@@ -71,6 +80,10 @@ object ControllerClient {
             val observedFp = resp.observedCertSha256.lowercase()
             if (claimedFp.isNotEmpty() && !KeystoreVault.constantTimeEquals(observedFp, claimedFp)) {
                 error("TLS certificate fingerprint mismatch during pairing")
+            }
+            val qrPin = expectedCertSha256Prefix?.trim()?.lowercase().orEmpty()
+            if (qrPin.isNotEmpty() && !observedFp.startsWith(qrPin)) {
+                error("TLS pin mismatch against QR code (expected prefix $qrPin, observed ${observedFp.take(qrPin.length)})")
             }
             ManagedTargetRecord(
                 deviceId = json.getString("device_id"),
@@ -107,6 +120,23 @@ object ControllerClient {
                 val cidrs = buildList {
                     for (i in 0 until cidrsArr.length()) add(cidrsArr.optString(i))
                 }
+                val hostsArr = json.optJSONArray("paired_hosts") ?: JSONArray()
+                val hosts = buildList {
+                    for (i in 0 until hostsArr.length()) {
+                        val o = hostsArr.optJSONObject(i) ?: continue
+                        val id = o.optString("host_id")
+                        if (id.isNotBlank()) {
+                            add(
+                                RemotePairedHost(
+                                    hostId = id,
+                                    hostName = o.optString("host_name", id),
+                                    peerIp = o.optString("peer_ip", ""),
+                                    pairedAtUnix = o.optLong("paired_at_unix"),
+                                )
+                            )
+                        }
+                    }
+                }
                 val pendingArr = json.optJSONArray("pending_requests") ?: JSONArray()
                 val pending = buildList {
                     for (i in 0 until pendingArr.length()) {
@@ -141,7 +171,8 @@ object ControllerClient {
                     adbConnectPort = adbPort?.takeIf { it > 0 },
                     wifiIp = json.optString("wifi_ip", target.hostIp),
                     allowedCidrs = cidrs,
-                    pairedHostsCount = json.optInt("paired_hosts_count", 0),
+                    pairedHostsCount = json.optInt("paired_hosts_count", hosts.size),
+                    pairedHosts = hosts,
                     activeLeasesCount = json.optInt("active_leases_count", 0),
                     pendingRequests = pending,
                 )

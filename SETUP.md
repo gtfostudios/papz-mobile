@@ -75,13 +75,21 @@ Giving your dev phone a fixed LAN IP (e.g. `192.168.1.50` / `dev-phone.lan`) pre
 
 The easiest way to use `papz-mobile` across macOS, Linux, Windows, and WSL2 (with **zero PC firewall rules or port-forwarding**) is installing the **Papz Mobile Companion App** (`android/` or Google Play once published):
 
-1. **Install & open Papz Mobile on the phone** (`com.gtfostudios.papzmobile`):
+1. **Build & install Papz Mobile (`beta` sideload flavor vs `play` Store flavor):**
    ```bash
-   # Build from source (requires JDK 21 + Android SDK 35)
-   cd android && ./gradlew :app:assembleDebug
-   papz-mobile install android/app/build/outputs/apk/debug/app-debug.apk --grant-permissions
+   # Build Beta release APK (includes SHA-256 self-updater; upgrades in-place)
+   cd android && ./gradlew :app:assembleBetaRelease
+   papz-mobile install android/app/build/outputs/apk/beta/release/app-beta-release.apk --grant-permissions
+
+   # Or install wirelessly onto a personal phone (Controller Mode) via browser:
+   papz-mobile serve-apk android/app/build/outputs/apk/beta/release/app-beta-release.apk
+   # Open the printed http://<lan-ip>:8468/ URL in your phone's browser to install,
+   # or paste http://<lan-ip>:8468/version.json into Beta Self-Updater -> Feed URL.
+
+   # Build Google Play Store bundle (zero self-updater code, zero REQUEST_INSTALL_PACKAGES):
+   cd android && ./gradlew :app:bundlePlayRelease
    ```
-2. **Tap "Generate 6-Digit Pairing Code"** in the app (valid for 120 seconds, one-time use).
+2. **Tap "Generate 6-Digit Pairing Code"** in the app (valid for 120 seconds, one-time use) — displays both a 6-digit code and a **TLS-pinned QR code** (`papz-mobile://pair?...&fp=...`) that your personal phone's Camera can scan to open Controller Mode directly.
 3. **Run the command shown on your phone:**
    ```bash
    papz-mobile pair-app 482910 --host 192.168.1.50

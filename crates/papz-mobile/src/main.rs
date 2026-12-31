@@ -444,6 +444,26 @@ enum Commands {
         #[arg(long, default_value = "1.0,1.3")]
         font_scales: String,
     },
+    /// Serve a local Beta APK + SHA-256 `version.json` update feed over LAN (CIDR-locked)
+    ServeApk {
+        /// Path to the signed `.apk` file to serve
+        apk: PathBuf,
+        /// Listen address (default: 0.0.0.0:8468)
+        #[arg(long, default_value = "0.0.0.0:8468")]
+        bind: String,
+        /// Android `versionCode` advertised in `version.json`
+        #[arg(long, default_value_t = 4)]
+        version_code: u32,
+        /// Android `versionName` advertised in `version.json` (defaults to CLI version)
+        #[arg(long)]
+        version_name: Option<String>,
+        /// Optional release notes string included in `version.json`
+        #[arg(long, default_value = "Local LAN Beta build")]
+        notes: String,
+        /// Allowed peer CIDRs (defaults to RFC1918 LAN + loopback)
+        #[arg(long = "allow-cidr")]
+        allow_cidr: Vec<String>,
+    },
     /// Print active configuration as redacted TOML
     DumpConfig,
 }
@@ -495,6 +515,66 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
 
     if let Commands::DumpConfig = cli.command {
         println!("{}", loaded.config.dump_redacted_toml());
+        return Ok(());
+    }
+
+    if let Commands::ServeApk {
+        apk,
+        bind,
+        version_code,
+        version_name,
+        notes,
+        allow_cidr,
+    } = cli.command
+    {
+        let ver_name = version_name.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        papz_mobile_proto::run_serve_apk_server(
+            papz_mobile_proto::ServeApkOptions {
+                apk_path: apk,
+                bind_addr: bind,
+                version_code,
+                version_name: ver_name,
+                release_notes: notes,
+                allowed_cidrs: allow_cidr,
+                shutdown: None,
+            },
+            |info| match mode {
+                OutputMode::Json => {
+                    if let Ok(s) = serde_json::to_string_pretty(info) {
+                        println!("{s}");
+                    }
+                }
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=serve-apk bind={} landing={} feed={} apk={} ver={} code={} bytes={} sha256={}",
+                        sanitize_field(&info.bind_addr),
+                        sanitize_field(&info.landing_url),
+                        sanitize_field(&info.feed_url),
+                        sanitize_field(&info.apk_url),
+                        sanitize_field(&info.version_name),
+                        info.version_code,
+                        info.size_bytes,
+                        info.sha256
+                    );
+                }
+                OutputMode::Human => {
+                    println!("Papz Mobile LAN APK & Update Feed Server");
+                    println!("  Browser Install: {}", info.landing_url);
+                    println!("  Update Feed URL: {}", info.feed_url);
+                    println!("  Direct APK URL:  {}", info.apk_url);
+                    println!(
+                        "  Build:           v{} (#{}, {} KB)",
+                        info.version_name,
+                        info.version_code,
+                        info.size_bytes / 1024
+                    );
+                    println!("  SHA-256:         {}", info.sha256);
+                    println!("  Allowed CIDRs:   {}", info.allowed_cidrs.join(", "));
+                    println!("  Press Ctrl-C to stop.");
+                }
+            },
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1972,7 +2052,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 ),
             }
         }
-        Commands::Mcp { .. } | Commands::DumpConfig => unreachable!(),
+        Commands::Mcp { .. } | Commands::DumpConfig | Commands::ServeApk { .. } => unreachable!(),
     }
 
     Ok(())

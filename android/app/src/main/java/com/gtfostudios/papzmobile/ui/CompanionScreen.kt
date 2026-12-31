@@ -7,7 +7,10 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -17,8 +20,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -29,6 +34,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -45,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +60,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -73,6 +81,8 @@ import com.gtfostudios.papzmobile.service.CompanionService
 import com.gtfostudios.papzmobile.service.CompanionState
 import com.gtfostudios.papzmobile.service.CompanionUiState
 import com.gtfostudios.papzmobile.service.PendingLeaseRequest
+import com.gtfostudios.papzmobile.update.AppUpdater
+import com.gtfostudios.papzmobile.update.UpdateStatus
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -89,14 +99,15 @@ fun CompanionScreen(activity: FragmentActivity) {
             TopAppBar(
                 title = {
                     Column {
-                        Text("Papz Mobile", fontWeight = FontWeight.Bold)
+                        val appTitle = if (BuildConfig.UPDATER_ENABLED) "Papz Mobile Beta" else "Papz Mobile"
+                        Text(appTitle, fontWeight = FontWeight.Bold)
                         val roleLabel = if (ui.appMode == AppMode.CONTROLLER) {
                             "Controller / Approver Mode"
                         } else {
                             "Dev Target Companion"
                         }
                         Text(
-                            "v${BuildConfig.VERSION_NAME} · $roleLabel",
+                            "v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE}) · $roleLabel",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -138,6 +149,180 @@ fun CompanionScreen(activity: FragmentActivity) {
                 ControllerModeContent(activity = activity, ui = ui)
             } else {
                 DevTargetModeContent(activity = activity, ui = ui)
+            }
+
+            if (BuildConfig.UPDATER_ENABLED && AppUpdater.isSupported) {
+                BetaUpdateCard(ui = ui)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BetaUpdateCard(ui: CompanionUiState) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val status by AppUpdater.status.collectAsState()
+    var showFeedEditor by remember { mutableStateOf(false) }
+    var feedInput by remember(ui.customUpdateFeedUrl) { mutableStateOf(ui.customUpdateFeedUrl) }
+    val activeFeed = AppUpdater.effectiveFeedUrl(ui.customUpdateFeedUrl)
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = when (status) {
+                is UpdateStatus.Available -> Color(0xFF172554)
+                is UpdateStatus.Error -> Color(0xFF451A1A)
+                else -> MaterialTheme.colorScheme.surfaceVariant
+            },
+        ),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Beta Self-Updater",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Installed: v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                TextButton(onClick = { showFeedEditor = !showFeedEditor }) {
+                    Text(if (showFeedEditor) "Hide Feed" else "Feed URL")
+                }
+            }
+
+            when (val st = status) {
+                is UpdateStatus.Idle -> {
+                    Text(
+                        "Checks GitHub Releases (or a custom LAN `papz-mobile serve-apk` URL) with mandatory SHA-256 verification.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                is UpdateStatus.Checking -> {
+                    Text("Checking $activeFeed ...", style = MaterialTheme.typography.bodySmall)
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                is UpdateStatus.UpToDate -> {
+                    Text(
+                        "Up to date (v${st.currentVersionName} #${st.currentVersionCode}).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF4ADE80),
+                    )
+                }
+                is UpdateStatus.Available -> {
+                    Text(
+                        "Update available: v${st.info.versionName} (#${st.info.versionCode})",
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF93C5FD),
+                    )
+                    if (st.info.releaseNotes.isNotBlank()) {
+                        Text(st.info.releaseNotes, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text(
+                        "SHA-256: ${st.info.sha256.take(16)}...",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Button(
+                        onClick = { scope.launch { AppUpdater.downloadAndInstall(context, st.info) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Download & Install v${st.info.versionName}")
+                    }
+                }
+                is UpdateStatus.Downloading -> {
+                    val kbRead = st.bytesRead / 1024L
+                    val kbTotal = st.totalBytes / 1024L
+                    val label = if (kbTotal > 0L) "${st.progressPct}% ($kbRead / $kbTotal KB)" else "$kbRead KB"
+                    Text("Downloading v${st.info.versionName}: $label", style = MaterialTheme.typography.bodySmall)
+                    if (st.totalBytes > 0L) {
+                        LinearProgressIndicator(
+                            progress = { st.progressPct / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                is UpdateStatus.Verifying -> {
+                    Text("Verifying SHA-256 digest...", style = MaterialTheme.typography.bodySmall)
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                is UpdateStatus.NeedsInstallPermission -> {
+                    Text(
+                        "Enable 'Allow from this source' in Android Settings — install will resume automatically when you return.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFDE047),
+                    )
+                }
+                is UpdateStatus.Installing -> {
+                    Text("Handing verified APK to Android installer...", style = MaterialTheme.typography.bodySmall)
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                is UpdateStatus.Installed -> {
+                    Text(
+                        "Installed v${st.versionName} successfully.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF4ADE80),
+                    )
+                }
+                is UpdateStatus.Error -> {
+                    Text(st.message, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFCA5A5))
+                }
+            }
+
+            if (status !is UpdateStatus.Downloading && status !is UpdateStatus.Verifying && status !is UpdateStatus.Installing) {
+                OutlinedButton(
+                    onClick = { scope.launch { AppUpdater.checkForUpdate(ui.customUpdateFeedUrl) } },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Check for Updates")
+                }
+            }
+
+            if (showFeedEditor) {
+                HorizontalDivider()
+                Text(
+                    "Active feed: $activeFeed",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = feedInput,
+                    onValueChange = { feedInput = it },
+                    label = { Text("Custom Feed URL (optional)") },
+                    placeholder = { Text("http://<lan-ip>:8468/version.json") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = {
+                        CompanionState.setCustomUpdateFeedUrl(feedInput)
+                        AppUpdater.resetStatus()
+                        Toast.makeText(context, "Saved update feed", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Text("Save Feed")
+                    }
+                    OutlinedButton(onClick = {
+                        feedInput = ""
+                        CompanionState.setCustomUpdateFeedUrl("")
+                        AppUpdater.resetStatus()
+                        Toast.makeText(context, "Reset to GitHub Releases", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Text("Reset Default")
+                    }
+                }
             }
         }
     }
@@ -202,6 +387,13 @@ private fun DevTargetModeContent(activity: FragmentActivity, ui: CompanionUiStat
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
             )
+            ui.serviceError?.let { err ->
+                Text(
+                    err,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFCA5A5),
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -346,7 +538,17 @@ private fun DevTargetModeContent(activity: FragmentActivity, ui: CompanionUiStat
             if (active && ui.pairingCode != null) {
                 val secsLeft = ((ui.pairingExpiresAtMs - nowMs) / 1000L).coerceAtLeast(0L)
                 val spaced = ui.pairingCode.chunked(3).joinToString(" ")
-                val cliCmd = "papz-mobile pair-app ${ui.pairingCode} --host ${ui.wifiIp ?: "<phone-ip>"}"
+                val hostAddr = ui.wifiIp ?: "<phone-ip>"
+                val cliCmd = "papz-mobile pair-app ${ui.pairingCode} --host $hostAddr"
+                val pairUri = ui.wifiIp?.let { ip ->
+                    PairDeepLink(
+                        hostIp = ip,
+                        port = CompanionServer.DEFAULT_PORT,
+                        code = ui.pairingCode,
+                        fpPrefix = ui.tlsFingerprint.take(16),
+                    ).toUriString()
+                }
+                val qrBitmap = remember(pairUri) { pairUri?.let { QrCodeRenderer.render(it, 440) } }
 
                 Text(
                     spaced,
@@ -356,17 +558,51 @@ private fun DevTargetModeContent(activity: FragmentActivity, ui: CompanionUiStat
                     color = Color(0xFF38BDF8),
                 )
                 Text(
-                    "Expires in ${secsLeft}s · One-time code",
+                    "Expires in ${secsLeft}s · One-time code · TLS pin ${ui.tlsFingerprint.take(12).ifEmpty { "-" }}",
                     style = MaterialTheme.typography.labelMedium,
                 )
+                if (qrBitmap != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White)
+                                .padding(10.dp),
+                        ) {
+                            Image(
+                                bitmap = qrBitmap,
+                                contentDescription = "TLS-pinned pairing QR code",
+                                modifier = Modifier.size(180.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        "Point your personal phone's Camera at this QR to open Controller Mode with pre-verified TLS pin.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Text(
                     cliCmd,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(onClick = { copyToClipboard(context, cliCmd) }) {
-                        Text("Copy CLI Command")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilledTonalButton(onClick = { copyToClipboard(context, cliCmd, "CLI command") }) {
+                        Text("Copy CLI")
+                    }
+                    if (pairUri != null) {
+                        FilledTonalButton(onClick = { copyToClipboard(context, pairUri, "pairing link") }) {
+                            Text("Copy Pair Link")
+                        }
                     }
                     OutlinedButton(onClick = { CompanionState.cancelPairingWindow() }) {
                         Text("Cancel")
@@ -601,17 +837,32 @@ private fun DevTargetModeContent(activity: FragmentActivity, ui: CompanionUiStat
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ControllerModeContent(activity: FragmentActivity, ui: CompanionUiState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var targetIp by remember { mutableStateOf("") }
+    var targetPort by remember { mutableIntStateOf(CompanionServer.DEFAULT_PORT) }
     var pairCode by remember { mutableStateOf("") }
+    var expectedFpPrefix by remember { mutableStateOf("") }
     var pairStatus by remember { mutableStateOf<String?>(null) }
     var pairingBusy by remember { mutableStateOf(false) }
 
     val overviews = remember { mutableStateMapOf<String, RemoteTargetOverview>() }
     val errors = remember { mutableStateMapOf<String, String>() }
+    val remoteCidrInputs = remember { mutableStateMapOf<String, String>() }
+
+    LaunchedEffect(ui.pendingPairLink) {
+        val link = CompanionState.consumePendingPairLink()
+        if (link != null) {
+            targetIp = link.hostIp
+            targetPort = link.port
+            pairCode = link.code
+            expectedFpPrefix = link.fpPrefix
+            pairStatus = "Loaded QR pairing link for ${link.hostIp}:${link.port}"
+        }
+    }
 
     suspend fun refreshAllTargets() {
         for (t in ui.managedTargets) {
@@ -670,13 +921,16 @@ private fun ControllerModeContent(activity: FragmentActivity, ui: CompanionUiSta
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                "Generate a 6-digit code on your Dev Target phone, then enter its LAN IP and code below to pin its TLS cert and register your biometric Approver key.",
+                "Scan the Dev Target QR code with your camera, paste a pairing link, or enter its LAN IP and 6-digit code below.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedTextField(
                 value = targetIp,
-                onValueChange = { targetIp = it },
+                onValueChange = {
+                    targetIp = it
+                    expectedFpPrefix = ""
+                },
                 label = { Text("Dev Phone IP") },
                 placeholder = { Text("192.168.1.50") },
                 singleLine = true,
@@ -690,35 +944,66 @@ private fun ControllerModeContent(activity: FragmentActivity, ui: CompanionUiSta
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Button(
-                enabled = !pairingBusy && targetIp.isNotBlank() && pairCode.length == 6,
-                onClick = {
-                    pairingBusy = true
-                    pairStatus = null
-                    scope.launch {
-                        val identity = ApproverCrypto.loadOrCreateIdentity(context)
-                        val name = "${Build.MODEL} (Controller)"
-                        ControllerClient.pairAsApprover(
-                            hostIp = targetIp.trim(),
-                            port = CompanionServer.DEFAULT_PORT,
-                            code = pairCode.trim(),
-                            approverId = identity.approverId,
-                            approverName = name,
-                            pubkeySpkiB64 = identity.pubkeySpkiB64,
-                        ).onSuccess { rec ->
-                            CompanionState.upsertManagedTarget(rec)
-                            pairCode = ""
-                            pairStatus = "Paired with ${rec.deviceName} (TLS pin ${rec.pinnedCertSha256.take(12)})"
-                            refreshAllTargets()
-                        }.onFailure { err ->
-                            pairStatus = "Pairing failed: ${err.message}"
+            if (expectedFpPrefix.isNotBlank()) {
+                Text(
+                    "QR TLS Pin Lock: $expectedFpPrefix...",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFF4ADE80),
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    enabled = !pairingBusy && targetIp.isNotBlank() && pairCode.length == 6,
+                    onClick = {
+                        pairingBusy = true
+                        pairStatus = null
+                        scope.launch {
+                            val identity = ApproverCrypto.loadOrCreateIdentity(context)
+                            val name = "${Build.MODEL} (Controller)"
+                            ControllerClient.pairAsApprover(
+                                hostIp = targetIp.trim(),
+                                port = targetPort,
+                                code = pairCode.trim(),
+                                approverId = identity.approverId,
+                                approverName = name,
+                                pubkeySpkiB64 = identity.pubkeySpkiB64,
+                                expectedCertSha256Prefix = expectedFpPrefix.ifBlank { null },
+                            ).onSuccess { rec ->
+                                CompanionState.upsertManagedTarget(rec)
+                                pairCode = ""
+                                expectedFpPrefix = ""
+                                targetPort = CompanionServer.DEFAULT_PORT
+                                pairStatus = "Paired with ${rec.deviceName} (TLS pin ${rec.pinnedCertSha256.take(12)})"
+                                refreshAllTargets()
+                            }.onFailure { err ->
+                                pairStatus = "Pairing failed: ${err.message}"
+                            }
+                            pairingBusy = false
                         }
-                        pairingBusy = false
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(if (pairingBusy) "Pairing over TLS..." else "Pair Dev Target")
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (pairingBusy) "Pairing..." else "Pair Dev Target")
+                }
+                OutlinedButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                        val parsed = PairDeepLink.parse(clip)
+                        if (parsed != null) {
+                            targetIp = parsed.hostIp
+                            targetPort = parsed.port
+                            pairCode = parsed.code
+                            expectedFpPrefix = parsed.fpPrefix
+                            pairStatus = "Pasted QR link for ${parsed.hostIp}:${parsed.port}"
+                        } else {
+                            pairStatus = "Clipboard does not contain a papz-mobile://pair link"
+                        }
+                    },
+                ) {
+                    Text("Paste Link")
+                }
             }
             pairStatus?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = Color(0xFF38BDF8))
@@ -822,6 +1107,111 @@ private fun ControllerModeContent(activity: FragmentActivity, ui: CompanionUiSta
                                         modifier = Modifier.weight(1f),
                                     ) {
                                         Text(if (ov.requireLease) "Unlock Gate" else "Require Lease")
+                                    }
+                                }
+
+                                // Remote Firewall CIDRs (signed ECDSA P-256 add_cidr / remove_cidr)
+                                HorizontalDivider()
+                                Text(
+                                    "Remote Firewall CIDRs (${ov.allowedCidrs.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    for (cidr in ov.allowedCidrs) {
+                                        AssistChip(
+                                            onClick = {
+                                                if (cidr != "127.0.0.1/32") {
+                                                    sendRemoteAdminWithApproval(
+                                                        activity = activity,
+                                                        target = target,
+                                                        action = "remove_cidr",
+                                                        arg = cidr,
+                                                        onDone = { scope.launch { refreshAllTargets() } },
+                                                    )
+                                                }
+                                            },
+                                            label = { Text(if (cidr == "127.0.0.1/32") "$cidr (USB)" else "$cidr ✕") },
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val cidrDraft = remoteCidrInputs[target.deviceId].orEmpty()
+                                    OutlinedTextField(
+                                        value = cidrDraft,
+                                        onValueChange = { remoteCidrInputs[target.deviceId] = it },
+                                        label = { Text("Add CIDR") },
+                                        placeholder = { Text("192.168.1.0/24") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    FilledTonalButton(
+                                        enabled = cidrDraft.isNotBlank(),
+                                        onClick = {
+                                            val parsed = Ipv4Cidr.parse(cidrDraft)
+                                            if (parsed == null) {
+                                                Toast.makeText(context, "Invalid IPv4/CIDR", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                sendRemoteAdminWithApproval(
+                                                    activity = activity,
+                                                    target = target,
+                                                    action = "add_cidr",
+                                                    arg = parsed.canonical,
+                                                    onDone = {
+                                                        remoteCidrInputs[target.deviceId] = ""
+                                                        scope.launch { refreshAllTargets() }
+                                                    },
+                                                )
+                                            }
+                                        },
+                                    ) {
+                                        Text("Add")
+                                    }
+                                }
+
+                                // Remote Paired Hosts (signed revoke_host)
+                                if (ov.pairedHosts.isNotEmpty()) {
+                                    HorizontalDivider()
+                                    Text(
+                                        "Paired Hosts (${ov.pairedHosts.size})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    for (h in ov.pairedHosts) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(h.hostName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                                                Text(
+                                                    "${h.peerIp} · ${h.hostId}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = FontFamily.Monospace,
+                                                )
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    sendRemoteAdminWithApproval(
+                                                        activity = activity,
+                                                        target = target,
+                                                        action = "revoke_host",
+                                                        arg = h.hostId,
+                                                        onDone = { scope.launch { refreshAllTargets() } },
+                                                    )
+                                                },
+                                            ) {
+                                                Text("Revoke", color = Color(0xFFF87171))
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1070,10 +1460,10 @@ private fun sendRemoteAdminWithApproval(
     )
 }
 
-private fun copyToClipboard(context: Context, text: String) {
+private fun copyToClipboard(context: Context, text: String, label: String = "CLI command") {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText("papz-mobile pair command", text))
-    Toast.makeText(context, "Copied CLI command", Toast.LENGTH_SHORT).show()
+    cm.setPrimaryClip(ClipData.newPlainText("papz-mobile $label", text))
+    Toast.makeText(context, "Copied $label", Toast.LENGTH_SHORT).show()
 }
 
 private fun openDeveloperOptions(context: Context) {

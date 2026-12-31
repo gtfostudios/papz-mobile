@@ -44,12 +44,19 @@
 - [x] Signed replay-protected remote Admin commands (`papz-admin-v1`): remote Kill Switch (`pause`/`resume`), `Require Signed Lease` gate toggle, CIDR management, host revocation, and optional `ntfy`/UnifiedPush webhook alerts
 - [x] `--require-lease` / `--require-biometric-lease` enforcement in `PolicyGuard` + `MobileSession` + CLI (`request-lease`, `leases`, `pair-approver`, `remote-admin`)
 
-## Phase 6 — Workstation Passkey, `lemmein` Uplink & Public Release Prep (`v0.1.5`+)
-- [ ] Optional Workstation Passkey / WebAuthn local biometric approval fallback
-- [ ] Upstream `lemmein` gateway WebSocket uplink & optional `dinkydb` run history / visual-regression baseline store
-- [ ] Public GitHub & Google Play Store release prep (adapter/publish cleanup for private GTFO crates, Play signing key via `gtfo-vault`, CI release artifacts)
+## Phase 6 — Dual Distribution Flavors, Polished Self-Updater & QR Controller Polish (`v0.1.5`) — Complete
+- [x] 2-flavor Android build split (`versionCode = 4`): `beta` (`com.gtfostudios.papzmobile.beta`, persistent release signing, in-app self-updater) vs `play` (`com.gtfostudios.papzmobile`, compile-time zero `REQUEST_INSTALL_PACKAGES` / zero updater bytecode)
+- [x] Universal Beta self-updater: GitHub Releases default feed, editable custom LAN feed URL, HTTPS-except-RFC1918 guardrail, mandatory fail-closed SHA-256 check, `PackageInstaller.Session` + auto-resume on `onResume()`
+- [x] Universal LAN `papz-mobile serve-apk` CLI (`/` browser installer + `/version.json` + `/papz-mobile-beta.apk`, CIDR-locked, `--ai`/`--json`/Human)
+- [x] TLS-pinned QR pairing (`papz-mobile://pair?ip=...&port=8466&code=...&fp=...` via pure-JVM `zxing:core`, zero `CAMERA` permission) + Controller Mode inline remote CIDR & Paired Host management
 
-## Phase 7 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
+## Phase 7 — Standalone Public Release, Workstation Passkey & `lemmein` Uplink (`v0.1.6`+)
+- [ ] Decouple small Tier-2 private Rust helpers (`CidrSet`, `GcraLimiter`, `FileLock`, `ct_eq_str`/`atomic_write_file`) into `papz-mobile-core` for 100% standalone GitHub Actions CI + automated GitHub Releases (`version.json` + signed Beta APK + CLI binaries)
+- [ ] Google Play Internal Testing release (`play` `.aab` signed via `gtfo-vault`)
+- [ ] Optional Workstation Passkey / WebAuthn local biometric approval fallback + MCP lease tools
+- [ ] Upstream `lemmein` gateway WebSocket uplink & optional `dinkydb` run history / visual-regression baseline store
+
+## Phase 8 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
 - [ ] `papz-mobile-ios`: iOS Simulator (`xcrun simctl` / `IDB`) + physical iPhone/iPad (`usbmuxd` / `CoreDevice` / `WebDriverAgent`) behind the shared `UiSnapshot` / `DeviceInfo` contract
 - [ ] Fleet device pool integration via `~/.config/gtfo/fleet.toml` (USB hubs + Wireless dev phones + Emulators)
 - [ ] `lemmein-mate` mobile target adapter
