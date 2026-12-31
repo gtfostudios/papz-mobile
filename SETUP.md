@@ -149,13 +149,13 @@ papz-mobile qa-matrix -o ./qa-out \
 
 ### Interaction & App Lifecycle
 ```bash
-papz-mobile tap --ref e12 --ai                # Tap element by semantic ref (or --x 540 --y 1200)
+papz-mobile tap 540 1789 --ai                 # Tap pixel coordinates (MCP `mobile_tap` also accepts `ref: "e12"`)
 papz-mobile type "hello@example.com" --submit # Type text safely
-papz-mobile swipe up --ai                     # Directional or coordinate swipe
+papz-mobile swipe up --ai                     # Directional swipe (up|down|left|right)
 papz-mobile key back --ai                     # Hardware/nav keys: back, home, recents, enter, wake
 papz-mobile install ./app-debug.apk --grant-permissions
-papz-mobile launch com.example.app --ai
-papz-mobile logs --package com.example.app --lines 100 --ai
+papz-mobile launch --package com.example.app --ai
+papz-mobile logcat --package com.example.app --lines 100 --ai
 ```
 
 ### Video, Live Watch & Human Takeover (`lemmein` engine)
