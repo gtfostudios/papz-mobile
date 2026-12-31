@@ -461,6 +461,64 @@ impl AndroidDevice {
         }
         Ok(sockets)
     }
+
+    /// Pulls a remote device file over pure-Rust `sync:RECV` up to `max_bytes`.
+    pub async fn pull_file_bytes(
+        &self,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AdbError> {
+        self.wire
+            .sync_pull_bytes(&self.serial, remote_path, max_bytes)
+            .await
+    }
+
+    /// Records a hardware-encoded H.264 `.mp4` screen video on-device via `screenrecord` and pulls
+    /// the resulting bytes over pure-Rust `sync:RECV` (cleaning up `/data/local/tmp/` afterward).
+    pub async fn record_screen_mp4(
+        &self,
+        duration_secs: u32,
+        bit_rate_bps: u32,
+        max_size: Option<&str>,
+    ) -> Result<Vec<u8>, AdbError> {
+        let secs = duration_secs.clamp(1, 180);
+        let bps = bit_rate_bps.clamp(500_000, 16_000_000);
+        let remote = format!("/data/local/tmp/papz-rec-{}.mp4", std::process::id());
+        let size_flag = match max_size {
+            Some(sz)
+                if sz
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == 'x') =>
+            {
+                format!(" --size {sz}")
+            }
+            _ => String::new(),
+        };
+
+        // Run screenrecord with extended timeout (duration + 15s grace for mux flush).
+        let mut rec_wire = self.wire.clone();
+        rec_wire.command_timeout = Duration::from_secs(u64::from(secs) + 15);
+        let cmd = format!(
+            "exec:screenrecord --time-limit {secs} --bit-rate {bps}{size_flag} {remote}"
+        );
+        rec_wire
+            .device_service_string(&self.serial, &cmd)
+            .await?;
+
+        // Pull MP4 up to 64 MiB and always remove the temporary file from device storage.
+        let pull_res = self
+            .wire
+            .sync_pull_bytes(&self.serial, &remote, 64 * 1024 * 1024)
+            .await;
+        let _ = self.exec_text(&format!("rm -f {remote}")).await;
+        let mp4 = pull_res?;
+        if mp4.len() < 16 {
+            return Err(AdbError::MalformedResponse(
+                "screenrecord produced an empty or truncated MP4 file".to_string(),
+            ));
+        }
+        Ok(mp4)
+    }
 }
 
 /// Parses `host:devices-l` output lines into platform-agnostic `DeviceInfo` entries.

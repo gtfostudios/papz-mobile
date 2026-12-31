@@ -234,6 +234,70 @@ impl AdbWire {
         })?
     }
 
+    /// Pulls a remote file from the device using the native ADB `sync:RECV` protocol.
+    /// Enforces `max_bytes` to prevent OOM on runaway files.
+    pub async fn sync_pull_bytes(
+        &self,
+        serial: &str,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        let pull_timeout = self.command_timeout.saturating_mul(4);
+        timeout(pull_timeout, async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, "sync:").await?;
+            read_status(&mut stream).await?;
+
+            let path_bytes = remote_path.as_bytes();
+            let mut req = Vec::with_capacity(8 + path_bytes.len());
+            req.extend_from_slice(b"RECV");
+            req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+            req.extend_from_slice(path_bytes);
+            stream.write_all(&req).await?;
+            stream.flush().await?;
+
+            let mut out = Vec::with_capacity(64 * 1024);
+            loop {
+                let mut tag = [0u8; 4];
+                stream.read_exact(&mut tag).await?;
+                let mut len_buf = [0u8; 4];
+                stream.read_exact(&mut len_buf).await?;
+                let chunk_len = u32::from_le_bytes(len_buf) as usize;
+                match &tag {
+                    b"DATA" => {
+                        if out.len() + chunk_len > max_bytes {
+                            return Err(AdbError::PayloadTooLarge { limit: max_bytes });
+                        }
+                        let start = out.len();
+                        out.resize(start + chunk_len, 0);
+                        stream.read_exact(&mut out[start..]).await?;
+                    }
+                    b"DONE" => break,
+                    b"FAIL" => {
+                        let capped = chunk_len.min(4096);
+                        let mut err_buf = vec![0u8; capped];
+                        stream.read_exact(&mut err_buf).await?;
+                        return Err(AdbError::ProtocolFail(
+                            String::from_utf8_lossy(&err_buf).into_owned(),
+                        ));
+                    }
+                    other => {
+                        return Err(AdbError::MalformedResponse(format!(
+                            "unexpected sync RECV tag: {:?}",
+                            String::from_utf8_lossy(other)
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|_| AdbError::Timeout {
+            timeout_ms: pull_timeout.as_millis() as u64,
+        })?
+    }
+
     async fn with_timeout<F, T>(&self, fut: F) -> Result<T, AdbError>
     where
         F: std::future::Future<Output = Result<T, AdbError>>,

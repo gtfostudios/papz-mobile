@@ -13,19 +13,21 @@
 - [x] Stdio MCP server (18 `mobile_*` tools + opt-in `--mode code` 2-tool batch profile)
 - [x] QA CLI with Human / `--json` / `--ai` (`AGENT_CLI_OUTPUT_STANDARD`) modes + WebView DevTools socket discovery
 
-## Phase 2 — Flutter / Dart VM Service & Compose Dev Superpowers (`v0.2.0`)
-- [ ] `papz-mobile-flutter`: Direct Dart VM Service WebSocket JSON-RPC client over ADB port forwarding
-- [ ] `mobile_flutter_tree` (Flutter Widget + RenderObject bounding boxes), `mobile_flutter_reload` (`hot_reload` / `hot_restart`), and RenderFlex overflow / uncaught exception stream
-- [ ] Automated responsive/theme QA matrix CLI (`papz-mobile qa-matrix`: light/dark × font-scale `1.0/1.3/1.5` × portrait/landscape)
-- [ ] WebView CDP bridge helper (`papz` handoff via forwarded `localabstract:webview_devtools_remote_<pid>`)
-- [ ] Optional `dinkydb` run history & visual-regression baseline store
+## Phase 2 — Flutter / Dart VM Service, Video & Compose Dev Superpowers (`v0.2.0`) — Complete
+- [x] `papz-mobile-flutter`: Direct Dart VM Service WebSocket JSON-RPC client over ADB port forwarding
+- [x] `mobile_flutter_tree` (Flutter Widget summary tree with source file/line) and `mobile_flutter_reload` (`reloadSources` + `ext.flutter.reassemble`)
+- [x] Pure-Rust ADB `sync:RECV` file pull + hardware H.264 `.mp4` screen recording (`record-video` / `mobile_record_video`)
+- [x] Automated responsive/theme QA matrix CLI (`papz-mobile qa-matrix`: light/dark × font-scale sweep with settled WebP + UI audits)
+- [x] WebView CDP bridge helper (`webview-forward` / `mobile_webview_forward` for `papz` CDP handoff)
+- [x] `papz-mobile-media`: Live browser watch & human takeover server (`papz-mobile watch`), `lemmein-proto` `LMI1` frame encoding, and secret-redacted `lemmein-record` `.lmirec` recordings + `replay-info`
 
-## Phase 3 — Fast On-Device `app_process` Helper & `lemmein` Live Watch (`v0.3.0`)
+## Phase 3 — Fast On-Device `app_process` Helper & Upstream `lemmein` Agent (`v0.3.0`)
 - [ ] Tiny (~100 KB) `app_process` Kotlin/Java DEX helper pushed to `/data/local/tmp` (`shell` UID, zero APK install):
   - `<40 ms` frame capture + H.264/dirty-tile stream
   - Direct `UiAutomation` tree (immune to `uiautomator dump` animation idle stalls)
   - Direct `InputManager.injectInputEvent` (multi-touch, pinch, true Unicode text)
-- [ ] `lemmein-proto` (`LMI1`) bridge: live `/ws/watch` browser view, instant human Pause/Takeover for Sign-In/2FA, `.lmirec` audit replays, and `.mp4`/`.webm` video recording
+- [ ] Upstream `lemmein` gateway WebSocket uplink (register Android phone directly as a remote agent inside `lemmein`'s `/ws/watch` dashboard)
+- [ ] Optional `dinkydb` run history & visual-regression baseline store
 
 ## Phase 4 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.4.0`)
 - [ ] `papz-mobile-ios`: iOS Simulator (`xcrun simctl` / `IDB`) + physical iPhone/iPad (`usbmuxd` / `CoreDevice` / `WebDriverAgent`) behind the shared `UiSnapshot` / `DeviceInfo` contract

@@ -399,6 +399,43 @@ fn standard_tool_defs() -> Vec<Value> {
                 "list_webviews": { "type": "boolean" }
             }
         })),
+        tool_def("mobile_flutter_tree", "Inspect a running Flutter app's live Widget summary tree via Dart VM Service over ADB.", json!({
+            "type": "object",
+            "properties": {
+                "serial": { "type": "string" },
+                "ws_uri": { "type": "string", "description": "Optional explicit Dart VM WebSocket URI (auto-discovered from logcat if omitted)" },
+                "max_depth": { "type": "integer", "default": 16 },
+                "max_nodes": { "type": "integer", "default": 150 }
+            }
+        })),
+        tool_def("mobile_flutter_reload", "Trigger Flutter Hot Reload (reloadSources) or Hot Reassemble via Dart VM Service.", json!({
+            "type": "object",
+            "properties": {
+                "serial": { "type": "string" },
+                "ws_uri": { "type": "string" },
+                "restart": { "type": "boolean", "default": false, "description": "Use ext.flutter.reassemble instead of reloadSources" },
+                "force": { "type": "boolean", "default": false }
+            }
+        })),
+        tool_def("mobile_record_video", "Record hardware-encoded H.264 .mp4 screen video on Android and save locally via pure-Rust ADB sync.", json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "serial": { "type": "string" },
+                "path": { "type": "string" },
+                "duration_secs": { "type": "integer", "default": 8, "minimum": 1, "maximum": 180 },
+                "bitrate_bps": { "type": "integer", "default": 4000000 },
+                "size": { "type": "string", "description": "Optional WxH cap (e.g. 720x1600)" }
+            }
+        })),
+        tool_def("mobile_webview_forward", "Forward an Android WebView/Chrome DevTools socket to a local TCP port for papz CDP inspection.", json!({
+            "type": "object",
+            "properties": {
+                "serial": { "type": "string" },
+                "socket": { "type": "string", "description": "Optional abstract socket name (auto-selects first active WebView if omitted)" },
+                "local_port": { "type": "integer", "default": 0, "description": "Local TCP port (0 = auto-assign)" }
+            }
+        })),
     ]
 }
 
@@ -703,6 +740,61 @@ async fn dispatch_tool(
             }
             Ok(vec![text_block(lines.join("\n"))])
         }
+        "mobile_flutter_tree" => {
+            let ws_uri = args.get("ws_uri").and_then(Value::as_str);
+            let max_depth = args
+                .get("max_depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(16) as u16;
+            let max_nodes = args
+                .get("max_nodes")
+                .and_then(Value::as_u64)
+                .unwrap_or(150) as usize;
+            let (_, _, formatted) = sess
+                .flutter_tree(serial, ws_uri, max_depth, max_nodes)
+                .await?;
+            Ok(vec![text_block(formatted)])
+        }
+        "mobile_flutter_reload" => {
+            let ws_uri = args.get("ws_uri").and_then(Value::as_str);
+            let restart = args
+                .get("restart")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let report = sess.flutter_reload(serial, ws_uri, restart, force).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
+        }
+        "mobile_record_video" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required argument 'path'"))?;
+            let duration = args
+                .get("duration_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(8) as u32;
+            let bitrate = args
+                .get("bitrate_bps")
+                .and_then(Value::as_u64)
+                .unwrap_or(4_000_000) as u32;
+            let size = args.get("size").and_then(Value::as_str);
+            let outcome = sess
+                .record_video(serial, duration, bitrate, size, Path::new(path))
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&outcome)?)])
+        }
+        "mobile_webview_forward" => {
+            let socket = args.get("socket").and_then(Value::as_str);
+            let local_port = args
+                .get("local_port")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u16;
+            let info = sess
+                .forward_webview_cdp(serial, socket, local_port)
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&info)?)])
+        }
         other => Err(anyhow!("unknown MCP tool: {other}")),
     }
 }
@@ -746,7 +838,7 @@ mod tests {
         )
         .await
         .expect("std tools");
-        assert_eq!(std_list.result.unwrap()["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(std_list.result.unwrap()["tools"].as_array().unwrap().len(), 22);
 
         let code_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,

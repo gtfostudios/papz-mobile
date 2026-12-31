@@ -4,13 +4,15 @@ A fast, `#![forbid(unsafe_code)]` Rust mobile automation MCP server and QA CLI f
 
 Sister project to [`papz`](../papz) (web) and [`lemmein`](../lemmein) / [`lemmein-mate`](../lemmein-mate) (desktop).
 
-## Highlights (`v0.1.0`)
+## Highlights (`v0.2.0`)
 
-- **Pure-Rust ADB Smart-Socket Wire Client:** Talks directly to `127.0.0.1:5037` over async TCP (USB + Wireless ADB + Emulators) — zero per-action `adb` CLI subprocess spam, pure-Rust `sync:SEND` APK transfer, and direct `exec:screencap -p` streaming.
+- **Pure-Rust ADB Smart-Socket Wire Client:** Talks directly to `127.0.0.1:5037` over async TCP (USB + Wireless ADB + Emulators) — zero per-action `adb` CLI subprocess spam, pure-Rust `sync:SEND`/`sync:RECV` file transfer, hardware H.264 `.mp4` screen recording, and direct `exec:screencap -p` streaming.
+- **Flutter / Dart VM Service Fast-Path (`papz-mobile-flutter`):** Auto-discovers running Flutter VM Service URIs via `logcat`, forwards the port over ADB, inspects live Flutter Widget trees, and triggers `hot_reload` / `hot_restart` directly from MCP or CLI.
+- **Live Browser Watch, Human Takeover & `.lmirec` Audits (`papz-mobile-media`):** Zero-CDN dark-mode browser viewer (`papz-mobile watch`) with constant-time token auth, click/swipe human takeover, hardware nav keys, `lemmein-proto` (`LMI1`) framing, and secret-redacted `lemmein-record` `.lmirec` recordings (`replay-info`).
 - **Token-Lean Semantic Snapshots (`yabby-xml`):** Parses Android `uiautomator` XML into compact ref-addressed trees (`[e1] button "Continue" (54,1420 972x148)`) with `diff: true` (60–90% fewer tokens), `password="true"` scrubbing, and Trojan-Source/bidi sanitization (`gtfo-sec`).
-- **Vision-Ready Screenshots & Set-of-Mark (`piccy` + `gtfo-font`):** Downscales and WebP-encodes screenshots for cheap LLM vision tokens, supports `dHash` settle detection, draws `[1]..[N]` Set-of-Mark overlays, and computes `8×8` SSIM visual-regression heatmaps.
-- **Dev-Phone Guardrails (`gtfo-net`, `gtfo-sec`, `gtfo-os`, `gtfo-config`):** LAN-only Wireless ADB CIDR enforcement, optional Read-Only mode and package allowlist, secret redaction in `logcat`, and exclusive per-device `flock` leases.
-- **MCP + Three-Mode CLI:** 18 `mobile_*` MCP tools (plus opt-in `--mode code` 2-tool batch mode) and Human / `--json` / `--ai` CLI output.
+- **Vision-Ready Screenshots, Set-of-Mark & QA Matrix (`piccy` + `gtfo-font`):** Downscales and WebP-encodes screenshots, supports `dHash` settle detection, draws `[1]..[N]` Set-of-Mark overlays, computes `8×8` SSIM visual-regression heatmaps, and sweeps `light/dark × font_scale` (`qa-matrix`).
+- **WebView CDP Handoff (`webview-forward`):** Discovers debuggable `webview_devtools_remote_*` sockets and port-forwards them straight to `papz`.
+- **MCP + Three-Mode CLI:** 22 `mobile_*` MCP tools (plus opt-in `--mode code` 2-tool batch mode) and Human / `--json` / `--ai` CLI output.
 
 ## Quick Start
 

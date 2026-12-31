@@ -10,6 +10,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use mcp::{run_stdio_server, McpMode};
 use papz_mobile_core::{MobileConfig, SwipeDirection};
+use papz_mobile_media::{inspect_lmirec, run_watch_server, WatchOptions};
 use serde_json::json;
 use session::MobileSession;
 use std::path::PathBuf;
@@ -178,6 +179,67 @@ enum Commands {
     },
     /// List debuggable Android WebView / Chrome DevTools sockets for papz CDP handoff
     Webviews,
+    /// Forward an Android WebView DevTools socket to a local TCP port for papz CDP inspection
+    WebviewForward {
+        #[arg(long)]
+        socket: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        local_port: u16,
+    },
+    /// Inspect a running Flutter app's live Widget tree via Dart VM Service
+    FlutterTree {
+        #[arg(long)]
+        ws_uri: Option<String>,
+        #[arg(long, default_value_t = 16)]
+        max_depth: u16,
+        #[arg(long, default_value_t = 150)]
+        max_nodes: usize,
+    },
+    /// Trigger Flutter Hot Reload (or --restart reassemble) via Dart VM Service
+    FlutterReload {
+        #[arg(long)]
+        ws_uri: Option<String>,
+        #[arg(long)]
+        restart: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Record a hardware-encoded H.264 .mp4 screen video and pull via pure-Rust ADB sync
+    RecordVideo {
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        duration: u32,
+        #[arg(long, default_value_t = 4_000_000)]
+        bitrate: u32,
+        #[arg(long)]
+        size: Option<String>,
+    },
+    /// Start the live browser watch & human takeover server (with optional .lmirec recording)
+    Watch {
+        #[arg(long, default_value = "127.0.0.1:8465")]
+        bind: String,
+        #[arg(long, default_value_t = 4.0)]
+        fps: f32,
+        #[arg(long, default_value_t = 720)]
+        max_dimension: u32,
+        #[arg(long, default_value_t = 75)]
+        quality: u8,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        record: Option<PathBuf>,
+    },
+    /// Inspect a secret-redacted .lmirec session recording
+    ReplayInfo { file: PathBuf },
+    /// Sweep light/dark themes x font scales, capturing WebP screenshots and UI audits
+    QaMatrix {
+        #[arg(long, short = 'o')]
+        out_dir: PathBuf,
+        /// Comma-separated font scales (default: 1.0,1.3)
+        #[arg(long, default_value = "1.0,1.3")]
+        font_scales: String,
+    },
     /// Print active configuration as redacted TOML
     DumpConfig,
 }
@@ -668,6 +730,178 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                         for s in &sockets {
                             println!("  localabstract:{s}");
                         }
+                    }
+                }
+            }
+        }
+        Commands::WebviewForward { socket, local_port } => {
+            let info = sess
+                .forward_webview_cdp(None, socket.as_deref(), local_port)
+                .await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&info)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=webview-forward serial={} socket={} port={} url={}",
+                    sanitize_field(&info.serial),
+                    sanitize_field(&info.socket),
+                    info.local_port,
+                    info.cdp_http_url
+                ),
+                OutputMode::Human => println!(
+                    "Forwarded localabstract:{} -> {} (connect papz CDP here)",
+                    info.socket, info.cdp_http_url
+                ),
+            }
+        }
+        Commands::FlutterTree {
+            ws_uri,
+            max_depth,
+            max_nodes,
+        } => {
+            let (summary, nodes, formatted) = sess
+                .flutter_tree(None, ws_uri.as_deref(), max_depth, max_nodes)
+                .await?;
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "vm": summary, "widgets": nodes }))?
+                ),
+                OutputMode::Ai | OutputMode::Human => print!("{formatted}"),
+            }
+        }
+        Commands::FlutterReload {
+            ws_uri,
+            restart,
+            force,
+        } => {
+            let report = sess
+                .flutter_reload(None, ws_uri.as_deref(), restart, force)
+                .await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=flutter-reload mode={} ok={} reloaded={}/{}",
+                    report.mode,
+                    report.success,
+                    report.reloaded_libraries,
+                    report.total_libraries
+                ),
+                OutputMode::Human => println!(
+                    "Flutter {} ok={} ({}/{} libraries)",
+                    report.mode, report.success, report.reloaded_libraries, report.total_libraries
+                ),
+            }
+        }
+        Commands::RecordVideo {
+            out,
+            duration,
+            bitrate,
+            size,
+        } => {
+            let outcome = sess
+                .record_video(None, duration, bitrate, size.as_deref(), &out)
+                .await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&outcome)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=record-video path={} secs={} bytes={}",
+                    sanitize_field(&outcome.path.display().to_string()),
+                    outcome.duration_secs,
+                    outcome.bytes
+                ),
+                OutputMode::Human => println!(
+                    "Saved {} ({}s, {} bytes)",
+                    outcome.path.display(),
+                    outcome.duration_secs,
+                    outcome.bytes
+                ),
+            }
+        }
+        Commands::Watch {
+            bind,
+            fps,
+            max_dimension,
+            quality,
+            token,
+            record,
+        } => {
+            let dev = sess.active_device(None).await?;
+            let opts = WatchOptions {
+                bind_addr: bind,
+                fps,
+                max_dimension,
+                quality,
+                read_only: sess.policy.read_only,
+                token,
+                record_lmirec: record,
+            };
+            run_watch_server(dev, opts).await?;
+        }
+        Commands::ReplayInfo { file } => {
+            let summary = inspect_lmirec(&file)?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&summary)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=replay-info path={} frames={} display={} taps={} keys={} notes={} dur_ms={}",
+                    sanitize_field(&file.display().to_string()),
+                    summary.total_frames,
+                    summary.display_frames,
+                    summary.pointer_events,
+                    summary.key_events,
+                    summary.notes,
+                    summary.duration_ms
+                ),
+                OutputMode::Human => println!("{}", serde_json::to_string_pretty(&summary)?),
+            }
+        }
+        Commands::QaMatrix {
+            out_dir,
+            font_scales,
+        } => {
+            let scales: Vec<f32> = font_scales
+                .split(',')
+                .filter_map(|s| s.trim().parse::<f32>().ok())
+                .collect();
+            let scales = if scales.is_empty() {
+                vec![1.0, 1.3]
+            } else {
+                scales
+            };
+            let entries = sess.qa_matrix(None, &out_dir, &scales).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&entries)?),
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=qa-matrix dir={} runs={}",
+                        sanitize_field(&out_dir.display().to_string()),
+                        entries.len()
+                    );
+                    println!(
+                        "#matrix[{}/{}]\ttheme\tscale\tpath\terrors\twarnings",
+                        entries.len(),
+                        entries.len()
+                    );
+                    for e in &entries {
+                        println!(
+                            "{}\t{:.2}\t{}\t{}\t{}",
+                            e.theme,
+                            e.font_scale,
+                            sanitize_field(&e.screenshot_path.display().to_string()),
+                            e.errors,
+                            e.warnings
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    for e in &entries {
+                        println!(
+                            "  [{:<5} {:.2}x] {} -> {} errors, {} warnings",
+                            e.theme,
+                            e.font_scale,
+                            e.screenshot_path.display(),
+                            e.errors,
+                            e.warnings
+                        );
                     }
                 }
             }

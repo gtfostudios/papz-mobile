@@ -4,12 +4,14 @@ members = [
     "crates/papz-mobile-core",
     "crates/papz-mobile-adb",
     "crates/papz-mobile-ui",
+    "crates/papz-mobile-flutter",
+    "crates/papz-mobile-media",
     "crates/papz-mobile",
 ]
 default-members = ["crates/papz-mobile"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
@@ -21,25 +23,32 @@ gtfo-config = { path = "../gtfo-config" }
 gtfo-font = { path = "../gtfo-font" }
 gtfo-net = { path = "../gtfo-services/crates/gtfo-net", default-features = false, features = ["cidr", "ssrf"] }
 gtfo-os = { path = "../gtfo-services/crates/gtfo-os", default-features = false, features = ["cmd", "lock"] }
-gtfo-sec = { path = "../gtfo-services/crates/gtfo-sec", default-features = false, features = ["ct", "path", "fs", "redact", "hash"] }
+gtfo-sec = { path = "../gtfo-services/crates/gtfo-sec", default-features = false, features = ["ct", "path", "fs", "redact", "hash", "token"] }
+lemmein-proto = { path = "../lemmein/crates/lemmein-proto" }
+lemmein-record = { path = "../lemmein/crates/lemmein-record" }
 piccy = { path = "../piccy", default-features = false }
 yabby-xml = { path = "../yabby-xml", default-features = false, features = ["dom"] }
 
 # Core Rust dependencies
 anyhow = "1"
 base64 = "0.22"
+bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal", "fs"] }
+tokio-tungstenite = "0.24"
 toml = "0.8"
 
 # Workspace crates
 papz-mobile-core = { path = "crates/papz-mobile-core" }
 papz-mobile-adb = { path = "crates/papz-mobile-adb" }
 papz-mobile-ui = { path = "crates/papz-mobile-ui" }
+papz-mobile-flutter = { path = "crates/papz-mobile-flutter" }
+papz-mobile-media = { path = "crates/papz-mobile-media" }
 
 [profile.release]
 opt-level = 3

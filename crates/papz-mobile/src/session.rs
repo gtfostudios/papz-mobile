@@ -10,6 +10,9 @@ use papz_mobile_core::{
     DeviceDetails, DeviceInfo, DeviceLease, DeviceState, MobileConfig, MobileKey, PolicyGuard,
     SwipeDirection, UiSnapshot,
 };
+use papz_mobile_flutter::{
+    connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
+};
 use papz_mobile_ui::{
     annotate_set_of_mark, audit_mobile_ui, compare_visual_regression, compute_dhash,
     dhash_distance, encode_for_agent, format_snapshot, format_snapshot_diff, parse_android_ui_xml,
@@ -514,6 +517,170 @@ impl MobileSession {
         let dev = self.active_device(serial_override).await?;
         Ok(dev.list_webview_sockets().await?)
     }
+
+    /// Forwards an Android WebView / Chrome DevTools abstract Unix socket to a local TCP port
+    /// ready for `papz` CDP inspection.
+    pub async fn forward_webview_cdp(
+        &mut self,
+        serial_override: Option<&str>,
+        socket_override: Option<&str>,
+        local_port: u16,
+    ) -> Result<WebviewForwardInfo> {
+        let dev = self.active_device(serial_override).await?;
+        let serial = dev.serial().to_string();
+        let socket = if let Some(s) = socket_override {
+            s.trim_start_matches("localabstract:").to_string()
+        } else {
+            let sockets = dev.list_webview_sockets().await?;
+            sockets.into_iter().next().ok_or_else(|| {
+                anyhow!("no debuggable WebView DevTools sockets found on '{serial}' (open a debuggable WebView or Chrome tab first)")
+            })?
+        };
+        let remote = format!("localabstract:{socket}");
+        let bound_port = self.adb.forward_port(&serial, local_port, &remote).await?;
+        Ok(WebviewForwardInfo {
+            serial,
+            socket,
+            local_port: bound_port,
+            cdp_http_url: format!("http://127.0.0.1:{bound_port}"),
+        })
+    }
+
+    /// Inspects the live Flutter Widget summary tree via Dart VM Service over ADB port forwarding.
+    pub async fn flutter_tree(
+        &mut self,
+        serial_override: Option<&str>,
+        explicit_ws_uri: Option<&str>,
+        max_depth: u16,
+        max_nodes: usize,
+    ) -> Result<(FlutterVmSummary, Vec<FlutterWidgetNode>, String)> {
+        let dev = self.active_device(serial_override).await?;
+        let serial = dev.serial().to_string();
+        let (mut vm, forwarded_port) =
+            connect_via_adb(&self.adb, &serial, explicit_ws_uri).await?;
+        let res = vm.widget_tree(&self.policy, max_depth, max_nodes).await;
+        if let Some(port) = forwarded_port {
+            let _ = self.adb.remove_forward(&serial, port).await;
+        }
+        let (summary, nodes) = res?;
+        let formatted = format_widget_tree(&summary, &nodes);
+        Ok((summary, nodes, formatted))
+    }
+
+    /// Triggers Flutter `reloadSources` hot reload or `ext.flutter.reassemble` rebuild.
+    pub async fn flutter_reload(
+        &mut self,
+        serial_override: Option<&str>,
+        explicit_ws_uri: Option<&str>,
+        restart: bool,
+        force: bool,
+    ) -> Result<HotReloadReport> {
+        let dev = self.active_device(serial_override).await?;
+        if self.policy.read_only {
+            bail!("mutating action 'flutter_reload' blocked: papz-mobile is in read-only mode");
+        }
+        let serial = dev.serial().to_string();
+        let (mut vm, forwarded_port) =
+            connect_via_adb(&self.adb, &serial, explicit_ws_uri).await?;
+        let res = vm.reload(restart, force).await;
+        if let Some(port) = forwarded_port {
+            let _ = self.adb.remove_forward(&serial, port).await;
+        }
+        Ok(res?)
+    }
+
+    /// Records a hardware-encoded H.264 `.mp4` screen capture and saves it atomically to disk.
+    pub async fn record_video(
+        &mut self,
+        serial_override: Option<&str>,
+        duration_secs: u32,
+        bit_rate_bps: u32,
+        max_size: Option<&str>,
+        out_path: &Path,
+    ) -> Result<VideoCaptureOutcome> {
+        let dev = self.active_device(serial_override).await?;
+        let mp4 = dev
+            .record_screen_mp4(duration_secs, bit_rate_bps, max_size)
+            .await?;
+        save_output_bytes(out_path, &mp4)?;
+        Ok(VideoCaptureOutcome {
+            path: out_path.to_path_buf(),
+            bytes: mp4.len(),
+            duration_secs: duration_secs.clamp(1, 180),
+        })
+    }
+
+    /// Runs an automated mobile QA sweep across (light/dark) × font_scales, capturing settled
+    /// WebP screenshots and UI audit reports, then restores default light/1.0x settings.
+    pub async fn qa_matrix(
+        &mut self,
+        serial_override: Option<&str>,
+        out_dir: &Path,
+        font_scales: &[f32],
+    ) -> Result<Vec<QaMatrixEntry>> {
+        let dev = self.active_device(serial_override).await?;
+        if self.policy.read_only {
+            bail!("mutating action 'qa_matrix' blocked: papz-mobile is in read-only mode");
+        }
+        std::fs::create_dir_all(out_dir)?;
+
+        let mut entries = Vec::new();
+        for &dark in &[false, true] {
+            let _ = dev.set_dark_mode(dark).await;
+            for &scale in font_scales {
+                let _ = dev.set_font_scale(scale).await;
+                tokio::time::sleep(Duration::from_millis(450)).await;
+
+                let theme = if dark { "dark" } else { "light" };
+                let scale_slug = format!("{scale:.2}").replace('.', "_");
+                let shot_path = out_dir.join(format!("{theme}_scale_{scale_slug}.webp"));
+                let img = self
+                    .screenshot(None, Some("webp"), None, None, true, Some(&shot_path))
+                    .await?;
+                let report = self.audit(None).await?;
+                entries.push(QaMatrixEntry {
+                    theme: theme.to_string(),
+                    font_scale: scale,
+                    screenshot_path: shot_path,
+                    width: img.width,
+                    height: img.height,
+                    errors: report.errors,
+                    warnings: report.warnings,
+                });
+            }
+        }
+
+        // Restore neutral display defaults so the dev phone isn't left in huge font / inverted theme.
+        let _ = dev.set_font_scale(1.0).await;
+        let _ = dev.set_dark_mode(false).await;
+        Ok(entries)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebviewForwardInfo {
+    pub serial: String,
+    pub socket: String,
+    pub local_port: u16,
+    pub cdp_http_url: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VideoCaptureOutcome {
+    pub path: PathBuf,
+    pub bytes: usize,
+    pub duration_secs: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QaMatrixEntry {
+    pub theme: String,
+    pub font_scale: f32,
+    pub screenshot_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub errors: usize,
+    pub warnings: usize,
 }
 
 #[derive(Debug, Clone)]

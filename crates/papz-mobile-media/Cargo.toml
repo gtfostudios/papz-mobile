@@ -1,0 +1,23 @@
+[package]
+name = "papz-mobile-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "LMI1 live watch & takeover server, secret-redacted .lmirec audit recordings (lemmein-proto/lemmein-record), and mobile screen streaming"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+gtfo-sec.workspace = true
+lemmein-proto.workspace = true
+lemmein-record.workspace = true
+papz-mobile-adb.workspace = true
+papz-mobile-core.workspace = true
+papz-mobile-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
