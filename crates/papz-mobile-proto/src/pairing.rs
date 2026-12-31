@@ -30,13 +30,20 @@ pub enum PairingError {
 }
 
 /// Persisted record of a paired mobile companion device (`paired_devices.toml`, `0600`).
-/// Never stores plaintext bearer tokens at rest — only SHA-256 hex hashes.
+/// Server-mode (`pair-host`) stores only SHA-256 hashes; client-mode (`pair-app`, Host -> Phone)
+/// stores the phone-issued outbound bearer token in the `0600` file (redacted from CLI output).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedDeviceRecord {
     pub device_id: String,
     pub device_name: String,
     pub platform: String,
     pub token_sha256: String,
+    /// Outbound bearer token issued by the phone Companion App (`:8466`) for Host -> Phone queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_token: Option<String>,
+    /// Phone Companion App TCP port (defaults to 8466).
+    #[serde(default = "default_companion_port")]
+    pub companion_port: u16,
     #[serde(default)]
     pub pinned_cert_sha256: String,
     #[serde(default)]
@@ -49,6 +56,20 @@ pub struct PairedDeviceRecord {
     pub adb_pair_port: Option<u16>,
     pub paired_at_unix: u64,
     pub last_seen_unix: u64,
+}
+
+fn default_companion_port() -> u16 {
+    crate::discover::COMPANION_DEFAULT_PORT
+}
+
+impl PairedDeviceRecord {
+    /// Returns a copy with any secret outbound bearer token scrubbed for JSON/CLI display.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.client_token = None;
+        copy
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -365,6 +386,8 @@ async fn redeem_handler(
         device_name: req.device_name.trim().to_string(),
         platform: req.platform.trim().to_string(),
         token_sha256: sha256_hex(device_token.as_bytes()),
+        client_token: None,
+        companion_port: crate::discover::COMPANION_DEFAULT_PORT,
         pinned_cert_sha256: req.pinned_cert_sha256.trim().to_string(),
         last_ip: peer.ip().to_string(),
         allowed_cidrs: if req.allowed_cidrs.is_empty() {
@@ -516,6 +539,8 @@ mod tests {
             device_name: "Pixel 8a".to_string(),
             platform: "android".to_string(),
             token_sha256: sha256_hex(secret.as_bytes()),
+            client_token: None,
+            companion_port: crate::discover::COMPANION_DEFAULT_PORT,
             pinned_cert_sha256: String::new(),
             last_ip: "192.168.1.50".to_string(),
             allowed_cidrs: vec!["192.168.1.0/24".to_string()],

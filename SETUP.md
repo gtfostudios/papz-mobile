@@ -71,7 +71,38 @@ Giving your dev phone a fixed LAN IP (e.g. `192.168.1.50` / `dev-phone.lan`) pre
 
 ---
 
-## 4. Connect Over Wireless ADB (Android 11+)
+## 4. Recommended: Pair Using the Android Companion App (`Host → Phone :8466`)
+
+The easiest way to use `papz-mobile` across macOS, Linux, Windows, and WSL2 (with **zero PC firewall rules or port-forwarding**) is installing the **Papz Mobile Companion App** (`android/` or Google Play once published):
+
+1. **Install & open Papz Mobile on the phone** (`com.gtfostudios.papzmobile`):
+   ```bash
+   # Build from source (requires JDK 21 + Android SDK 35)
+   cd android && ./gradlew :app:assembleDebug
+   papz-mobile install android/app/build/outputs/apk/debug/app-debug.apk --grant-permissions
+   ```
+2. **Tap "Generate 6-Digit Pairing Code"** in the app (valid for 120 seconds, one-time use).
+3. **Run the command shown on your phone:**
+   ```bash
+   papz-mobile pair-app 482910 --host 192.168.1.50
+   # Or auto-discover on flat LAN (macOS/Linux/native Windows):
+   papz-mobile pair-app 482910
+   ```
+4. **Automatic Wireless ADB reconnect after reboots / Wi-Fi toggles:**
+   - The app discovers the phone's own randomized Wireless ADB port via `NsdManager` and returns it only to authenticated paired hosts.
+   - Reconnect anytime in `<50 ms` without reading or typing ports:
+     ```bash
+     papz-mobile companion-status --connect --ai
+     # Or:
+     papz-mobile discover --connect --ai
+     ```
+5. **Security controls right on the phone:**
+   - **Allowed IPs / CIDRs:** Edit in-app (defaults strictly to `127.0.0.1/32` + your Wi-Fi `/24`; enforced before HTTP parsing).
+   - **Kill Switch (`Pause`):** Tap **Kill Switch** in the app or persistent notification to immediately block all host status queries (`HTTP 423 Locked`).
+
+---
+
+## 5. One-Time Wireless ADB Pairing (Android 11+)
 
 Android Wireless Debugging uses **two different ports**:
 1. A **temporary pairing port** (only used once, inside the pairing popup).

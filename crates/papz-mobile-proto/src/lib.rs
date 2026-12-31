@@ -2,9 +2,14 @@
 //! Wireless ADB port probe) and mutual-auth companion pairing protocol (`pair-host` + reverse WS).
 #![forbid(unsafe_code)]
 
+pub mod companion;
 pub mod discover;
 pub mod pairing;
 
+pub use companion::{
+    fetch_companion_hello, fetch_companion_status, pair_with_companion, resolve_companion_addr,
+    CompanionError, CompanionHelloInfo, CompanionPairResult, CompanionStatusInfo,
+};
 pub use discover::{
     discover_devices, probe_single_host_adb_ports, DiscoverOptions, DiscoverReport,
     DiscoveredEndpoint, DiscoverySource, COMPANION_DEFAULT_PORT,

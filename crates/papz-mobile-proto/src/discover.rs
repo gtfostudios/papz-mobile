@@ -63,6 +63,8 @@ pub struct DiscoveredEndpoint {
     pub adb_connect_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adb_pair_port: Option<u16>,
+    #[serde(default)]
+    pub pairing_open: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +91,8 @@ pub struct DiscoverOptions {
     pub skip_stickybeak: bool,
     /// Companion App TCP port to check in Tier 2 (defaults to `8466`).
     pub companion_port: u16,
+    /// Optional known LAN IPs (e.g. previously paired phones) to include in Tier 2 fixed-port check.
+    pub known_ips: Vec<String>,
 }
 
 impl Default for DiscoverOptions {
@@ -101,6 +105,7 @@ impl Default for DiscoverOptions {
             skip_mdns: false,
             skip_stickybeak: false,
             companion_port: COMPANION_DEFAULT_PORT,
+            known_ips: Vec::new(),
         }
     }
 }
@@ -157,6 +162,7 @@ pub async fn discover_devices(
                     platform: "android".to_string(),
                     adb_connect_port: Some(port),
                     adb_pair_port: None,
+                    pairing_open: false,
                 });
         }
     }
@@ -242,6 +248,15 @@ async fn collect_tier2_ips(
     stickybeak_used: &mut bool,
 ) -> Result<Vec<Ipv4Addr>, String> {
     let mut ips = BTreeSet::new();
+
+    // Include known previously-paired LAN IPs first (instant across WSL2 NAT / multi-subnet setups).
+    for raw in &opts.known_ips {
+        if let Ok(ip) = raw.trim().parse::<Ipv4Addr>() {
+            if ip.is_loopback() || allowed_cidrs.contains(IpAddr::V4(ip)) {
+                ips.insert(ip);
+            }
+        }
+    }
 
     // Optional `stickybeak --json` fast LAN host inventory (reuses GTFO's ARP + mDNS scanner).
     if !opts.skip_stickybeak && opts.subnet.is_none() {
@@ -341,6 +356,7 @@ async fn sweep_fixed_ports(ips: &[Ipv4Addr], companion_port: u16) -> Vec<Discove
                             platform: "android".to_string(),
                             adb_connect_port: None,
                             adb_pair_port: None,
+                            pairing_open: false,
                         });
                     }
                 } else {
@@ -353,6 +369,7 @@ async fn sweep_fixed_ports(ips: &[Ipv4Addr], companion_port: u16) -> Vec<Discove
                         platform: "android".to_string(),
                         adb_connect_port: Some(port),
                         adb_pair_port: None,
+                        pairing_open: false,
                     });
                 }
             }));
@@ -378,6 +395,8 @@ struct CompanionHello {
     adb_connect_port: Option<u16>,
     #[serde(default)]
     adb_pair_port: Option<u16>,
+    #[serde(default)]
+    pairing_open: bool,
 }
 
 async fn probe_companion_hello(
@@ -419,6 +438,7 @@ async fn probe_companion_hello(
         },
         adb_connect_port: hello.adb_connect_port,
         adb_pair_port: hello.adb_pair_port,
+        pairing_open: hello.pairing_open,
     })
 }
 
@@ -604,6 +624,7 @@ fn parse_mdns_response(pkt: &[u8], fallback_ip: Ipv4Addr) -> Vec<DiscoveredEndpo
             } else {
                 None
             },
+            pairing_open: false,
         });
     }
     out

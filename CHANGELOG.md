@@ -3,6 +3,22 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows GTFO SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation approval).
 
+## [0.1.2] - 2026-12-31 (Alpha)
+
+### Added
+- **Play-Store-safe Android Jetpack Compose Companion App (`android/`, `com.gtfostudios.papzmobile`, `versionCode = 1`):**
+  - Zero restricted Play Store permissions (no `BIND_ACCESSIBILITY_SERVICE`, no `QUERY_ALL_PACKAGES`), 100% self-contained Jetpack Compose + Material 3 build with no private dependencies.
+  - **Hardware-backed AndroidKeyStore (`StrongBox` preferred, TEE fallback) AES-256-GCM vault** storing only SHA-256 hashes of paired host tokens.
+  - **Pre-handshake Allowed IPs / CIDRs socket firewall** enforced at `ServerSocket.accept()` before reading HTTP bytes, defaulting to `127.0.0.1/32` + local Wi-Fi `/24`, with a red warning confirmation dialog before permitting non-RFC1918 ranges and 1-tap allowlist for blocked peers.
+  - **On-device `NsdManager` Wireless ADB beacon**: advertises `_papz-mobile._tcp` on port `8466` and discovers this phone's own live randomized Wireless ADB port (`_adb-tls-connect._tcp`) so hosts reconnect automatically across reboots and WSL2 NAT without typing random ports.
+  - **Persistent Foreground Service (`connectedDevice`) & 1-tap Kill Switch**: `[Pause]`/`[Resume]` and `[Disconnect]` controls in both app and notification; paused state immediately enforces `HTTP 423 Locked` and hides ADB ports.
+- **Host → Phone (`:8466`) public-ready pairing & status CLI (`crates/papz-mobile-proto/src/companion.rs`):**
+  - `papz-mobile pair-app <code> [--host <ip>] [--subnet <cidr>]`: works natively across WSL2 NAT, macOS, Windows, Linux, and Docker with zero PC firewall or port-forwarding setup; auto-connects Wireless ADB using the phone's reported `NsdManager` port.
+  - `papz-mobile companion-status [--device <id|name|ip>] [--connect]`: authenticated `GET /api/status` check with automatic Wireless ADB reconnect.
+  - Upgraded `papz-mobile discover --connect` to probe paired devices' `last_ip` first and enrich authenticated `/api/status` ADB ports (sub-50 ms reconnect even inside WSL2 NAT), while keeping unauthenticated `/hello` zero-leak.
+  - Scrubbed outbound `client_token` from `paired-devices --json` output while keeping `paired_devices.toml` `0600`.
+- Updated [TODO.md](TODO.md) and [SETUP.md](SETUP.md) for the Companion App flow and strict `0.1.x` alpha discipline.
+
 ## [0.1.1] - 2026-12-31 (Alpha)
 
 ### Added

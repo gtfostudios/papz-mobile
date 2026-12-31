@@ -13,8 +13,9 @@ use mcp::{run_stdio_server, McpMode};
 use papz_mobile_core::{MobileConfig, SwipeDirection};
 use papz_mobile_media::{inspect_lmirec, run_watch_server, WatchOptions};
 use papz_mobile_proto::{
-    default_paired_store_path, discover_devices, run_pair_host_server, DiscoverOptions,
-    PairHostOptions, PairedDeviceStore, COMPANION_DEFAULT_PORT,
+    default_paired_store_path, discover_devices, fetch_companion_status, pair_with_companion,
+    run_pair_host_server, DiscoverOptions, PairHostOptions, PairedDeviceStore,
+    COMPANION_DEFAULT_PORT,
 };
 use serde_json::json;
 use session::MobileSession;
@@ -99,10 +100,36 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
-    /// Start LAN-locked host pairing server (6-digit code + QR URI + companion reverse WebSocket)
+    /// Pair with the Android Companion App (Host -> Phone :8466, works across WSL2 NAT & firewalls)
+    PairApp {
+        /// 6-digit pairing code displayed in the Papz Mobile Android app
+        code: String,
+        /// Optional phone LAN IP or hostname (auto-discovered via mDNS/:8466 sweep if omitted)
+        #[arg(long)]
+        host: Option<String>,
+        /// Phone Companion App TCP port (default 8466)
+        #[arg(long, default_value_t = COMPANION_DEFAULT_PORT)]
+        port: u16,
+        /// Optional IPv4 /24 subnet to sweep when --host is omitted (useful in WSL2 NAT)
+        #[arg(long)]
+        subnet: Option<String>,
+        /// Skip automatic `adb connect` when the phone reports its Wireless ADB port
+        #[arg(long)]
+        no_connect: bool,
+    },
+    /// Query paired Companion App(s) via :8466/api/status and optionally auto-connect Wireless ADB
+    CompanionStatus {
+        /// Optional device_id, name, or IP filter (queries all Host->Phone paired devices if omitted)
+        #[arg(long)]
+        device: Option<String>,
+        /// Automatically run `adb connect` using each phone's live NsdManager Wireless ADB port
+        #[arg(long)]
+        connect: bool,
+    },
+    /// Start LAN-locked host pairing server (Reverse/Relay mode: Phone -> Host :8465)
     PairHost {
-        /// Listen bind address (default 0.0.0.0:8466)
-        #[arg(long, default_value = "0.0.0.0:8466")]
+        /// Listen bind address (default 0.0.0.0:8465)
+        #[arg(long, default_value = "0.0.0.0:8465")]
         bind: String,
         /// Explicit LAN IP to advertise in the pairing URI (auto-detected if omitted)
         #[arg(long)]
@@ -987,6 +1014,13 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         } => {
             let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
                 .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let store = PairedDeviceStore::open(default_paired_store_path());
+            let paired_records = store.list().unwrap_or_default();
+            let known_ips: Vec<String> = paired_records
+                .iter()
+                .filter(|d| !d.last_ip.is_empty())
+                .map(|d| d.last_ip.clone())
+                .collect();
             let opts = DiscoverOptions {
                 subnet,
                 probe_adb_host: probe_adb,
@@ -995,10 +1029,36 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 skip_mdns,
                 skip_stickybeak,
                 companion_port: COMPANION_DEFAULT_PORT,
+                known_ips,
             };
-            let report = discover_devices(&opts, &sess.policy, &allowed)
+            let mut report = discover_devices(&opts, &sess.policy, &allowed)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
+
+            // Enrich discovered Companion App endpoints with authenticated `/api/status` ADB ports
+            // when the device is already paired (keeps unauthenticated `/hello` zero-leak).
+            for ep in &mut report.endpoints {
+                if ep.adb_connect_port.is_none()
+                    && matches!(
+                        ep.source,
+                        papz_mobile_proto::DiscoverySource::CompanionPort
+                            | papz_mobile_proto::DiscoverySource::MdnsCompanion
+                    )
+                {
+                    if let Some(rec) = paired_records
+                        .iter()
+                        .find(|r| r.client_token.is_some() && r.last_ip == ep.ip)
+                    {
+                        if let Ok(st) = fetch_companion_status(rec, &allowed, &store).await {
+                            ep.adb_connect_port = st.adb_connect_port;
+                            ep.adb_pair_port = st.adb_pair_port;
+                            if !st.device_name.is_empty() {
+                                ep.device_name = st.device_name;
+                            }
+                        }
+                    }
+                }
+            }
             let mut auto_connected = Vec::new();
             if connect {
                 for ep in &report.endpoints {
@@ -1077,6 +1137,228 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 }
             }
         }
+        Commands::PairApp {
+            code,
+            host,
+            port,
+            subnet,
+            no_connect,
+        } => {
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let store = PairedDeviceStore::open(default_paired_store_path());
+
+            // 1. Resolve target phone IP explicitly or via auto-discovery (`:8466`).
+            let target_host = if let Some(h) = host {
+                h
+            } else {
+                let opts = DiscoverOptions {
+                    subnet,
+                    probe_adb_host: None,
+                    skip_mdns: false,
+                    skip_stickybeak: false,
+                    companion_port: port,
+                    known_ips: store
+                        .list()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| d.last_ip)
+                        .collect(),
+                    ..DiscoverOptions::default()
+                };
+                let report = discover_devices(&opts, &sess.policy, &allowed)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let found = report
+                    .endpoints
+                    .iter()
+                    .find(|ep| ep.pairing_open)
+                    .or_else(|| {
+                        report.endpoints.iter().find(|ep| {
+                            matches!(
+                                ep.source,
+                                papz_mobile_proto::DiscoverySource::CompanionPort
+                                    | papz_mobile_proto::DiscoverySource::MdnsCompanion
+                            )
+                        })
+                    });
+                match found {
+                    Some(ep) => ep.ip.clone(),
+                    None => bail!(
+                        "no Papz Mobile Companion App found on port {port}; pass --host <phone-ip> (or --subnet <cidr> inside WSL2 NAT)"
+                    ),
+                }
+            };
+
+            // 2. Redeem 6-digit pairing code directly against the phone (`Host -> Phone :8466`).
+            let host_name = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("USER"))
+                .unwrap_or_else(|_| "papz-host".to_string());
+            let (rec, res) =
+                pair_with_companion(&target_host, port, &code, &host_name, &allowed, &store)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?;
+
+            // 3. Best-effort Wireless ADB connect if phone's NsdManager reported a live port.
+            let mut adb_status = None;
+            if !no_connect {
+                if let Some(adb_port) = res.adb_connect_port {
+                    let target = format!("{}:{}", rec.last_ip, adb_port);
+                    adb_status = Some(match sess.connect_wireless(&target).await {
+                        Ok(msg) => format!("{target} ({msg})"),
+                        Err(e) => format!("{target} (adb connect skipped: {e})"),
+                    });
+                }
+            }
+
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "device": rec.redacted(),
+                        "adb_connect_port": res.adb_connect_port,
+                        "adb_pair_port": res.adb_pair_port,
+                        "adb_status": adb_status
+                    }))?
+                ),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=pair-app ok=true id={} name={} ip={} adb_port={} adb={}",
+                    rec.device_id,
+                    sanitize_field(&rec.device_name),
+                    rec.last_ip,
+                    res.adb_connect_port
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    sanitize_field(adb_status.as_deref().unwrap_or("-"))
+                ),
+                OutputMode::Human => {
+                    println!(
+                        "Paired with {} ({}) at {}:{}",
+                        rec.device_name, rec.device_id, rec.last_ip, port
+                    );
+                    if let Some(p) = res.adb_connect_port {
+                        println!("  Wireless ADB port (NsdManager): {p}");
+                    }
+                    if let Some(st) = &adb_status {
+                        println!("  ADB auto-connect: {st}");
+                    }
+                    println!("  Saved to: {}", store.path().display());
+                }
+            }
+        }
+        Commands::CompanionStatus { device, connect } => {
+            let allowed = CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
+            let store = PairedDeviceStore::open(default_paired_store_path());
+            let mut records: Vec<_> = store
+                .list()?
+                .into_iter()
+                .filter(|r| r.client_token.is_some())
+                .collect();
+            if let Some(filter) = device.as_deref() {
+                records.retain(|r| {
+                    r.device_id == filter
+                        || r.last_ip == filter
+                        || r.device_name.eq_ignore_ascii_case(filter)
+                });
+            }
+            if records.is_empty() {
+                bail!("no paired Companion App devices found (run `papz-mobile pair-app <code> --host <ip>`)");
+            }
+            let mut statuses = Vec::new();
+            let mut auto_connected = Vec::new();
+            for rec in &records {
+                match fetch_companion_status(rec, &allowed, &store).await {
+                    Ok(st) => {
+                        if connect {
+                            if let Some(adb_port) = st.adb_connect_port {
+                                let target = format!("{}:{}", rec.last_ip, adb_port);
+                                if let Ok(msg) = sess.connect_wireless(&target).await {
+                                    auto_connected.push(format!("{target} ({msg})"));
+                                }
+                            }
+                        }
+                        statuses.push(json!({
+                            "ok": true,
+                            "status": st
+                        }));
+                    }
+                    Err(e) => {
+                        statuses.push(json!({
+                            "ok": false,
+                            "device_id": rec.device_id,
+                            "device_name": rec.device_name,
+                            "ip": rec.last_ip,
+                            "error": e.to_string()
+                        }));
+                    }
+                }
+            }
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "devices": statuses,
+                        "auto_connected": auto_connected
+                    }))?
+                ),
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=companion-status queried={} connected={}",
+                        statuses.len(),
+                        auto_connected.len()
+                    );
+                    println!("#status[{}/{}]\tid\tname\tok\tpaused\tadb_port\tdetail", statuses.len(), statuses.len());
+                    for entry in &statuses {
+                        if entry.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            let st = &entry["status"];
+                            println!(
+                                "{}\t{}\ttrue\t{}\t{}\tok",
+                                st["device_id"].as_str().unwrap_or("-"),
+                                sanitize_field(st["device_name"].as_str().unwrap_or("-")),
+                                st["paused"].as_bool().unwrap_or(false),
+                                st["adb_connect_port"]
+                                    .as_u64()
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|| "-".to_string())
+                            );
+                        } else {
+                            println!(
+                                "{}\t{}\tfalse\t-\t-\t{}",
+                                entry["device_id"].as_str().unwrap_or("-"),
+                                sanitize_field(entry["device_name"].as_str().unwrap_or("-")),
+                                sanitize_field(entry["error"].as_str().unwrap_or("error"))
+                            );
+                        }
+                    }
+                }
+                OutputMode::Human => {
+                    for entry in &statuses {
+                        if entry.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            let st = &entry["status"];
+                            println!(
+                                "  {} ({})  ip={}  paused={}  adb_port={:?}",
+                                st["device_name"].as_str().unwrap_or("-"),
+                                st["device_id"].as_str().unwrap_or("-"),
+                                st["wifi_ip"].as_str().unwrap_or("-"),
+                                st["paused"].as_bool().unwrap_or(false),
+                                st["adb_connect_port"].as_u64()
+                            );
+                        } else {
+                            println!(
+                                "  {} ({})  ERROR: {}",
+                                entry["device_name"].as_str().unwrap_or("-"),
+                                entry["device_id"].as_str().unwrap_or("-"),
+                                entry["error"].as_str().unwrap_or("error")
+                            );
+                        }
+                    }
+                    for c in &auto_connected {
+                        println!("  auto-connected: {c}");
+                    }
+                }
+            }
+        }
         Commands::PairHost {
             bind,
             advertise_ip,
@@ -1131,8 +1413,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 return Ok(());
             }
             let devices = store.list()?;
+            let redacted_devices: Vec<_> = devices.iter().map(|d| d.redacted()).collect();
             match mode {
-                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&devices)?),
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&redacted_devices)?),
                 OutputMode::Ai => {
                     let total = devices.len();
                     let shown = total.min(top.max(1));

@@ -21,7 +21,17 @@
 - [x] WebView CDP bridge helper (`webview-forward` / `mobile_webview_forward` for `papz` CDP handoff)
 - [x] `papz-mobile-media`: Live browser watch & human takeover server (`papz-mobile watch`), `lemmein-proto` `LMI1` frame encoding, and secret-redacted `lemmein-record` `.lmirec` recordings + `replay-info`
 
-## Phase 3 — Fast On-Device `app_process` Helper & Upstream `lemmein` Agent (`v0.3.0`)
+## Phase 3 — LAN Auto-Discovery, Pairing Protocol & Android Companion App (`v0.1.1` – `v0.1.2`) — Complete
+- [x] `papz-mobile-proto`: 3-tier LAN/port discovery (mDNS + fixed-port `8466`/`5555` + `stickybeak` + paced `--probe-adb`)
+- [x] Host-to-Phone (`Host -> Phone:8466`) public-ready pairing flow (`pair-app`, `companion-status`) plus optional Reverse/Relay mode (`pair-host` `:8465`)
+- [x] Play-Store-safe Android Jetpack Compose Companion App (`android/`, `com.gtfostudios.papzmobile`):
+  - Hardware-backed AndroidKeyStore (StrongBox/TEE) AES-256-GCM token vault
+  - Pre-handshake Allowed IP/CIDR socket firewall with explicit public-IP warning dialog
+  - Persistent Foreground Service (`connectedDevice`) + 1-tap `[Pause]`/`[Disconnect]` Kill Switch (`HTTP 423 Locked`)
+  - On-device `NsdManager` `_papz-mobile._tcp` advertiser & self-filtered Wireless ADB port beacon
+
+## Phase 4 — Transport Hardening, Fast `app_process` Helper & `lemmein` Uplink (`v0.1.3` – `v0.1.4`)
+- [ ] Pinned mutual-TLS (`gtfo-net::mtls`) upgrade on companion transport + QR scanner/display polish
 - [ ] Tiny (~100 KB) `app_process` Kotlin/Java DEX helper pushed to `/data/local/tmp` (`shell` UID, zero APK install):
   - `<40 ms` frame capture + H.264/dirty-tile stream
   - Direct `UiAutomation` tree (immune to `uiautomator dump` animation idle stalls)
@@ -29,7 +39,7 @@
 - [ ] Upstream `lemmein` gateway WebSocket uplink (register Android phone directly as a remote agent inside `lemmein`'s `/ws/watch` dashboard)
 - [ ] Optional `dinkydb` run history & visual-regression baseline store
 
-## Phase 4 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.4.0`)
+## Phase 5 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
 - [ ] `papz-mobile-ios`: iOS Simulator (`xcrun simctl` / `IDB`) + physical iPhone/iPad (`usbmuxd` / `CoreDevice` / `WebDriverAgent`) behind the shared `UiSnapshot` / `DeviceInfo` contract
-- [ ] Fleet device pool integration via `~/.config/gtfo/fleet.toml` (AmericanPi USB + Desktop WSL2 Emulators/Waydroid)
+- [ ] Fleet device pool integration via `~/.config/gtfo/fleet.toml` (USB hubs + Wireless dev phones + Emulators)
 - [ ] `lemmein-mate` mobile target adapter
