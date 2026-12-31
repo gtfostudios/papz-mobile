@@ -846,7 +846,8 @@ async fn dispatch_tool(
         }
         "mobile_paired_devices" => {
             let store = PairedDeviceStore::open(default_paired_store_path());
-            let devices = store.list()?;
+            // Redact client_token before returning paired records to the LLM context.
+            let devices: Vec<_> = store.list()?.into_iter().map(|d| d.redacted()).collect();
             Ok(vec![text_block(serde_json::to_string_pretty(&devices)?)])
         }
         other => Err(anyhow!("unknown MCP tool: {other}")),

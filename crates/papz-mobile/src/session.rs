@@ -614,6 +614,12 @@ impl MobileSession {
         level: Option<&str>,
     ) -> Result<String> {
         let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("logcat", &dev).await?;
+        if let Some(pkg) = package {
+            self.policy
+                .check_scoped_action("logcat", LeaseScope::ReadOnly, Some(pkg))
+                .map_err(|e| anyhow!("{e}"))?;
+        }
         let raw = dev.logcat(lines, package, level).await?;
         Ok(self.policy.sanitize_untrusted(&raw))
     }
@@ -680,8 +686,8 @@ impl MobileSession {
         font_scale: Option<f32>,
     ) -> Result<Vec<String>> {
         let dev = self.active_device(serial_override).await?;
-        if (dark_mode.is_some() || font_scale.is_some()) && self.policy.read_only {
-            bail!("mutating action 'display' blocked: papz-mobile is in read-only mode");
+        if dark_mode.is_some() || font_scale.is_some() {
+            self.enforce_mutation_policy("display", &dev).await?;
         }
         let mut applied = Vec::new();
         if let Some(dark) = dark_mode {
@@ -697,6 +703,7 @@ impl MobileSession {
 
     pub async fn list_webview_sockets(&mut self, serial_override: Option<&str>) -> Result<Vec<String>> {
         let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("webviews", &dev).await?;
         Ok(dev.list_webview_sockets().await?)
     }
 
@@ -709,6 +716,9 @@ impl MobileSession {
         local_port: u16,
     ) -> Result<WebviewForwardInfo> {
         let dev = self.active_device(serial_override).await?;
+        // CDP exposes DOM/JS evaluation, so enforce mutation policy & package fence.
+        self.enforce_mutation_policy("webview_forward", &dev)
+            .await?;
         let serial = dev.serial().to_string();
         let socket = if let Some(s) = socket_override {
             s.trim_start_matches("localabstract:").to_string()
@@ -737,6 +747,7 @@ impl MobileSession {
         max_nodes: usize,
     ) -> Result<(FlutterVmSummary, Vec<FlutterWidgetNode>, String)> {
         let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("flutter_tree", &dev).await?;
         let serial = dev.serial().to_string();
         let (mut vm, forwarded_port) =
             connect_via_adb(&self.adb, &serial, explicit_ws_uri).await?;
@@ -758,9 +769,7 @@ impl MobileSession {
         force: bool,
     ) -> Result<HotReloadReport> {
         let dev = self.active_device(serial_override).await?;
-        if self.policy.read_only {
-            bail!("mutating action 'flutter_reload' blocked: papz-mobile is in read-only mode");
-        }
+        self.enforce_mutation_policy("flutter_reload", &dev).await?;
         let serial = dev.serial().to_string();
         let (mut vm, forwarded_port) =
             connect_via_adb(&self.adb, &serial, explicit_ws_uri).await?;
@@ -781,6 +790,7 @@ impl MobileSession {
         out_path: &Path,
     ) -> Result<VideoCaptureOutcome> {
         let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("record_video", &dev).await?;
         let mp4 = dev
             .record_screen_mp4(duration_secs, bit_rate_bps, max_size)
             .await?;
@@ -801,9 +811,7 @@ impl MobileSession {
         font_scales: &[f32],
     ) -> Result<Vec<QaMatrixEntry>> {
         let dev = self.active_device(serial_override).await?;
-        if self.policy.read_only {
-            bail!("mutating action 'qa_matrix' blocked: papz-mobile is in read-only mode");
-        }
+        self.enforce_mutation_policy("qa_matrix", &dev).await?;
         std::fs::create_dir_all(out_dir)?;
 
         let mut entries = Vec::new();
