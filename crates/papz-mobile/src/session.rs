@@ -222,7 +222,33 @@ impl MobileSession {
             .map_err(|e| anyhow!("{e}"))
     }
 
-    /// Captures a semantic UI snapshot (parsed via `yabby-xml`) and returns `(snapshot, formatted)`.
+    /// Enforces ReadOnly Session Lease & App-Package Fence before capturing screenshots or UI trees
+    /// (prevents capturing personal/banking/email apps when a self-signed lease is scoped to one app).
+    async fn enforce_read_policy(&mut self, action: &str, dev: &AndroidDevice) -> Result<()> {
+        let lease_has_pkgs = self
+            .policy
+            .active_lease
+            .as_ref()
+            .map(|l| !l.claims.allowed_packages.is_empty())
+            .unwrap_or(false);
+        if !self.policy.require_lease && !lease_has_pkgs {
+            return Ok(());
+        }
+        let fg = if lease_has_pkgs {
+            dev.foreground_app()
+                .await
+                .ok()
+                .flatten()
+                .map(|(pkg, _)| pkg)
+        } else {
+            None
+        };
+        self.policy
+            .check_scoped_action(action, LeaseScope::ReadOnly, fg.as_deref())
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Captures a semantic UI snapshot (parsed via `roxmltree`) and returns `(snapshot, formatted)`.
     pub async fn snapshot(
         &mut self,
         serial_override: Option<&str>,
@@ -231,6 +257,7 @@ impl MobileSession {
         max_chars: Option<usize>,
     ) -> Result<(UiSnapshot, String)> {
         let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("snapshot", &dev).await?;
         let (sw, sh) = dev.screen_size().await.unwrap_or((0, 0));
         let xml = dev.dump_ui_xml().await?;
         let snap = parse_android_ui_xml(
@@ -365,6 +392,7 @@ impl MobileSession {
         wait_settle: bool,
     ) -> Result<Vec<u8>> {
         let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("screenshot", &dev).await?;
         if !wait_settle {
             return dev.screencap_png().await.context("screencap failed");
         }
@@ -410,6 +438,7 @@ impl MobileSession {
         // (~25 KB over Wireless ADB vs ~2 MB raw PNG).
         let encoded = if !wait_settle && !fmt.eq_ignore_ascii_case("png") {
             let dev = self.active_device(serial_override).await?;
+            self.enforce_read_policy("screenshot", &dev).await?;
             let _ = dev.ensure_helper().await;
             if let Ok((w, h, webp)) = dev.helper_screencap_webp(max_dim, qual).await {
                 wrap_preencoded_webp(w, h, webp)

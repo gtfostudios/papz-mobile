@@ -58,6 +58,8 @@ data class VaultData(
     val requireLease: Boolean = false,
     val webhookUrl: String = "",
     val customUpdateFeedUrl: String = "",
+    val notifyUpdates: Boolean = true,
+    val wifiPreDownloadUpdates: Boolean = false,
     val allowedCidrs: List<String>,
     val pairedHosts: List<PairedHostRecord>,
     val trustedApprovers: List<TrustedApproverRecord> = emptyList(),
@@ -98,6 +100,8 @@ class KeystoreVault(context: Context) {
             val requireLease = json.optBoolean("require_lease", false)
             val webhookUrl = json.optString("webhook_url", "")
             val customUpdateFeedUrl = json.optString("custom_update_feed_url", "")
+            val notifyUpdates = json.optBoolean("notify_updates", true)
+            val wifiPreDownloadUpdates = json.optBoolean("wifi_predownload_updates", false)
 
             val cidrsArr = json.optJSONArray("allowed_cidrs") ?: JSONArray()
             val cidrs = buildList {
@@ -170,6 +174,8 @@ class KeystoreVault(context: Context) {
                 requireLease = requireLease,
                 webhookUrl = webhookUrl,
                 customUpdateFeedUrl = customUpdateFeedUrl,
+                notifyUpdates = notifyUpdates,
+                wifiPreDownloadUpdates = wifiPreDownloadUpdates,
                 allowedCidrs = cidrs,
                 pairedHosts = hosts,
                 trustedApprovers = approvers,
@@ -198,6 +204,8 @@ class KeystoreVault(context: Context) {
             put("require_lease", data.requireLease)
             put("webhook_url", data.webhookUrl)
             put("custom_update_feed_url", data.customUpdateFeedUrl)
+            put("notify_updates", data.notifyUpdates)
+            put("wifi_predownload_updates", data.wifiPreDownloadUpdates)
             put("allowed_cidrs", JSONArray(data.allowedCidrs))
 
             val hostsJson = JSONArray()

@@ -2,6 +2,7 @@ package com.gtfostudios.papzmobile.net
 
 import android.os.Build
 import com.gtfostudios.papzmobile.BuildConfig
+import com.gtfostudios.papzmobile.security.AppMode
 import com.gtfostudios.papzmobile.security.ApproverCrypto
 import com.gtfostudios.papzmobile.security.CidrFirewall
 import com.gtfostudios.papzmobile.security.KeystoreVault
@@ -184,7 +185,8 @@ class CompanionServer(
         }
 
         val refreshed = CompanionState.snapshot()
-        val discloseAdb = !refreshed.requireLease || refreshed.hasValidActiveLease()
+        val effectiveRequireLease = refreshed.requireLease || refreshed.appMode == AppMode.CONTROLLER
+        val discloseAdb = !effectiveRequireLease || refreshed.hasValidActiveLease()
         val resp = JSONObject().apply {
             put("device_id", refreshed.deviceId)
             put("device_name", deviceDisplayName())
@@ -195,7 +197,7 @@ class CompanionServer(
             put("adb_pair_port", if (discloseAdb) refreshed.adbPairPort ?: JSONObject.NULL else JSONObject.NULL)
             put("allowed_cidrs", JSONArray(refreshed.allowedCidrs))
             put("paused", refreshed.paused)
-            put("require_lease", refreshed.requireLease)
+            put("require_lease", effectiveRequireLease)
             put("trusted_approvers", approversToJson(refreshed.trustedApprovers))
         }
         writeJson(output, 201, "Created", resp)
@@ -221,7 +223,8 @@ class CompanionServer(
         CompanionState.recordPeerSeen(peerIp)
         val now = System.currentTimeMillis() / 1000L
         val validLeases = st.activeLeases.filter { it.expiresAtUnix > now }
-        val discloseAdb = !st.requireLease || validLeases.isNotEmpty()
+        val effectiveRequireLease = st.requireLease || st.appMode == AppMode.CONTROLLER
+        val discloseAdb = !effectiveRequireLease || validLeases.isNotEmpty()
         val pendingCount = st.pendingRequests.count { it.status == "pending" && it.expiresAtUnix > now }
 
         val resp = JSONObject().apply {
@@ -231,7 +234,8 @@ class CompanionServer(
             put("version", BuildConfig.VERSION_NAME)
             put("host_id", host.hostId)
             put("paused", false)
-            put("require_lease", st.requireLease)
+            put("require_lease", effectiveRequireLease)
+            put("self_test_active", st.localTestActive)
             put("adb_connect_port", if (discloseAdb) st.adbConnectPort ?: JSONObject.NULL else JSONObject.NULL)
             put("adb_pair_port", if (discloseAdb) st.adbPairPort ?: JSONObject.NULL else JSONObject.NULL)
             put("allowed_cidrs", JSONArray(st.allowedCidrs))
@@ -239,6 +243,15 @@ class CompanionServer(
             put("trusted_approvers", approversToJson(st.trustedApprovers))
             put("active_leases", validLeases.size)
             put("pending_requests", pendingCount)
+            if (st.localTestActive &&
+                st.localTestExpiresAtUnix > now &&
+                !st.localSelfSignedLeaseJson.isNullOrBlank()
+            ) {
+                put("active_lease", JSONObject(st.localSelfSignedLeaseJson))
+                if (!st.localSelfSignedApproverJson.isNullOrBlank()) {
+                    put("active_lease_approver", JSONObject(st.localSelfSignedApproverJson))
+                }
+            }
         }
         writeJson(output, 200, "OK", resp)
     }
@@ -339,7 +352,7 @@ class CompanionServer(
                 this.scope.launch(Dispatchers.IO) {
                     sendOptionalWebhook(
                         webhook,
-                        "Papz Mobile: ${host.hostName} requests $scope (${ttlSecs / 60}m) on ${deviceDisplayName()} — $reason",
+                        "Papz: ${host.hostName} requests $scope (${ttlSecs / 60}m) on ${deviceDisplayName()} — $reason",
                     )
                 }
             }
@@ -539,6 +552,10 @@ class CompanionServer(
             }
             "set_require_lease" -> {
                 val on = arg.equals("true", ignoreCase = true) || arg == "1" || arg.equals("on", ignoreCase = true)
+                if (!on && st.appMode == AppMode.CONTROLLER) {
+                    writeJson(output, 403, "Forbidden", JSONObject().put("error", "Lease Gate cannot be disabled on a Controller phone"))
+                    return
+                }
                 CompanionState.setRequireLease(on)
                 "Set require_lease=$on"
             }
@@ -604,7 +621,7 @@ class CompanionServer(
                 connectTimeout = 2500
                 readTimeout = 2500
                 doOutput = true
-                setRequestProperty("Title", "Papz Mobile Approval Request")
+                setRequestProperty("Title", "Papz Approval Request")
                 setRequestProperty("Priority", "high")
                 setRequestProperty("Content-Type", "text/plain; charset=utf-8")
             }

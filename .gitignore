@@ -8,7 +8,13 @@
 *.apk
 *.aab
 *.keystore
+# Local Android signing & private Firebase configs (never commit to public repo)
+android/app/src/beta/google-services.json
+android/app/google-services.json
 *.jks
+*.keystore
+keystore.properties
+beta-signing.properties
 *.png
 *.webp
 *.jpg

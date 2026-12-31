@@ -18,18 +18,24 @@ import com.gtfostudios.papzmobile.net.NsdBeacon
 import com.gtfostudios.papzmobile.security.AppMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
- * Foreground Service keeping the Dev-Target LAN companion server (:8466) and NsdManager Wireless
- * ADB beacon alive with a persistent 1-tap [Pause]/[Resume] + [Disconnect] Kill Switch.
- * Refuses to stay running if the app is in Controller/Approver Mode.
+ * Foreground Service keeping the LAN companion server (:8466) and NsdManager Wireless ADB beacon
+ * alive with a persistent 1-tap Kill Switch notification.
+ * Runs in Dev Target Mode, or in Controller Mode strictly while an opt-in, time-bounded
+ * self-signed Local Test session is active (auto-stops when the lease expires).
  */
 class CompanionService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var server: CompanionServer? = null
     private var nsdBeacon: NsdBeacon? = null
+    private var localTestTimerJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -48,12 +54,16 @@ class CompanionService : Service() {
                 return START_STICKY
             }
             ACTION_STOP -> {
+                if (CompanionState.snapshot().localTestActive) {
+                    CompanionState.stopLocalTest(this)
+                }
                 stopCompanionAndSelf()
                 return START_NOT_STICKY
             }
         }
 
-        if (CompanionState.snapshot().appMode == AppMode.CONTROLLER) {
+        val stNow = CompanionState.snapshot()
+        if (stNow.appMode == AppMode.CONTROLLER && !stNow.localTestActive) {
             stopCompanionAndSelf()
             return START_NOT_STICKY
         }
@@ -78,7 +88,7 @@ class CompanionService : Service() {
             if (started.isFailure) {
                 val msg = started.exceptionOrNull()?.message ?: "port ${CompanionServer.DEFAULT_PORT} busy"
                 CompanionState.setServiceError(
-                    "Could not bind :${CompanionServer.DEFAULT_PORT} ($msg). Stop any other Papz Mobile instance and tap Start Service."
+                    "Could not bind :${CompanionServer.DEFAULT_PORT} ($msg). Stop any other Papz instance and tap Start Service."
                 )
                 stopCompanionAndSelf()
                 return START_NOT_STICKY
@@ -93,10 +103,38 @@ class CompanionService : Service() {
             updateNotification()
         }
 
+        // Enforce auto-expiry timer whenever running as an opt-in Controller Local Test session.
+        if (CompanionState.snapshot().appMode == AppMode.CONTROLLER && CompanionState.snapshot().localTestActive) {
+            startLocalTestExpiryWatcher()
+        } else {
+            localTestTimerJob?.cancel()
+            localTestTimerJob = null
+        }
+
         return START_STICKY
     }
 
+    private fun startLocalTestExpiryWatcher() {
+        localTestTimerJob?.cancel()
+        localTestTimerJob = serviceScope.launch {
+            while (isActive) {
+                val st = CompanionState.snapshot()
+                if (!st.localTestActive || st.appMode != AppMode.CONTROLLER) break
+                val now = System.currentTimeMillis() / 1000L
+                if (now >= st.localTestExpiresAtUnix) {
+                    CompanionState.stopLocalTest(this@CompanionService)
+                    stopCompanionAndSelf()
+                    break
+                }
+                updateNotification()
+                delay(15_000L)
+            }
+        }
+    }
+
     override fun onDestroy() {
+        localTestTimerJob?.cancel()
+        localTestTimerJob = null
         CompanionState.setNotificationRefreshHook(null)
         CompanionState.setLeaseRequestAlertHook(null)
         nsdBeacon?.stop()
@@ -111,6 +149,8 @@ class CompanionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun stopCompanionAndSelf() {
+        localTestTimerJob?.cancel()
+        localTestTimerJob = null
         nsdBeacon?.stop()
         nsdBeacon = null
         server?.stop()
@@ -165,29 +205,38 @@ class CompanionService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val title = if (st.paused) {
-            "Papz Mobile — PAUSED (Kill Switch Active)"
-        } else {
-            "Papz Mobile — Listening on ${st.wifiIp ?: "LAN"}:${CompanionServer.DEFAULT_PORT}"
+        val isLocalTest = st.appMode == AppMode.CONTROLLER && st.localTestActive
+        val remMins = ((st.localTestExpiresAtUnix - (System.currentTimeMillis() / 1000L)).coerceAtLeast(0L) + 59L) / 60L
+        val title = when {
+            isLocalTest -> "Papz — Local Test Active (${remMins}m left)"
+            st.paused -> "Papz — PAUSED (Kill Switch Active)"
+            else -> "Papz — Listening on ${st.wifiIp ?: "LAN"}:${CompanionServer.DEFAULT_PORT}"
         }
         val adbText = st.adbConnectPort?.let { "Wireless ADB :$it" } ?: "Wireless ADB: waiting"
-        val leaseTag = if (st.requireLease) " · Lease Gate ON" else ""
+        val leaseTag = when {
+            isLocalTest && st.localTestScopePackage.isNotBlank() -> " · Fence: ${st.localTestScopePackage}"
+            isLocalTest -> " · Self-signed lease"
+            st.requireLease -> " · Lease Gate ON"
+            else -> ""
+        }
         val body = "${st.pairedHosts.size} paired · $adbText$leaseTag"
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_vector)
             .setContentTitle(title)
             .setContentText(body)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
-            .addAction(
-                0,
-                if (st.paused) "Resume" else "Pause",
-                pauseIntent,
-            )
-            .addAction(0, "Disconnect", stopIntent)
-            .build()
+
+        if (isLocalTest) {
+            builder.addAction(0, "Stop Test", stopIntent)
+        } else {
+            builder
+                .addAction(0, if (st.paused) "Resume" else "Pause", pauseIntent)
+                .addAction(0, "Disconnect", stopIntent)
+        }
+        return builder.build()
     }
 
     private fun createNotificationChannels() {
@@ -196,7 +245,7 @@ class CompanionService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "Papz Mobile Companion",
+                    "Papz Companion",
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
                     description = "Persistent companion status and 1-tap Kill Switch controls"
@@ -224,7 +273,8 @@ class CompanionService : Service() {
         const val ACTION_STOP = "com.gtfostudios.papzmobile.STOP"
 
         fun start(context: Context) {
-            if (CompanionState.snapshot().appMode == AppMode.CONTROLLER) return
+            val st = CompanionState.snapshot()
+            if (st.appMode == AppMode.CONTROLLER && !st.localTestActive) return
             val intent = Intent(context, CompanionService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

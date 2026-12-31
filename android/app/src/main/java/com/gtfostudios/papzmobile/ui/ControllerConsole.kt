@@ -27,9 +27,11 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DeveloperMode
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Refresh
@@ -55,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,6 +87,7 @@ import com.gtfostudios.papzmobile.ui.zinc.ZincCircleIconButton
 import com.gtfostudios.papzmobile.ui.zinc.ZincColors
 import com.gtfostudios.papzmobile.ui.zinc.ZincGroupedCard
 import com.gtfostudios.papzmobile.ui.zinc.ZincInsetDivider
+import com.gtfostudios.papzmobile.ui.zinc.ZincQrPairCard
 import com.gtfostudios.papzmobile.ui.zinc.ZincRow
 import com.gtfostudios.papzmobile.ui.zinc.ZincSectionHeader
 import com.gtfostudios.papzmobile.ui.zinc.ZincStatusDot
@@ -113,6 +117,10 @@ fun ControllerConsole(
         mutableStateOf(ui.managedTargets.firstOrNull()?.deviceId ?: "")
     }
     var showPairSheet by remember { mutableStateOf(false) }
+    var showLocalTestSheet by remember { mutableStateOf(false) }
+    var showLocalQrSheet by remember { mutableStateOf(false) }
+    var localTtlMins by remember { mutableLongStateOf(15L) }
+    var localFenceInput by remember { mutableStateOf("") }
 
     val overviews = remember { mutableStateMapOf<String, RemoteTargetOverview>() }
     val errors = remember { mutableStateMapOf<String, String>() }
@@ -182,9 +190,201 @@ fun ControllerConsole(
                 activeDetailId = id
             },
             onOpenPair = { showPairSheet = true },
+            onOpenLocalTest = { showLocalTestSheet = true },
+            onOpenLocalQr = {
+                if (!ui.isPairingActive()) {
+                    CompanionState.openPairingWindow(120L)
+                }
+                showLocalQrSheet = true
+            },
             onOpenSettings = onOpenSettings,
             onRefresh = { scope.launch { refreshAllTargets() } },
         )
+    }
+
+    if (showLocalTestSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showLocalTestSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = ZincColors.Card,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text(
+                    text = if (ui.localTestActive) "Extend Local Test Session" else "Test on This Phone",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = ZincColors.TextPrimary,
+                )
+                Text(
+                    text = "Temporarily opens port 8466 with Lease Gate forced ON and self-signs a biometric session lease. Automatically closes when the timer expires.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ZincColors.TextMuted,
+                )
+
+                // TTL Selector Pills (15m / 30m / 60m)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Session duration",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ZincColors.TextSecondary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (mins in listOf(15L, 30L, 60L)) {
+                            val selected = localTtlMins == mins
+                            OutlinedButton(
+                                onClick = { localTtlMins = mins },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) ZincColors.AccentBlue else ZincColors.BorderCard,
+                                ),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (selected) ZincColors.Control else ZincColors.ButtonNeutral,
+                                    contentColor = if (selected) ZincColors.AccentBlue else ZincColors.TextPrimary,
+                                ),
+                                modifier = Modifier.weight(1f).height(46.dp),
+                            ) {
+                                Text(
+                                    text = "${mins}m",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Optional App-Package Fence
+                OutlinedTextField(
+                    value = localFenceInput,
+                    onValueChange = { localFenceInput = it },
+                    label = { Text("App-Package Fence (optional)") },
+                    placeholder = { Text("com.example.myapp (blank = any app)") },
+                    supportingText = {
+                        Text(
+                            "Blocks screenshots & input if the screen leaves this package.",
+                            color = ZincColors.TextMuted,
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                // Wireless Debugging readiness shortcut
+                ZincGroupedCard {
+                    ZincRow(
+                        title = "Wireless Debugging",
+                        subtitle = ui.adbConnectPort?.let { "Detected on port $it" }
+                            ?: "Ensure USB or Wireless Debugging is enabled",
+                        leadingIcon = Icons.Outlined.DeveloperMode,
+                        trailingText = "Open",
+                        showChevron = true,
+                        onClick = { openDeveloperOptions(context) },
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        startSelfSignedLocalTest(
+                            activity = activity,
+                            targetDeviceId = ui.deviceId,
+                            ttlMins = localTtlMins,
+                            scopePackageRaw = localFenceInput,
+                            onStarted = { showLocalTestSheet = false },
+                        )
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ZincColors.PrimaryBlue,
+                        contentColor = ZincColors.OnPrimary,
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) {
+                    Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (ui.localTestActive) "Renew Lease (${localTtlMins}m)" else "Sign & Start (${localTtlMins}m)",
+                        maxLines = 1,
+                        softWrap = false,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+
+    if (showLocalQrSheet && ui.localTestActive) {
+        val ip = ui.wifiIp ?: "<phone-ip>"
+        val code = ui.pairingCode ?: "------"
+        val cliCmd = "papz-mobile pair --host $ip --code $code"
+        ModalBottomSheet(
+            onDismissRequest = { showLocalQrSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = ZincColors.Card,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "Pair Dev Host to This Phone",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = ZincColors.TextPrimary,
+                )
+                Text(
+                    text = "Run the CLI command below on your workstation. Your self-signed biometric lease is shared automatically after pairing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ZincColors.TextMuted,
+                )
+                if (ui.isPairingActive() && ui.pairingCode != null) {
+                    val fpPrefix = ui.tlsFingerprint.take(16)
+                    val pairUri = PairDeepLink(ip, CompanionServer.DEFAULT_PORT, code, fpPrefix).toUriString()
+                    val qrBmp = remember(pairUri) { QrCodeRenderer.render(pairUri) }
+                    val remSecs = ((ui.pairingExpiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                    ZincQrPairCard(
+                        title = "TLS-Pinned Pairing",
+                        statusRight = "${remSecs}s left",
+                        statusHighlight = true,
+                        qrBitmap = qrBmp,
+                        codeSpaced = code.chunked(3).joinToString(" "),
+                        onGenerate = { CompanionState.openPairingWindow(120L) },
+                        onCopyCli = { copyToClipboard(context, cliCmd, "CLI command") },
+                        onCopyLink = { copyToClipboard(context, pairUri, "pairing link") },
+                        onCancel = {
+                            CompanionState.cancelPairingWindow()
+                            showLocalQrSheet = false
+                        },
+                        canCopyLink = ui.wifiIp != null,
+                    )
+                } else {
+                    Button(
+                        onClick = { CompanionState.openPairingWindow(120L) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ZincColors.PrimaryBlue,
+                            contentColor = ZincColors.OnPrimary,
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                    ) {
+                        Text("Generate 6-Digit Pairing Code", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
     }
 
     if (showPairSheet) {
@@ -252,33 +452,42 @@ fun ControllerConsole(
                     Button(
                         enabled = !pairingBusy && targetIp.isNotBlank() && pairCode.length == 6,
                         onClick = {
-                            pairingBusy = true
-                            pairStatus = null
-                            scope.launch {
-                                val identity = ApproverCrypto.loadOrCreateIdentity(context)
-                                val name = "${Build.MODEL} (Controller)"
-                                ControllerClient.pairAsApprover(
-                                    hostIp = targetIp.trim(),
-                                    port = targetPort,
-                                    code = pairCode.trim(),
-                                    approverId = identity.approverId,
-                                    approverName = name,
-                                    pubkeySpkiB64 = identity.pubkeySpkiB64,
-                                    expectedCertSha256Prefix = expectedFpPrefix.ifBlank { null },
-                                ).onSuccess { rec ->
-                                    CompanionState.upsertManagedTarget(rec)
-                                    selectedHomeId = rec.deviceId
-                                    pairCode = ""
-                                    expectedFpPrefix = ""
-                                    targetPort = CompanionServer.DEFAULT_PORT
-                                    pairStatus = "Paired with ${rec.deviceName}"
-                                    refreshAllTargets()
-                                    showPairSheet = false
-                                }.onFailure { err ->
-                                    pairStatus = "Pairing failed: ${err.message}"
-                                }
-                                pairingBusy = false
-                            }
+                            // Risk-tiered biometric gate: pairing expands trusted devices on the Controller phone.
+                            ApproverCrypto.confirmActionWithBiometric(
+                                activity = activity,
+                                title = "Pair Dev Target Phone",
+                                subtitle = "Authorize pairing ${targetIp.trim()}:$targetPort",
+                                onConfirmed = {
+                                    pairingBusy = true
+                                    pairStatus = null
+                                    scope.launch {
+                                        val identity = ApproverCrypto.loadOrCreateIdentity(context)
+                                        val name = "${Build.MODEL} (Controller)"
+                                        ControllerClient.pairAsApprover(
+                                            hostIp = targetIp.trim(),
+                                            port = targetPort,
+                                            code = pairCode.trim(),
+                                            approverId = identity.approverId,
+                                            approverName = name,
+                                            pubkeySpkiB64 = identity.pubkeySpkiB64,
+                                            expectedCertSha256Prefix = expectedFpPrefix.ifBlank { null },
+                                        ).onSuccess { rec ->
+                                            CompanionState.upsertManagedTarget(rec)
+                                            selectedHomeId = rec.deviceId
+                                            pairCode = ""
+                                            expectedFpPrefix = ""
+                                            targetPort = CompanionServer.DEFAULT_PORT
+                                            pairStatus = "Paired with ${rec.deviceName}"
+                                            refreshAllTargets()
+                                            showPairSheet = false
+                                        }.onFailure { err ->
+                                            pairStatus = "Pairing failed: ${err.message}"
+                                        }
+                                        pairingBusy = false
+                                    }
+                                },
+                                onError = { msg -> pairStatus = msg },
+                            )
                         },
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
@@ -336,9 +545,23 @@ private fun ControllerHomeScreen(
     errors: Map<String, String>,
     onSelectDevice: (String) -> Unit,
     onOpenPair: () -> Unit,
+    onOpenLocalTest: () -> Unit,
+    onOpenLocalQr: () -> Unit,
     onOpenSettings: () -> Unit,
     onRefresh: () -> Unit,
 ) {
+    val context = LocalContext.current
+    var nowUnix by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
+    LaunchedEffect(ui.localTestActive, ui.localTestExpiresAtUnix) {
+        while (ui.localTestActive) {
+            nowUnix = System.currentTimeMillis() / 1000L
+            delay(1000L)
+        }
+        nowUnix = System.currentTimeMillis() / 1000L
+    }
+    val localRemSecs = (ui.localTestExpiresAtUnix - nowUnix).coerceAtLeast(0L)
+    val localRemLabel = "${localRemSecs / 60L}m ${"%02d".format(localRemSecs % 60L)}s"
+
     val activeTarget = ui.managedTargets.find { it.deviceId == selectedDeviceId }
         ?: ui.managedTargets.firstOrNull()
     val activeOverview = activeTarget?.let { overviews[it.deviceId] }
@@ -368,7 +591,7 @@ private fun ControllerHomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "Papz Mobile",
+                        text = "Papz",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = ZincColors.TextPrimary,
@@ -392,11 +615,17 @@ private fun ControllerHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    ZincStatusDot(color = ZincColors.SuccessEmerald)
+                    ZincStatusDot(
+                        color = if (ui.localTestActive) ZincColors.AccentBlue else ZincColors.SuccessEmerald,
+                    )
                     Text(
-                        text = "Controller · Inbound OFF",
+                        text = if (ui.localTestActive) {
+                            "Controller · Local Test ($localRemLabel)"
+                        } else {
+                            "Controller · Inbound OFF"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = ZincColors.TextMuted,
+                        color = if (ui.localTestActive) ZincColors.AccentBlue else ZincColors.TextMuted,
                     )
                 }
             }
@@ -503,6 +732,113 @@ private fun ControllerHomeScreen(
                             Text("Deny", maxLines = 1, softWrap = false, fontWeight = FontWeight.Medium)
                         }
                     }
+                }
+            }
+        }
+
+        // 2b. This Phone (Opt-In Self-Signed Local Test Mode)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ZincSectionHeader(title = "This phone")
+            if (ui.localTestActive) {
+                ZincGroupedCard(borderColor = ZincColors.BorderHighlight) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                ZincStatusDot(color = ZincColors.AccentBlue)
+                                Text(
+                                    text = "Local test active",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ZincColors.TextPrimary,
+                                )
+                            }
+                            Text(
+                                text = "$localRemLabel left",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = ZincColors.AccentBlue,
+                            )
+                        }
+
+                        val fenceLabel = ui.localTestScopePackage.ifBlank { "All apps" }
+                        Text(
+                            text = "${ui.wifiIp ?: "LAN"}:${CompanionServer.DEFAULT_PORT} · ADB ${ui.adbConnectPort ?: "waiting"} · Lease Gate ON · Fence: $fenceLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = ZincColors.TextMuted,
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            // Emergency stop MUST always be instant 1-tap with ZERO biometric prompt.
+                            Button(
+                                onClick = { CompanionState.stopLocalTest(context) },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ZincColors.DestructiveRed,
+                                    contentColor = ZincColors.OnDestructive,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                                modifier = Modifier.weight(1f).height(46.dp),
+                            ) {
+                                Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Stop Test", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenLocalQr,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, ZincColors.BorderCard),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = ZincColors.ButtonNeutral,
+                                    contentColor = ZincColors.TextPrimary,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                                modifier = Modifier.height(46.dp),
+                            ) {
+                                Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Pair", maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenLocalTest,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, ZincColors.BorderCard),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = ZincColors.ButtonNeutral,
+                                    contentColor = ZincColors.TextPrimary,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                                modifier = Modifier.height(46.dp),
+                            ) {
+                                Text("Extend", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            } else {
+                ZincGroupedCard {
+                    ZincRow(
+                        title = "Test on this phone",
+                        subtitle = "Self-signed biometric lease · Port 8466 stays closed",
+                        leadingIcon = Icons.Outlined.PhoneAndroid,
+                        trailingText = "Start",
+                        trailingTextColor = ZincColors.AccentBlue,
+                        showChevron = true,
+                        onClick = onOpenLocalTest,
+                    )
                 }
             }
         }

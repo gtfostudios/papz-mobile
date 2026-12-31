@@ -22,10 +22,16 @@ import com.gtfostudios.papzmobile.ui.zinc.ZincDarkColorScheme
 import com.gtfostudios.papzmobile.update.AppUpdater
 
 class MainActivity : FragmentActivity() {
+    companion object {
+        private const val ACTION_AUTO_UPDATE = "com.gtfostudios.papzmobile.AUTO_UPDATE"
+        private const val EXTRA_AUTO_UPDATE = "extra_auto_update"
+    }
+
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { _ ->
-        if (CompanionState.snapshot().appMode == AppMode.DEV_TARGET) {
+        val st = CompanionState.snapshot()
+        if (st.appMode == AppMode.DEV_TARGET || st.localTestActive) {
             CompanionService.start(this)
         }
     }
@@ -38,17 +44,21 @@ class MainActivity : FragmentActivity() {
         )
         CompanionState.init(this)
         AppUpdater.pruneCachedApks(this)
-        handleIncomingPairIntent(intent)
+        AppUpdater.init(this, CompanionState.snapshot().notifyUpdates)
+        handleIncomingIntent(intent)
 
-        if (CompanionState.snapshot().appMode == AppMode.DEV_TARGET) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                CompanionService.start(this)
-            }
+        val st = CompanionState.snapshot()
+        val needsNotifPerm = st.appMode == AppMode.DEV_TARGET ||
+            st.localTestActive ||
+            (BuildConfig.UPDATER_ENABLED && st.notifyUpdates)
+        if (needsNotifPerm &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (st.appMode == AppMode.DEV_TARGET || st.localTestActive) {
+            CompanionService.start(this)
         }
 
         setContent {
@@ -61,7 +71,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleIncomingPairIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onResume() {
@@ -70,7 +80,13 @@ class MainActivity : FragmentActivity() {
         AppUpdater.resumePendingInstall(this)
     }
 
-    private fun handleIncomingPairIntent(incoming: Intent?) {
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming?.action == ACTION_AUTO_UPDATE ||
+            incoming?.getBooleanExtra(EXTRA_AUTO_UPDATE, false) == true
+        ) {
+            CompanionState.requestAutoUpdate()
+            return
+        }
         val parsed = PairDeepLink.parse(incoming?.dataString) ?: return
         // Scanning a Dev Target QR code switches straight into Controller Mode and pre-fills the TLS pin.
         CompanionState.setAppMode(this, AppMode.CONTROLLER)

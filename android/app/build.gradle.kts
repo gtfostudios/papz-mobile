@@ -17,6 +17,11 @@ val betaSigningProps = Properties().apply {
     }
 }
 val hasBetaReleaseKeystore = betaSigningProps.getProperty("storeFile")?.let { File(it).isFile } == true
+val hasBetaGoogleServices = file("src/beta/google-services.json").isFile
+
+if (hasBetaGoogleServices) {
+    apply(plugin = "com.google.gms.google-services")
+}
 
 android {
     namespace = "com.gtfostudios.papzmobile"
@@ -26,8 +31,8 @@ android {
         applicationId = "com.gtfostudios.papzmobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.1.7"
+        versionCode = 7
+        versionName = "0.1.8"
     }
 
     signingConfigs {
@@ -46,8 +51,9 @@ android {
         create("beta") {
             dimension = "distribution"
             applicationIdSuffix = ".beta"
-            resValue("string", "app_name", "Papz Mobile Beta")
+            resValue("string", "app_name", "Papz Beta")
             buildConfigField("boolean", "UPDATER_ENABLED", "true")
+            buildConfigField("boolean", "FCM_CONFIGURED", hasBetaGoogleServices.toString())
             buildConfigField(
                 "String",
                 "DEFAULT_UPDATE_FEED_URL",
@@ -61,8 +67,9 @@ android {
         }
         create("play") {
             dimension = "distribution"
-            resValue("string", "app_name", "Papz Mobile")
+            resValue("string", "app_name", "Papz")
             buildConfigField("boolean", "UPDATER_ENABLED", "false")
+            buildConfigField("boolean", "FCM_CONFIGURED", "false")
             buildConfigField("String", "DEFAULT_UPDATE_FEED_URL", "\"\"")
         }
     }
@@ -121,4 +128,17 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
+
+    // Beta-only OTA notifications (FCM push trigger + WorkManager fallback; strictly excluded from `play` flavor).
+    "betaImplementation"("androidx.work:work-runtime-ktx:2.10.0")
+    "betaImplementation"(platform("com.google.firebase:firebase-bom:33.16.0"))
+    "betaImplementation"("com.google.firebase:firebase-messaging")
+}
+
+// Keep Google Services processing strictly scoped to the `beta` flavor so `:app:bundlePlayRelease`
+// stays 100% Firebase-free even when `src/beta/google-services.json` is present locally.
+tasks.configureEach {
+    if (name.contains("Play", ignoreCase = true) && name.contains("GoogleServices", ignoreCase = true)) {
+        enabled = false
+    }
 }

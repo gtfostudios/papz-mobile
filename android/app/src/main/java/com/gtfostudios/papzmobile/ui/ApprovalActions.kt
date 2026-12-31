@@ -20,6 +20,86 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal fun startSelfSignedLocalTest(
+    activity: FragmentActivity,
+    targetDeviceId: String,
+    ttlMins: Long,
+    scopePackageRaw: String,
+    onStarted: () -> Unit = {},
+) {
+    val identity = ApproverCrypto.loadOrCreateIdentity(activity)
+    val now = System.currentTimeMillis() / 1000L
+    val ttlSecs = (ttlMins * 60L).coerceIn(300L, 3_600L)
+    val leaseId = "ls-" + ApproverCrypto.randomHex(6)
+    val nonce = ApproverCrypto.randomHex(8)
+    val expiresAt = now + ttlSecs
+    val allowedPackages = scopePackageRaw
+        .split(",", " ")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+    val canonical = ApproverCrypto.canonicalLeaseString(
+        leaseId = leaseId,
+        approverId = identity.approverId,
+        targetDeviceId = targetDeviceId,
+        hostId = "*",
+        scope = "control",
+        allowedPackages = allowedPackages,
+        authLevel = identity.authLevel,
+        issuedAt = now,
+        expiresAt = expiresAt,
+        nonce = nonce,
+    )
+    val fenceNote = if (allowedPackages.isEmpty()) "all apps" else allowedPackages.joinToString(", ")
+    ApproverCrypto.signWithApproval(
+        activity = activity,
+        title = "Start Local Test Session",
+        subtitle = "Self-sign ${ttlMins}m lease on this phone · $fenceNote",
+        payload = canonical.toByteArray(Charsets.UTF_8),
+        onSigned = { sigB64, level, id ->
+            val claimsJson = JSONObject().apply {
+                put("lease_id", leaseId)
+                put("approver_id", id.approverId)
+                put("target_device_id", targetDeviceId)
+                put("host_id", "*")
+                put("scope", "control")
+                put("allowed_packages", JSONArray(allowedPackages))
+                put("auth_level", id.authLevel)
+                put("issued_at", now)
+                put("expires_at", expiresAt)
+                put("nonce", nonce)
+            }
+            val signedLease = JSONObject().apply {
+                put("claims", claimsJson)
+                put("signature_b64", sigB64)
+            }
+            val approverJson = JSONObject().apply {
+                put("approver_id", id.approverId)
+                put("approver_name", "${Build.MODEL} (Self-Signed Controller)")
+                put("pubkey_spki_b64", id.pubkeySpkiB64)
+                put("added_at_unix", now)
+            }
+            CompanionState.startLocalTest(
+                context = activity,
+                leaseRecord = ActiveLeaseRecord(
+                    leaseId = leaseId,
+                    approverId = id.approverId,
+                    scope = "control",
+                    authLevel = level,
+                    expiresAtUnix = expiresAt,
+                    allowedPackages = allowedPackages,
+                ),
+                signedLeaseJson = signedLease.toString(),
+                approverJson = approverJson.toString(),
+                scopePackage = allowedPackages.joinToString(", "),
+            )
+            Toast.makeText(activity, "Local test active (${ttlMins}m · self-signed)", Toast.LENGTH_SHORT).show()
+            onStarted()
+        },
+        onError = { msg -> Toast.makeText(activity, msg, Toast.LENGTH_LONG).show() },
+    )
+}
+
 internal fun approveLeaseOnDevice(
     activity: FragmentActivity,
     targetDeviceId: String,

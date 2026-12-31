@@ -96,6 +96,54 @@ object ApproverCrypto {
     }
 
     /**
+     * Prompts biometric / device-credential confirmation for high-risk local security actions
+     * (e.g. switching Controller -> Dev Target Mode, expanding trusted networks).
+     * Never used for emergency Kill Switch / Stop / Revoke actions.
+     */
+    fun confirmActionWithBiometric(
+        activity: FragmentActivity,
+        title: String,
+        subtitle: String,
+        onConfirmed: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        if (!isStrongBiometricAvailable(activity) && !isDeviceCredentialAvailable(activity)) {
+            onConfirmed()
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(activity)
+        val prompt = BiometricPrompt(
+            activity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onConfirmed()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    onError(errString.toString())
+                }
+            },
+        )
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+                    )
+                } else {
+                    setNegativeButtonText("Cancel")
+                }
+            }
+            .build()
+        runCatching { prompt.authenticate(promptInfo) }
+            .onFailure { err -> onError("Biometric confirmation failed: ${err.message}") }
+    }
+
+    /**
      * Signs `payload` with hardware ECDSA P-256, prompting via `BiometricPrompt.CryptoObject`
      * whenever a biometric/credential-bound key is active.
      */

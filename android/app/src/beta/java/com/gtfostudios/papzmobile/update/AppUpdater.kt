@@ -7,6 +7,8 @@ import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import com.google.firebase.FirebaseApp
+import com.google.firebase.messaging.FirebaseMessaging
 import com.gtfostudios.papzmobile.BuildConfig
 import com.gtfostudios.papzmobile.security.Ipv4Cidr
 import com.gtfostudios.papzmobile.security.KeystoreVault
@@ -35,6 +37,7 @@ import java.security.MessageDigest
  */
 object AppUpdater {
     const val isSupported: Boolean = true
+    const val FCM_TOPIC_BETA_UPDATES: String = "papz_beta_updates"
 
     private val _status = MutableStateFlow<UpdateStatus>(UpdateStatus.Idle)
     val status: StateFlow<UpdateStatus> = _status.asStateFlow()
@@ -52,12 +55,41 @@ object AppUpdater {
         _status.value = UpdateStatus.Idle
     }
 
+    fun init(context: Context, notificationsEnabled: Boolean) {
+        UpdateNotifier.ensureChannel(context)
+        syncNotificationChannel(context, notificationsEnabled)
+    }
+
+    fun syncNotificationChannel(context: Context, enabled: Boolean) {
+        val appCtx = context.applicationContext
+        if (enabled) {
+            UpdateCheckWorker.schedulePeriodic(appCtx)
+        } else {
+            UpdateCheckWorker.cancelPeriodic(appCtx)
+            UpdateNotifier.cancel(appCtx)
+        }
+
+        // Only touch FirebaseMessaging when beta `google-services.json` was compiled in.
+        if (BuildConfig.FCM_CONFIGURED) {
+            runCatching {
+                if (FirebaseApp.getApps(appCtx).isNotEmpty()) {
+                    val fm = FirebaseMessaging.getInstance()
+                    if (enabled) {
+                        fm.subscribeToTopic(FCM_TOPIC_BETA_UPDATES)
+                    } else {
+                        fm.unsubscribeFromTopic(FCM_TOPIC_BETA_UPDATES)
+                    }
+                }
+            }
+        }
+    }
+
     fun pruneCachedApks(context: Context) {
         val dir = File(context.cacheDir, "updates")
         if (!dir.isDirectory) return
-        val keepName = "papz-mobile-${BuildConfig.VERSION_CODE}.apk"
+        val keepName = "papz-beta-${BuildConfig.VERSION_CODE}.apk"
         dir.listFiles()?.forEach { f ->
-            if (f.name != keepName && f.name.endsWith(".apk") || f.name.endsWith(".tmp")) {
+            if ((f.name != keepName && f.name.endsWith(".apk")) || f.name.endsWith(".tmp")) {
                 runCatching { f.delete() }
             }
         }
@@ -109,11 +141,77 @@ object AppUpdater {
         }
     }
 
+    suspend fun autoCheckAndInstall(context: Context, customFeedUrl: String) {
+        UpdateNotifier.cancel(context)
+        val info = checkForUpdate(customFeedUrl).getOrNull() ?: return
+        downloadAndInstall(context, info)
+    }
+
+    /**
+     * Background Wi-Fi pre-download helper: fetches and SHA-256 verifies the APK into cache
+     * without launching PackageInstaller, so tapping the update notification installs instantly.
+     */
+    suspend fun preDownloadOnly(context: Context, info: UpdateInfo): Boolean = withContext(Dispatchers.IO) {
+        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val finalFile = File(updatesDir, "papz-beta-${info.versionCode}.apk")
+        if (verifyExistingApk(finalFile, info.sha256)) {
+            return@withContext true
+        }
+        val tmpFile = File(updatesDir, "papz-beta-${info.versionCode}.apk.tmp")
+        return@withContext runCatching {
+            validateAllowedUrl(info.apkUrl)
+            val conn = openConnectionWithSafeRedirects(info.apkUrl)
+            try {
+                val code = conn.responseCode
+                require(code in 200..299) { "HTTP $code" }
+                val digest = MessageDigest.getInstance("SHA-256")
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+                        }
+                    }
+                }
+                val observedSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!KeystoreVault.constantTimeEquals(observedSha, info.sha256)) {
+                    tmpFile.delete()
+                    return@runCatching false
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (!tmpFile.renameTo(finalFile)) {
+                    tmpFile.copyTo(finalFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                true
+            } finally {
+                conn.disconnect()
+            }
+        }.onFailure {
+            runCatching { tmpFile.delete() }
+        }.getOrDefault(false)
+    }
+
     suspend fun downloadAndInstall(context: Context, info: UpdateInfo) = withContext(Dispatchers.IO) {
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val tmpFile = File(updatesDir, "papz-mobile-${info.versionCode}.apk.tmp")
-        val finalFile = File(updatesDir, "papz-mobile-${info.versionCode}.apk")
+        val tmpFile = File(updatesDir, "papz-beta-${info.versionCode}.apk.tmp")
+        val finalFile = File(updatesDir, "papz-beta-${info.versionCode}.apk")
         try {
+            // Fast-path: if already pre-downloaded on Wi-Fi, re-verify SHA-256 and install immediately.
+            if (finalFile.isFile) {
+                _status.value = UpdateStatus.Verifying(info)
+                if (verifyExistingApk(finalFile, info.sha256)) {
+                    UpdateNotifier.cancel(context)
+                    triggerInstall(context, info, finalFile)
+                    return@withContext
+                } else {
+                    runCatching { finalFile.delete() }
+                }
+            }
+
             validateAllowedUrl(info.apkUrl)
             _status.value = UpdateStatus.Downloading(info, 0, 0L, info.sizeBytes)
 
@@ -161,12 +259,30 @@ object AppUpdater {
                 conn.disconnect()
             }
 
+            UpdateNotifier.cancel(context)
             // Launch OS installer (or request Unknown App Sources permission and auto-resume).
             triggerInstall(context, info, finalFile)
         } catch (t: Throwable) {
             runCatching { tmpFile.delete() }
             _status.value = UpdateStatus.Error(t.message ?: "Update download failed")
         }
+    }
+
+    private fun verifyExistingApk(file: File, expectedSha256: String): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        return runCatching {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                }
+            }
+            val observed = digest.digest().joinToString("") { "%02x".format(it) }
+            KeystoreVault.constantTimeEquals(observed, expectedSha256)
+        }.getOrDefault(false)
     }
 
     fun resumePendingInstall(context: Context) {
@@ -286,7 +402,7 @@ object AppUpdater {
                 connectTimeout = 8000
                 readTimeout = 20000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "PapzMobile/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("User-Agent", "Papz/${BuildConfig.VERSION_NAME}")
                 setRequestProperty("Accept", "application/json, application/vnd.android.package-archive, */*")
             }
             val code = conn.responseCode

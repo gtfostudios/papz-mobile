@@ -101,10 +101,12 @@ impl PolicyGuard {
             }
         }
         // Enforce active Session Lease if present OR mandatory via `require_lease`.
+        // App-Package Fence (`lease.claims.allowed_packages`) is enforced on ALL scopes including
+        // ReadOnly (screenshots/snapshots) so a self-signed lease on a personal phone can never
+        // capture screens outside the scoped app under test.
         if let Some(lease) = &self.active_lease {
             let now = now_unix_secs();
             if !lease.claims.allowed_packages.is_empty()
-                && required_scope > LeaseScope::ReadOnly
                 && foreground_package.is_none()
                 && required_scope != LeaseScope::Install
             {
@@ -127,7 +129,7 @@ impl PolicyGuard {
                     action: action.to_string(),
                     reason: e.to_string(),
                 })?;
-        } else if self.require_lease && required_scope > LeaseScope::ReadOnly {
+        } else if self.require_lease {
             return Err(PolicyError::LeaseRequired {
                 action: action.to_string(),
                 required_scope,
@@ -298,5 +300,40 @@ mod tests {
         let clean = guard.sanitize_untrusted(dirty);
         assert!(!clean.contains('\u{202E}'));
         assert!(!clean.contains("supersecrettoken123456"));
+    }
+
+    #[test]
+    fn lease_package_fence_blocks_readonly_screenshots_outside_app() {
+        use crate::session_lease::{LeaseAuthLevel, SessionLeaseClaims, SignedSessionLease};
+        let mut guard = PolicyGuard::new(&PolicyConfig::default(), &NetworkConfig::default())
+            .expect("guard");
+        let now = now_unix_secs();
+        guard.set_active_lease(Some(SignedSessionLease {
+            claims: SessionLeaseClaims {
+                lease_id: "ls-fence".to_string(),
+                approver_id: "apr-self".to_string(),
+                target_device_id: "mob-self".to_string(),
+                host_id: "*".to_string(),
+                scope: LeaseScope::Control,
+                allowed_packages: vec!["com.example.myapp".to_string()],
+                auth_level: LeaseAuthLevel::BiometricStrong,
+                issued_at: now - 5,
+                expires_at: now + 900,
+                nonce: "deadbeef12345678".to_string(),
+            },
+            signature_b64: "sig".to_string(),
+        }));
+
+        // Allowed inside scoped package
+        guard
+            .check_scoped_action("screenshot", LeaseScope::ReadOnly, Some("com.example.myapp"))
+            .expect("scoped app allowed");
+        // Blocked outside scoped package (e.g. Gmail or banking) and when foreground is unknown
+        assert!(guard
+            .check_scoped_action("screenshot", LeaseScope::ReadOnly, Some("com.google.android.gm"))
+            .is_err());
+        assert!(guard
+            .check_scoped_action("screenshot", LeaseScope::ReadOnly, None)
+            .is_err());
     }
 }

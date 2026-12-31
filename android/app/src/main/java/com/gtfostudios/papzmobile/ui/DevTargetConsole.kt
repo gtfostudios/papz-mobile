@@ -120,12 +120,31 @@ fun DevTargetConsole(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Papz Mobile",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = ZincColors.TextPrimary,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Papz",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ZincColors.TextPrimary,
+                    )
+                    if (com.gtfostudios.papzmobile.BuildConfig.UPDATER_ENABLED) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = ZincColors.Control,
+                            border = BorderStroke(1.dp, ZincColors.BorderCard),
+                        ) {
+                            Text(
+                                text = "Beta",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ZincColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
                 Text(
                     text = "Dev Target Mode",
                     style = MaterialTheme.typography.bodySmall,

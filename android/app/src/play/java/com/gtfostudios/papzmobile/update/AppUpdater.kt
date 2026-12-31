@@ -20,9 +20,15 @@ object AppUpdater {
 
     fun resetStatus() {}
 
+    fun init(context: Context, notificationsEnabled: Boolean) {}
+
+    fun syncNotificationChannel(context: Context, enabled: Boolean) {}
+
     fun pruneCachedApks(context: Context) {}
 
     suspend fun checkForUpdate(customFeedUrl: String): Result<UpdateInfo?> = Result.success(null)
+
+    suspend fun autoCheckAndInstall(context: Context, customFeedUrl: String) {}
 
     suspend fun downloadAndInstall(context: Context, info: UpdateInfo) {}
 

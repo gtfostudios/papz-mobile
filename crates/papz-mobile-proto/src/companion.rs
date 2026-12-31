@@ -106,6 +106,8 @@ pub struct CompanionStatusInfo {
     #[serde(default)]
     pub require_lease: bool,
     #[serde(default)]
+    pub self_test_active: bool,
+    #[serde(default)]
     pub adb_connect_port: Option<u16>,
     #[serde(default)]
     pub adb_pair_port: Option<u16>,
@@ -119,6 +121,10 @@ pub struct CompanionStatusInfo {
     pub active_leases: usize,
     #[serde(default)]
     pub pending_requests: usize,
+    #[serde(default)]
+    pub active_lease: Option<SignedSessionLease>,
+    #[serde(default)]
+    pub active_lease_approver: Option<TrustedApprover>,
 }
 
 /// Parameters for requesting a time-boxed, package-scoped Session Lease from a Dev Target.
@@ -375,7 +381,27 @@ pub async fn fetch_companion_status(
     if !info.allowed_cidrs.is_empty() {
         updated.allowed_cidrs = info.allowed_cidrs.clone();
     }
-    store.upsert(updated)?;
+    store.upsert(updated.clone())?;
+
+    // If the phone has an active self-signed Local Test lease, cryptographically verify it
+    // against the phone's trusted approvers and store it in `leases.toml` automatically.
+    if let Some(ref lease) = info.active_lease {
+        let mut approvers = updated.trusted_approvers.clone();
+        if let Some(ref a) = info.active_lease_approver {
+            if !approvers.iter().any(|x| x.approver_id == a.approver_id) {
+                approvers.push(a.clone());
+            }
+        }
+        if lease
+            .verify_with_approvers(&approvers, Some(&updated.device_id), now_unix())
+            .is_ok()
+        {
+            let lease_store = papz_mobile_core::session_lease::SessionLeaseStore::open(
+                papz_mobile_core::session_lease::default_lease_store_path(),
+            );
+            let _ = lease_store.upsert(lease.clone());
+        }
+    }
     Ok(info)
 }
 

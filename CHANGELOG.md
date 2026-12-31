@@ -3,6 +3,20 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows GTFO SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation approval).
 
+## [0.1.8] - 2026-12-31 (Alpha)
+
+### Added
+- **Controller Self-Test Mode ("Test on This Phone", `versionCode = 7`, `versionName = "0.1.8"`):**
+  - Allows a Controller phone to temporarily act as a self-signed test phone without switching out of Controller Mode: prompts hardware biometric ECDSA P-256 signing (`15m` / `30m` / `60m` TTL), forces **Lease Gate ON**, auto-closes port `:8466` when the timer expires, shares the self-signed lease automatically with paired hosts via `/api/status`, and provides an instant 1-tap **Stop Test (Kill Switch)** button in both the UI and persistent notification (zero biometric friction on emergency stop).
+  - **App-Package Fence (`allowed_packages`):** Optional package scope on self-signed leases enforced end-to-end across both mutations AND read-only captures (`screenshot`, `snapshot`) in `papz-mobile-core`/`session.rs`, blocking accidental captures if the phone switches away from the app under test.
+  - **Risk-Tiered Biometric Policy:** Fingerprint required for starting/renewing Local Test Mode, pairing Dev Targets, and switching Controller → Dedicated Dev Target Mode; zero fingerprint friction for Kill Switch / Stop Test and read-only views.
+- **Beta-Only Push-to-Install OTA Notifications (`src/beta/`):**
+  - Conditional `beta`-flavor-only Firebase Messaging (`papz_beta_updates` topic, compiled in only when `src/beta/google-services.json` is present; gitignored and strictly stripped from the `play` flavor) plus a 6-hour `WorkManager` fallback for open-source self-builds.
+  - Tapping an update notification opens Settings and immediately fetches the pinned `version.json`, verifies constant-time SHA-256, and starts `PackageInstaller.Session` (never trusting raw APK URLs inside push payloads), plus optional **Pre-download on Wi-Fi** and **Notify about updates** toggles in Settings.
+
+### Changed
+- **App Branding (`Papz` / `Papz Beta`):** Updated all user-facing Android labels, headers, notification titles, and settings text from "Papz Mobile" to **Papz** (`play`) / **Papz Beta** (`beta`) while preserving package IDs (`com.gtfostudios.papzmobile[.beta]`) for seamless in-place upgrades.
+
 ## [0.1.7] - 2026-12-31 (Alpha)
 
 ### Added

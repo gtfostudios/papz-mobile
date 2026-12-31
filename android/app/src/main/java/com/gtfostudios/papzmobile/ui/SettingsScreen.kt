@@ -245,6 +245,26 @@ fun SettingsScreen(
                             showFeedDialog = true
                         },
                     )
+
+                    ZincInsetDivider()
+                    ZincToggleRow(
+                        title = "Notify about updates",
+                        description = if (BuildConfig.FCM_CONFIGURED) {
+                            "Instant push alerts + background check. Tap a notification to download and install."
+                        } else {
+                            "Periodic background check. Tap a notification to download and install."
+                        },
+                        checked = ui.notifyUpdates,
+                        onCheckedChange = { CompanionState.setNotifyUpdates(context, it) },
+                    )
+
+                    ZincInsetDivider()
+                    ZincToggleRow(
+                        title = "Pre-download on Wi-Fi",
+                        description = "Verify SHA-256 on unmetered Wi-Fi so tapping the notification installs immediately.",
+                        checked = ui.wifiPreDownloadUpdates,
+                        onCheckedChange = { CompanionState.setWifiPreDownloadUpdates(it) },
+                    )
                 }
 
                 ZincInsetDivider()
@@ -261,9 +281,11 @@ fun SettingsScreen(
                     leadingIcon = Icons.Outlined.ContentCopy,
                     onClick = {
                         val info = buildString {
-                            appendLine("app=Papz Mobile${if (BuildConfig.UPDATER_ENABLED) " Beta" else ""}")
+                            appendLine("app=Papz${if (BuildConfig.UPDATER_ENABLED) " Beta" else ""}")
                             appendLine("version=${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})")
                             appendLine("mode=${ui.appMode.wire}")
+                            appendLine("local_test=${ui.localTestActive}")
+                            appendLine("fcm_configured=${BuildConfig.FCM_CONFIGURED}")
                             appendLine("android=API ${Build.VERSION.SDK_INT} (${Build.MODEL})")
                             appendLine("device_id=${ui.deviceId}")
                             appendLine("approver_id=${ui.approverId}")
@@ -353,7 +375,7 @@ fun SettingsScreen(
             title = { Text("Open Source Licenses", color = ZincColors.TextPrimary) },
             text = {
                 Text(
-                    text = "Papz Mobile is dual-licensed under MIT OR Apache-2.0.\n\nIncluded open-source Android libraries:\n• AndroidX Jetpack Compose & Material 3 (Apache-2.0)\n• AndroidX Biometric & Fragment (Apache-2.0)\n• Kotlinx Coroutines (Apache-2.0)\n• ZXing Core QR Encoder (Apache-2.0)",
+                    text = "Papz is dual-licensed under MIT OR Apache-2.0.\n\nIncluded open-source Android libraries:\n• AndroidX Jetpack Compose & Material 3 (Apache-2.0)\n• AndroidX Biometric, Fragment & WorkManager (Apache-2.0)\n• Kotlinx Coroutines (Apache-2.0)\n• ZXing Core QR Encoder (Apache-2.0)",
                     style = MaterialTheme.typography.bodySmall,
                     color = ZincColors.TextSecondary,
                 )

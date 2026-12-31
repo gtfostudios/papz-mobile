@@ -11,6 +11,7 @@ import com.gtfostudios.papzmobile.security.PairedHostRecord
 import com.gtfostudios.papzmobile.security.TrustedApproverRecord
 import com.gtfostudios.papzmobile.security.VaultData
 import com.gtfostudios.papzmobile.ui.PairDeepLink
+import com.gtfostudios.papzmobile.update.AppUpdater
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -70,6 +71,15 @@ data class CompanionUiState(
     val requireLease: Boolean = false,
     val webhookUrl: String = "",
     val customUpdateFeedUrl: String = "",
+    val notifyUpdates: Boolean = true,
+    val wifiPreDownloadUpdates: Boolean = false,
+    val autoUpdateRequested: Boolean = false,
+    val localTestActive: Boolean = false,
+    val localTestExpiresAtUnix: Long = 0L,
+    val localTestScopePackage: String = "",
+    val localTestLeaseId: String = "",
+    val localSelfSignedLeaseJson: String? = null,
+    val localSelfSignedApproverJson: String? = null,
     val pendingPairLink: PairDeepLink? = null,
     val deviceId: String = "",
     val approverId: String = "",
@@ -152,6 +162,8 @@ object CompanionState {
                 requireLease = loaded.requireLease,
                 webhookUrl = loaded.webhookUrl,
                 customUpdateFeedUrl = loaded.customUpdateFeedUrl,
+                notifyUpdates = loaded.notifyUpdates,
+                wifiPreDownloadUpdates = loaded.wifiPreDownloadUpdates,
                 deviceId = loaded.deviceId,
                 approverId = identity?.approverId ?: "",
                 approverPubkeySpkiB64 = identity?.pubkeySpkiB64 ?: "",
@@ -184,14 +196,102 @@ object CompanionState {
     fun setAppMode(context: Context, mode: AppMode) {
         val cur = _state.value
         if (cur.appMode == mode) return
-        persist(cur.copy(appMode = mode))
-        _state.update { it.copy(appMode = mode) }
+        val next = cur.copy(
+            appMode = mode,
+            localTestActive = false,
+            localTestExpiresAtUnix = 0L,
+            localTestScopePackage = "",
+            localTestLeaseId = "",
+            localSelfSignedLeaseJson = null,
+            localSelfSignedApproverJson = null,
+        )
+        persist(next)
+        _state.value = next
         if (mode == AppMode.CONTROLLER) {
-            // Hard safety invariant: Controller/Approver Mode NEVER keeps :8466 open on a personal phone.
+            // Hard safety invariant: Controller Mode stays silent (:8466 OFF) unless opt-in Local Test is started.
             CompanionService.stop(context)
         } else {
             CompanionService.start(context)
         }
+    }
+
+    @Synchronized
+    fun startLocalTest(
+        context: Context,
+        leaseRecord: ActiveLeaseRecord,
+        signedLeaseJson: String,
+        approverJson: String,
+        scopePackage: String,
+    ) {
+        val now = System.currentTimeMillis() / 1000L
+        _state.update { cur ->
+            val nextLeases = cur.activeLeases
+                .filter { it.expiresAtUnix > now && it.leaseId != leaseRecord.leaseId } + leaseRecord
+            cur.copy(
+                localTestActive = true,
+                localTestExpiresAtUnix = leaseRecord.expiresAtUnix,
+                localTestScopePackage = scopePackage.trim(),
+                localTestLeaseId = leaseRecord.leaseId,
+                localSelfSignedLeaseJson = signedLeaseJson,
+                localSelfSignedApproverJson = approverJson,
+                paused = false,
+                activeLeases = nextLeases,
+            )
+        }
+        CompanionService.start(context)
+        onNotificationRefresh?.invoke()
+    }
+
+    @Synchronized
+    fun stopLocalTest(context: Context) {
+        val cur = _state.value
+        if (!cur.localTestActive && !cur.running) return
+        _state.update {
+            it.copy(
+                localTestActive = false,
+                localTestExpiresAtUnix = 0L,
+                localTestScopePackage = "",
+                localTestLeaseId = "",
+                localSelfSignedLeaseJson = null,
+                localSelfSignedApproverJson = null,
+                pairingCode = null,
+                pairingExpiresAtMs = 0L,
+                activeLeases = emptyList(),
+            )
+        }
+        if (cur.appMode == AppMode.CONTROLLER) {
+            CompanionService.stop(context)
+        }
+        onNotificationRefresh?.invoke()
+    }
+
+    @Synchronized
+    fun setNotifyUpdates(context: Context, enabled: Boolean) {
+        val cur = _state.value
+        val next = cur.copy(notifyUpdates = enabled)
+        persist(next)
+        _state.value = next
+        AppUpdater.syncNotificationChannel(context, enabled)
+    }
+
+    @Synchronized
+    fun setWifiPreDownloadUpdates(enabled: Boolean) {
+        val cur = _state.value
+        val next = cur.copy(wifiPreDownloadUpdates = enabled)
+        persist(next)
+        _state.value = next
+    }
+
+    fun requestAutoUpdate() {
+        _state.update { it.copy(autoUpdateRequested = true) }
+    }
+
+    fun consumeAutoUpdateRequest(): Boolean {
+        val req = _state.value.autoUpdateRequested
+        if (req) {
+            _state.update { it.copy(autoUpdateRequested = false) }
+        }
+        return req
     }
 
     @Synchronized
@@ -522,6 +622,8 @@ object CompanionState {
                 requireLease = ui.requireLease,
                 webhookUrl = ui.webhookUrl,
                 customUpdateFeedUrl = ui.customUpdateFeedUrl,
+                notifyUpdates = ui.notifyUpdates,
+                wifiPreDownloadUpdates = ui.wifiPreDownloadUpdates,
                 allowedCidrs = ui.allowedCidrs,
                 pairedHosts = ui.pairedHosts,
                 trustedApprovers = ui.trustedApprovers,
