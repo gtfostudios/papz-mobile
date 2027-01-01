@@ -151,6 +151,8 @@ pub struct BatchStep {
     #[serde(default)]
     pub include_wcag: bool,
     #[serde(default)]
+    pub strict_density: bool,
+    #[serde(default)]
     pub baseline: Option<PathBuf>,
     #[serde(default)]
     pub min_ssim: Option<f64>,
@@ -1366,7 +1368,15 @@ async fn execute_step_inner(
             }
         }
         "assert_audit" | "assert-audit" => {
-            let report = sess.audit(None, step.include_wcag).await?;
+            let report = sess
+                .audit_with_options(
+                    None,
+                    papz_mobile_ui::AuditOptions {
+                        include_wcag: step.include_wcag,
+                        strict_density: step.strict_density,
+                    },
+                )
+                .await?;
             let max_e = step.max_errors.unwrap_or(0);
             if report.errors > max_e {
                 bail!(

@@ -10,9 +10,10 @@ pub mod vision;
 pub mod xml;
 
 pub use audit::{
-    audit_mobile_ui, audit_mobile_ui_with_screenshot, audit_snapshot_with_screenshot,
-    wcag_contrast_ratio, wcag_passes_aa, wcag_passes_aaa, wcag_relative_luminance, AuditFinding,
-    AuditReport, AuditSeverity, MobileAuditReport, WcagContrastResult,
+    audit_mobile_ui, audit_mobile_ui_with_options, audit_mobile_ui_with_screenshot,
+    audit_snapshot_with_screenshot, wcag_contrast_ratio, wcag_passes_aa, wcag_passes_aaa,
+    wcag_relative_luminance, AuditFinding, AuditOptions, AuditReport, AuditSeverity,
+    MobileAuditReport, WcagContrastResult,
 };
 pub use report::{
     build_contact_sheet, build_visual_diff_strip, html_escape, render_qa_html_report, ContactTile,

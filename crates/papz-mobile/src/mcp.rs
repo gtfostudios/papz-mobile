@@ -630,18 +630,20 @@ fn core_tool_defs() -> Vec<Value> {
                     "absent": { "type": "boolean", "default": false },
                     "max_errors": { "type": "integer", "description": "Assert UI audit error count <= max_errors" },
                     "max_warnings": { "type": "integer", "description": "Assert UI audit warning count <= max_warnings" },
-                    "include_wcag": { "type": "boolean", "default": false, "description": "Include WCAG 2.1 contrast audit checks" }
+                    "include_wcag": { "type": "boolean", "default": false, "description": "Include WCAG 2.1 contrast audit checks" },
+                    "strict_density": { "type": "boolean", "default": false, "description": "Promote density and blank-media placeholder audit warnings to errors" }
                 }
             }),
         ),
         tool_def(
             "mobile_audit",
-            "Audit the current screen for <48dp touch targets, unlabeled controls, clipped bounds, overlaps, and optional WCAG 2.1 contrast.",
+            "Audit the current screen for <48dp touch targets, unlabeled controls, clipped bounds, overlaps, density/blank-media issues, and optional WCAG 2.1 contrast.",
             json!({
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "include_wcag": { "type": "boolean", "default": false, "description": "Capture screenshot and run WCAG 2.1 pixel-level text contrast checks" }
+                    "include_wcag": { "type": "boolean", "default": false, "description": "Capture screenshot and run WCAG 2.1 pixel-level text contrast checks" },
+                    "strict_density": { "type": "boolean", "default": false, "description": "Promote density and blank-media placeholder audit warnings to errors" }
                 }
             }),
         ),
@@ -1664,7 +1666,19 @@ async fn dispatch_tool(
                 .get("include_wcag")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let report = sess.audit(serial, include_wcag).await?;
+            let strict_density = args
+                .get("strict_density")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = sess
+                .audit_with_options(
+                    serial,
+                    papz_mobile_ui::AuditOptions {
+                        include_wcag,
+                        strict_density,
+                    },
+                )
+                .await?;
             if let Some(me) = max_errors {
                 if report.errors > me {
                     bail!(
@@ -1712,7 +1726,19 @@ async fn dispatch_tool(
                 .get("include_wcag")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let report = sess.audit(serial, include_wcag).await?;
+            let strict_density = args
+                .get("strict_density")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = sess
+                .audit_with_options(
+                    serial,
+                    papz_mobile_ui::AuditOptions {
+                        include_wcag,
+                        strict_density,
+                    },
+                )
+                .await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
         }
         "mobile_request_human_takeover" => {
@@ -3470,5 +3496,19 @@ mod tests {
 
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn mcp_audit_and_assert_tools_expose_strict_density_boolean() {
+        let tools = list_tools(McpMode::Standard, McpCapabilities::all());
+        for tool_name in ["mobile_audit", "mobile_assert"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap_or_else(|| panic!("missing MCP tool {tool_name}"));
+            let prop = &tool["inputSchema"]["properties"]["strict_density"];
+            assert_eq!(prop["type"], "boolean", "{tool_name} strict_density type");
+            assert_eq!(prop["default"], false, "{tool_name} strict_density default");
+        }
     }
 }

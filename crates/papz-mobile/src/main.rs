@@ -510,6 +510,9 @@ enum Commands {
         /// Also run WCAG 2.1 pixel contrast checks against a live screenshot
         #[arg(long)]
         wcag: bool,
+        /// Promote density and blank-media placeholder audit warnings to errors
+        #[arg(long)]
+        strict_density: bool,
     },
     /// Execute a JSON array of mobile steps in a single CLI invocation (or @steps.json)
     Batch {
@@ -582,7 +585,7 @@ enum Commands {
         #[arg(long)]
         level: Option<String>,
     },
-    /// Audit screen for <48dp touch targets, unlabeled controls, clipped bounds, overlaps, and optional WCAG 2.1 contrast
+    /// Audit screen for <48dp touch targets, unlabeled controls, clipped bounds, overlaps, density/blank-media issues, and optional WCAG 2.1 contrast
     Audit {
         /// Max findings shown in --ai mode (emits `> omitted=N` receipt if clipped)
         #[arg(long, default_value_t = 15)]
@@ -590,6 +593,9 @@ enum Commands {
         /// Capture screenshot and run WCAG 2.1 pixel-level contrast auditing
         #[arg(long)]
         wcag: bool,
+        /// Promote density and blank-media placeholder audit warnings to errors
+        #[arg(long)]
+        strict_density: bool,
     },
     /// Compare live screen against a baseline PNG using 8x8 SSIM heatmaps and optional 3-up diff strips
     VisualRegression {
@@ -751,6 +757,9 @@ enum Commands {
         /// Include WCAG 2.1 contrast auditing on every matrix screen
         #[arg(long)]
         wcag: bool,
+        /// Promote density and blank-media placeholder audit warnings to errors on every matrix screen
+        #[arg(long)]
+        strict_density: bool,
         /// Optional comma-separated virtual display viewports to sweep in isolation (e.g. `720x1280@320,1080x2400@420`)
         #[arg(long)]
         virtual_displays: Option<String>,
@@ -2781,8 +2790,17 @@ async fn run_cli_command(
             max_errors,
             max_warnings,
             wcag,
+            strict_density,
         } => {
-            let report = sess.audit(None, wcag).await?;
+            let report = sess
+                .audit_with_options(
+                    None,
+                    papz_mobile_ui::AuditOptions {
+                        include_wcag: wcag,
+                        strict_density,
+                    },
+                )
+                .await?;
             let pass_err = report.errors <= max_errors;
             let pass_warn = max_warnings.map(|mw| report.warnings <= mw).unwrap_or(true);
             let pass = pass_err && pass_warn;
@@ -2989,8 +3007,20 @@ async fn run_cli_command(
                 OutputMode::Ai | OutputMode::Human => print!("{text}"),
             }
         }
-        Commands::Audit { top, wcag } => {
-            let report = sess.audit(None, wcag).await?;
+        Commands::Audit {
+            top,
+            wcag,
+            strict_density,
+        } => {
+            let report = sess
+                .audit_with_options(
+                    None,
+                    papz_mobile_ui::AuditOptions {
+                        include_wcag: wcag,
+                        strict_density,
+                    },
+                )
+                .await?;
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputMode::Ai => {
@@ -2998,11 +3028,12 @@ async fn run_cli_command(
                     let shown = total.min(top.max(1));
                     let wcag_fail = report.wcag_checks.iter().filter(|c| !c.passes_aa).count();
                     println!(
-                        "@papz-mobile cmd=audit dpi={} interactive={} errors={} warnings={} wcag={} wcag_fail={}",
+                        "@papz-mobile cmd=audit dpi={} interactive={} errors={} warnings={} strict_density={} wcag={} wcag_fail={}",
                         report.density_dpi,
                         report.interactive_nodes,
                         report.errors,
                         report.warnings,
+                        strict_density,
                         report.wcag_checks.len(),
                         wcag_fail
                     );
@@ -3018,9 +3049,10 @@ async fn run_cli_command(
                     }
                     if total > shown {
                         println!(
-                            "> omitted={} next=\"papz-mobile audit {}--top {} --ai\"",
+                            "> omitted={} next=\"papz-mobile audit {}{}--top {} --ai\"",
                             total - shown,
                             if wcag { "--wcag " } else { "" },
+                            if strict_density { "--strict-density " } else { "" },
                             total
                         );
                     }
@@ -3801,6 +3833,7 @@ async fn run_cli_command(
             font_scales,
             html_out,
             wcag,
+            strict_density,
             virtual_displays,
         } => {
             let scales: Vec<f32> = font_scales
@@ -3828,6 +3861,7 @@ async fn run_cli_command(
                     &scales,
                     html_out.as_deref(),
                     wcag,
+                    strict_density,
                     &vd_specs,
                 )
                 .await?;
@@ -6399,5 +6433,55 @@ mod tests {
         assert!(ai_audit.contains("checked_64bit=1 failed_libs=1"));
         assert!(ai_audit.contains("lib/arm64-v8a/libcore.so\tarm64-v8a\ttrue\t4096\tfalse\t12288\tfalse\ttrue\tfalse"));
         assert!(ai_audit.contains("error\telf_pt_load_underaligned\tarm64-v8a"));
+    }
+
+    #[test]
+    fn cli_parses_strict_density_flag_on_audit_assert_audit_and_qa_matrix() {
+        // Large clap enum exceeds default 2 MiB test thread stack in unoptimized debug builds.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let audit = Cli::try_parse_from(["papz-mobile", "audit", "--strict-density", "--ai"])
+                    .expect("parse audit --strict-density");
+                match audit.command {
+                    Commands::Audit { strict_density, wcag, .. } => {
+                        assert!(strict_density);
+                        assert!(!wcag);
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+
+                let assert_audit = Cli::try_parse_from([
+                    "papz-mobile",
+                    "assert-audit",
+                    "--strict-density",
+                    "--max-errors",
+                    "0",
+                ])
+                .expect("parse assert-audit --strict-density");
+                match assert_audit.command {
+                    Commands::AssertAudit { strict_density, max_errors, .. } => {
+                        assert!(strict_density);
+                        assert_eq!(max_errors, 0);
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+
+                let matrix = Cli::try_parse_from([
+                    "papz-mobile",
+                    "qa-matrix",
+                    "-o",
+                    "/tmp/qa",
+                    "--strict-density",
+                ])
+                .expect("parse qa-matrix --strict-density");
+                match matrix.command {
+                    Commands::QaMatrix { strict_density, .. } => assert!(strict_density),
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            })
+            .expect("spawn parser thread")
+            .join()
+            .expect("parser thread panicked");
     }
 }

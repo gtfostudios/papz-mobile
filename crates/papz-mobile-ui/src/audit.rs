@@ -39,6 +39,16 @@ pub struct WcagContrastResult {
     pub passes_aaa: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditOptions {
+    /// Capture/inspect screenshot pixels for WCAG 2.1 text contrast checks.
+    #[serde(default)]
+    pub include_wcag: bool,
+    /// Promote density & blank-media placeholder findings from `Warn` to `Error`.
+    #[serde(default)]
+    pub strict_density: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileAuditReport {
     pub density_dpi: u32,
@@ -56,7 +66,14 @@ pub type AuditReport = MobileAuditReport;
 /// Runs fast deterministic mobile layout and accessibility checks against a `UiSnapshot`.
 #[must_use]
 pub fn audit_mobile_ui(snapshot: &UiSnapshot, density_dpi: u32) -> MobileAuditReport {
-    audit_mobile_ui_with_screenshot(snapshot, density_dpi, None, 0, 0, false)
+    audit_mobile_ui_with_options(
+        snapshot,
+        density_dpi,
+        None,
+        0,
+        0,
+        AuditOptions::default(),
+    )
 }
 
 /// Runs layout/a11y checks plus optional WCAG 2.1 pixel-level contrast auditing against a
@@ -74,13 +91,16 @@ pub fn audit_snapshot_with_screenshot(
         .filter(|s| s.is_finite() && *s > 0.0)
         .map(|s| (s * 160.0).round().clamp(120.0, 640.0) as u32)
         .unwrap_or(420);
-    audit_mobile_ui_with_screenshot(
+    audit_mobile_ui_with_options(
         snapshot,
         inferred_dpi,
         screenshot_bytes,
         screen_width,
         screen_height,
-        include_wcag,
+        AuditOptions {
+            include_wcag,
+            strict_density: false,
+        },
     )
 }
 
@@ -93,6 +113,30 @@ pub fn audit_mobile_ui_with_screenshot(
     screen_width: u32,
     screen_height: u32,
     include_wcag: bool,
+) -> MobileAuditReport {
+    audit_mobile_ui_with_options(
+        snapshot,
+        density_dpi,
+        screenshot_bytes,
+        screen_width,
+        screen_height,
+        AuditOptions {
+            include_wcag,
+            strict_density: false,
+        },
+    )
+}
+
+/// Runs layout, accessibility, deterministic density/blank-media rules, and optional WCAG 2.1
+/// pixel-level contrast auditing with explicit [`AuditOptions`].
+#[must_use]
+pub fn audit_mobile_ui_with_options(
+    snapshot: &UiSnapshot,
+    density_dpi: u32,
+    screenshot_bytes: Option<&[u8]>,
+    screen_width: u32,
+    screen_height: u32,
+    options: AuditOptions,
 ) -> MobileAuditReport {
     let dpi = if density_dpi == 0 { 420 } else { density_dpi };
     let mut findings = Vec::new();
@@ -227,22 +271,35 @@ pub fn audit_mobile_ui_with_screenshot(
     // 3. Jetpack Compose semantics & accessibility checks.
     run_compose_audit(snapshot, &interactive, &mut findings);
 
-    // 4. Optional WCAG 2.1 contrast audit against decoded PNG/WebP screenshot pixels.
+    // 4. Decode screenshot once when provided so both density/media checks and WCAG reuse pixels.
+    let decoded_rgba: Option<RgbaImage> = screenshot_bytes
+        .and_then(|bytes| image::load_from_memory(bytes).ok())
+        .map(|img| img.to_rgba8());
+
+    // 5. Deterministic density & blank-media placeholder checks (Warn by default, Error under strict_density).
+    run_density_and_media_audit(
+        snapshot,
+        decoded_rgba.as_ref(),
+        screen_width,
+        screen_height,
+        dpi,
+        options.strict_density,
+        &mut findings,
+    );
+
+    // 6. Optional WCAG 2.1 contrast audit against decoded PNG/WebP screenshot pixels.
     let mut wcag_checks = Vec::new();
-    if include_wcag {
-        if let Some(bytes) = screenshot_bytes {
-            if let Ok(decoded) = image::load_from_memory(bytes) {
-                let rgba = decoded.to_rgba8();
-                run_wcag_contrast_audit(
-                    snapshot,
-                    &rgba,
-                    screen_width,
-                    screen_height,
-                    dpi,
-                    &mut wcag_checks,
-                    &mut findings,
-                );
-            }
+    if options.include_wcag {
+        if let Some(rgba) = decoded_rgba.as_ref() {
+            run_wcag_contrast_audit(
+                snapshot,
+                rgba,
+                screen_width,
+                screen_height,
+                dpi,
+                &mut wcag_checks,
+                &mut findings,
+            );
         }
     }
 
@@ -413,6 +470,1150 @@ fn run_compose_audit(
                 detail: format!(
                     "clickable Compose {} (id={:?}) has empty text and contentDescription; provide contentDescription on Icon(...) or Modifier.semantics {{ contentDescription = \"...\" }}",
                     node.role, node.resource_id
+                ),
+            });
+        }
+    }
+}
+
+#[inline]
+fn px_to_dp(px: i32, density_dpi: u32) -> f64 {
+    f64::from(px) * 160.0 / f64::from(density_dpi.max(1))
+}
+
+#[inline]
+fn color_l1_dist(a: [u8; 3], b: [u8; 3]) -> u32 {
+    a[0].abs_diff(b[0]) as u32 + a[1].abs_diff(b[1]) as u32 + a[2].abs_diff(b[2]) as u32
+}
+
+fn horizontal_overlap_ratio(a: &Rect, b: &Rect) -> f64 {
+    let min_w = a.width().min(b.width());
+    if min_w <= 0 {
+        return 0.0;
+    }
+    let overlap = (a.right.min(b.right) - a.left.max(b.left)).max(0);
+    f64::from(overlap) / f64::from(min_w)
+}
+
+fn rect_contains(outer: &Rect, inner: &Rect) -> bool {
+    !outer.is_empty()
+        && !inner.is_empty()
+        && outer.left <= inner.left + 2
+        && outer.top <= inner.top + 2
+        && outer.right >= inner.right - 2
+        && outer.bottom >= inner.bottom - 2
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DetectedHairline {
+    y_start: u32,
+    y_end: u32,
+    x_start: u32,
+    x_end: u32,
+    below_bg: [u8; 3],
+}
+
+/// Runs the 5 deterministic density & blank-media placeholder rules:
+/// 1. `stacked-filter-chips`
+/// 2. `excessive-input-gap`
+/// 3. `excessive-divider-gap`
+/// 4. `excessive-row-or-card-padding`
+/// 5. `blank-media-placeholder`
+fn run_density_and_media_audit(
+    snapshot: &UiSnapshot,
+    img: Option<&RgbaImage>,
+    screen_width: u32,
+    screen_height: u32,
+    density_dpi: u32,
+    strict_density: bool,
+    findings: &mut Vec<AuditFinding>,
+) {
+    let severity = if strict_density {
+        AuditSeverity::Error
+    } else {
+        AuditSeverity::Warn
+    };
+
+    let logical_w = if screen_width > 0 {
+        screen_width
+    } else if snapshot.screen_width > 0 {
+        snapshot.screen_width
+    } else {
+        img.map_or(1080, RgbaImage::width)
+    };
+    let logical_h = if screen_height > 0 {
+        screen_height
+    } else if snapshot.screen_height > 0 {
+        snapshot.screen_height
+    } else {
+        img.map_or(2400, RgbaImage::height)
+    };
+
+    // 1. stacked-filter-chips: >=4 sibling filter/toggle chips wrapping across >=2 rows (>84dp).
+    check_stacked_filter_chips(snapshot, logical_w, logical_h, density_dpi, severity, findings);
+
+    // 2. excessive-input-gap: stacked editable inputs with vertical border-to-border gap >14dp.
+    check_excessive_input_gap(snapshot, density_dpi, severity, findings);
+
+    // 3. excessive-divider-gap: hairline dividers with >12dp dead space below or between switches.
+    check_excessive_divider_gap(
+        snapshot,
+        img,
+        logical_w,
+        logical_h,
+        density_dpi,
+        severity,
+        findings,
+    );
+
+    // 4. excessive-row-or-card-padding: bloated grouped rows (>68dp w/ <36dp text) or >18dp card/header top gap.
+    check_excessive_row_or_card_padding(
+        snapshot,
+        img,
+        logical_w,
+        logical_h,
+        density_dpi,
+        severity,
+        findings,
+    );
+
+    // 5. blank-media-placeholder: >=96x96dp media tiles with near-uniform monochrome interior.
+    if let Some(rgba) = img {
+        check_blank_media_placeholders(
+            snapshot,
+            rgba,
+            logical_w,
+            logical_h,
+            density_dpi,
+            severity,
+            findings,
+        );
+    }
+}
+
+fn check_stacked_filter_chips(
+    snapshot: &UiSnapshot,
+    logical_w: u32,
+    logical_h: u32,
+    density_dpi: u32,
+    severity: AuditSeverity,
+    findings: &mut Vec<AuditFinding>,
+) {
+    let vp_w_dp = px_to_dp(logical_w as i32, density_dpi).max(320.0);
+    let vp_h_dp = px_to_dp(logical_h as i32, density_dpi).max(480.0);
+
+    // Collect interactive chip-like candidates (excluding full-width buttons, switches, bottom nav).
+    let mut by_depth: HashMap<u16, Vec<&UiNode>> = HashMap::new();
+    for node in &snapshot.nodes {
+        if node.package == "com.android.systemui"
+            || node.bounds.is_empty()
+            || node.scrollable
+            || node.editable
+            || !(node.clickable || node.checkable)
+        {
+            continue;
+        }
+        let role_lc = node.role.to_ascii_lowercase();
+        if role_lc == "switch" || node.class_name.contains("Switch") {
+            continue;
+        }
+        let (w_dp, h_dp) = node.bounds.dp_size(density_dpi);
+        let top_dp = px_to_dp(node.bounds.top, density_dpi);
+        // Bottom nav tabs sit in the bottom 15% of the screen; filter chips live above that.
+        if top_dp > vp_h_dp * 0.85 {
+            continue;
+        }
+        let text = if !node.label.trim().is_empty() {
+            node.label.trim()
+        } else {
+            node.content_desc.trim()
+        };
+        let is_chip_role = node.checkable
+            || node.selected
+            || matches!(
+                role_lc.as_str(),
+                "checkbox" | "radio" | "tab" | "button" | "toggle" | "chip"
+            );
+        if is_chip_role
+            && !text.is_empty()
+            && text.chars().count() <= 32
+            && w_dp >= 36.0
+            && f64::from(w_dp) <= (vp_w_dp * 0.72).min(240.0)
+            && (28.0..=60.0).contains(&h_dp)
+        {
+            by_depth.entry(node.depth).or_default().push(node);
+        }
+    }
+
+    for mut peers in by_depth.into_values() {
+        if peers.len() < 4 {
+            continue;
+        }
+        peers.sort_by_key(|n| (n.bounds.top, n.bounds.left));
+
+        // Partition into vertically contiguous spatial clusters (gap <= 24dp).
+        let mut clusters: Vec<Vec<&UiNode>> = Vec::new();
+        for node in peers {
+            let attach = clusters.last().is_some_and(|cluster| {
+                let max_bottom = cluster.iter().map(|n| n.bounds.bottom).max().unwrap_or(0);
+                px_to_dp(node.bounds.top - max_bottom, density_dpi) <= 24.0
+            });
+            if attach {
+                if let Some(cluster) = clusters.last_mut() {
+                    cluster.push(node);
+                }
+            } else {
+                clusters.push(vec![node]);
+            }
+        }
+
+        for cluster in clusters {
+            if cluster.len() < 4 {
+                continue;
+            }
+            // Group into visual rows by center-Y proximity (<= 20dp).
+            let mut rows: Vec<(f64, Vec<&UiNode>)> = Vec::new();
+            for node in &cluster {
+                let cy_dp = px_to_dp((node.bounds.top + node.bounds.bottom) / 2, density_dpi);
+                if let Some(row) = rows.iter_mut().find(|(rcy, _)| (*rcy - cy_dp).abs() <= 20.0) {
+                    row.1.push(*node);
+                } else {
+                    rows.push((cy_dp, vec![*node]));
+                }
+            }
+            let row_count = rows.len();
+            let has_multi_chip_row = rows.iter().any(|(_, r)| r.len() >= 2);
+            let min_top = cluster.iter().map(|n| n.bounds.top).min().unwrap_or(0);
+            let max_bottom = cluster.iter().map(|n| n.bounds.bottom).max().unwrap_or(0);
+            let combined_h_dp = px_to_dp(max_bottom - min_top, density_dpi);
+
+            if row_count >= 2 && has_multi_chip_row && combined_h_dp > 84.0 {
+                let first = cluster[0];
+                findings.push(AuditFinding {
+                    severity,
+                    rule: "stacked-filter-chips".to_string(),
+                    ref_id: first.ref_id.clone(),
+                    detail: format!(
+                        "{} sibling filter chips wrap across {} rows ({:.1}dp > 84dp); replace with a compact dropdown or single-row segmented control",
+                        cluster.len(),
+                        row_count,
+                        combined_h_dp
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn is_editable_input_node(node: &UiNode) -> bool {
+    if node.package == "com.android.systemui" || node.bounds.is_empty() {
+        return false;
+    }
+    let role_lc = node.role.to_ascii_lowercase();
+    node.editable
+        || node.class_name.contains("EditText")
+        || matches!(role_lc.as_str(), "textfield" | "input" | "edittext")
+}
+
+fn check_excessive_input_gap(
+    snapshot: &UiSnapshot,
+    density_dpi: u32,
+    severity: AuditSeverity,
+    findings: &mut Vec<AuditFinding>,
+) {
+    let mut inputs: Vec<&UiNode> = snapshot
+        .nodes
+        .iter()
+        .filter(|n| is_editable_input_node(n))
+        .collect();
+    if inputs.len() < 2 {
+        return;
+    }
+    inputs.sort_by_key(|n| (n.bounds.top, n.bounds.left));
+
+    for pair in inputs.windows(2) {
+        let prev = pair[0];
+        let curr = pair[1];
+        if horizontal_overlap_ratio(&prev.bounds, &curr.bounds) < 0.50 {
+            continue;
+        }
+        let gap_px = curr.bounds.top - prev.bounds.bottom;
+        if gap_px <= 0 {
+            continue;
+        }
+        let gap_dp = px_to_dp(gap_px, density_dpi);
+        if gap_dp <= 14.0 || gap_dp > 80.0 {
+            continue;
+        }
+
+        // Guard: skip if an intervening heading, button, or switch separates two distinct form groups.
+        let has_intervening_control = snapshot.nodes.iter().any(|n| {
+            n.ref_id != prev.ref_id
+                && n.ref_id != curr.ref_id
+                && !n.bounds.is_empty()
+                && n.bounds.top >= prev.bounds.bottom - 2
+                && n.bounds.bottom <= curr.bounds.top + 2
+                && horizontal_overlap_ratio(&n.bounds, &prev.bounds) >= 0.25
+                && (n.clickable || n.checkable || !n.label.trim().is_empty())
+        });
+        if has_intervening_control {
+            continue;
+        }
+
+        findings.push(AuditFinding {
+            severity,
+            rule: "excessive-input-gap".to_string(),
+            ref_id: format!("{}+{}", prev.ref_id, curr.ref_id),
+            detail: format!(
+                "stacked editable inputs {:?} and {:?} have {:.1}dp vertical gap (> 14dp; tighten stacked field spacing to <= 6-10dp)",
+                prev.label, curr.label, gap_dp
+            ),
+        });
+    }
+}
+
+fn sample_row_mode_rgb(img: &RgbaImage, y: u32, x0: u32, x1: u32, step: u32) -> Option<[u8; 3]> {
+    if y >= img.height() || x1 <= x0 {
+        return None;
+    }
+    let mut buckets: HashMap<u16, ColorBucket> = HashMap::new();
+    let mut x = x0;
+    while x < x1 {
+        let px = img.get_pixel(x, y).0;
+        let rgb = [px[0], px[1], px[2]];
+        buckets.entry(quantize_rgb5(rgb)).or_default().add(rgb);
+        x += step.max(1);
+    }
+    buckets.values().max_by_key(|b| b.count).map(ColorBucket::mean_rgb)
+}
+
+fn row_uniform_match_fraction(
+    img: &RgbaImage,
+    y: u32,
+    x0: u32,
+    x1: u32,
+    target: [u8; 3],
+    max_dist: u32,
+    step: u32,
+) -> f64 {
+    if y >= img.height() || x1 <= x0 {
+        return 0.0;
+    }
+    let mut matched = 0u32;
+    let mut total = 0u32;
+    let mut x = x0;
+    while x < x1 {
+        let px = img.get_pixel(x, y).0;
+        if color_l1_dist([px[0], px[1], px[2]], target) <= max_dist {
+            matched += 1;
+        }
+        total += 1;
+        x += step.max(1);
+    }
+    if total == 0 {
+        0.0
+    } else {
+        f64::from(matched) / f64::from(total)
+    }
+}
+
+/// Scans an image for interior horizontal hairline dividers (`1..=3px` thick, spanning >60% of
+/// image width, with identical background color immediately above and below the hairline so card
+/// outer borders are excluded).
+fn detect_horizontal_hairlines(
+    img: &RgbaImage,
+    logical_h: u32,
+    density_dpi: u32,
+) -> Vec<DetectedHairline> {
+    let (img_w, img_h) = img.dimensions();
+    if img_w < 32 || img_h < 64 {
+        return Vec::new();
+    }
+    let py_to_dp = (f64::from(logical_h) / f64::from(img_h)) * 160.0 / f64::from(density_dpi.max(1));
+    let vp_h_dp = f64::from(img_h) * py_to_dp;
+    let y_min = ((36.0 / py_to_dp).round() as u32).clamp(4, img_h.saturating_sub(8));
+    let y_max = (((vp_h_dp - 80.0).max(40.0) / py_to_dp).round() as u32)
+        .clamp(y_min, img_h.saturating_sub(6));
+    let min_span = ((f64::from(img_w) * 0.60).ceil() as u32).max(16);
+    let max_thickness = (3.0_f64.max((2.0 / py_to_dp).ceil())).min(5.0) as u32;
+
+    let mut result = Vec::new();
+    let mut y = y_min;
+    while y < y_max {
+        // Find longest uniform horizontal run on scanline y.
+        let mut best_start = 0u32;
+        let mut best_len = 0u32;
+        let mut best_rgb = [0u8; 3];
+        let mut run_start = 0u32;
+        let first_px = img.get_pixel(0, y).0;
+        let mut run_rgb = [first_px[0], first_px[1], first_px[2]];
+
+        for x in 1..img_w {
+            let px = img.get_pixel(x, y).0;
+            let rgb = [px[0], px[1], px[2]];
+            if color_l1_dist(rgb, run_rgb) > 18 {
+                let len = x - run_start;
+                if len > best_len {
+                    best_len = len;
+                    best_start = run_start;
+                    best_rgb = run_rgb;
+                }
+                run_start = x;
+                run_rgb = rgb;
+            }
+        }
+        let tail_len = img_w - run_start;
+        if tail_len > best_len {
+            best_len = tail_len;
+            best_start = run_start;
+            best_rgb = run_rgb;
+        }
+
+        if best_len < min_span {
+            y += 1;
+            continue;
+        }
+        let x0 = best_start;
+        let x1 = best_start + best_len;
+        let step = (best_len / 64).max(1);
+
+        // Measure vertical thickness of this uniform line.
+        let mut y_end = y + 1;
+        while y_end < y_max && (y_end - y) <= max_thickness + 1 {
+            let frac = row_uniform_match_fraction(img, y_end, x0, x1, best_rgb, 18, step);
+            if frac >= 0.94 {
+                y_end += 1;
+            } else {
+                break;
+            }
+        }
+        let thickness = y_end - y;
+        if thickness < 1 || thickness > max_thickness {
+            y = y_end;
+            continue;
+        }
+
+        // Guard: an interior hairline divider has the SAME background directly above and below it,
+        // and the line itself contrasts visibly against that background (excludes card borders).
+        let above_y = y.saturating_sub(2);
+        let below_y = (y_end + 1).min(img_h - 1);
+        if let (Some(above_bg), Some(below_bg)) = (
+            sample_row_mode_rgb(img, above_y, x0, x1, step),
+            sample_row_mode_rgb(img, below_y, x0, x1, step),
+        ) {
+            if color_l1_dist(above_bg, below_bg) <= 18
+                && color_l1_dist(best_rgb, above_bg) >= 10
+                && color_l1_dist(best_rgb, below_bg) >= 10
+            {
+                result.push(DetectedHairline {
+                    y_start: y,
+                    y_end,
+                    x_start: x0,
+                    x_end: x1,
+                    below_bg,
+                });
+            }
+        }
+
+        y = y_end;
+    }
+
+    result
+}
+
+fn is_toggle_row_node(node: &UiNode, density_dpi: u32) -> bool {
+    if node.package == "com.android.systemui" || node.bounds.is_empty() {
+        return false;
+    }
+    let role_lc = node.role.to_ascii_lowercase();
+    if role_lc == "switch" || node.class_name.contains("Switch") {
+        return true;
+    }
+    let (w_dp, h_dp) = node.bounds.dp_size(density_dpi);
+    node.checkable && w_dp >= 160.0 && (36.0..=96.0).contains(&h_dp)
+}
+
+fn check_excessive_divider_gap(
+    snapshot: &UiSnapshot,
+    img: Option<&RgbaImage>,
+    logical_w: u32,
+    logical_h: u32,
+    density_dpi: u32,
+    severity: AuditSeverity,
+    findings: &mut Vec<AuditFinding>,
+) {
+    let mut flagged_toggle_divider_ys: Vec<u32> = Vec::new();
+    let hairlines = img
+        .map(|rgba| detect_horizontal_hairlines(rgba, logical_h, density_dpi))
+        .unwrap_or_default();
+
+    // 1. Flag hairline dividers drawn between adjacent Switch / Toggleable rows inside a toggle group.
+    let mut toggles: Vec<&UiNode> = snapshot
+        .nodes
+        .iter()
+        .filter(|n| is_toggle_row_node(n, density_dpi))
+        .collect();
+    toggles.sort_by_key(|n| (n.bounds.top, n.bounds.left));
+
+    if toggles.len() >= 2 {
+        let img_h = img.map_or(logical_h, RgbaImage::height);
+        let sy = f64::from(img_h) / f64::from(logical_h.max(1));
+
+        for pair in toggles.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            if a.depth.abs_diff(b.depth) > 1 {
+                continue;
+            }
+            if horizontal_overlap_ratio(&a.bounds, &b.bounds) < 0.40 {
+                continue;
+            }
+            let gap_dp = px_to_dp(b.bounds.top - a.bounds.bottom, density_dpi);
+            if gap_dp > 28.0 {
+                continue;
+            }
+
+            let y_lo_px = ((f64::from(a.bounds.bottom) - 4.0 * f64::from(density_dpi) / 160.0) * sy)
+                .floor()
+                .max(0.0) as u32;
+            let y_hi_px = ((f64::from(b.bounds.top) + 4.0 * f64::from(density_dpi) / 160.0) * sy)
+                .ceil() as u32;
+
+            let pixel_divider = hairlines
+                .iter()
+                .find(|h| h.y_start >= y_lo_px && h.y_start <= y_hi_px);
+            let tree_divider = snapshot.nodes.iter().any(|n| {
+                n.ref_id != a.ref_id
+                    && n.ref_id != b.ref_id
+                    && !n.bounds.is_empty()
+                    && !n.clickable
+                    && !n.checkable
+                    && n.label.trim().is_empty()
+                    && {
+                        let (w_dp, h_dp) = n.bounds.dp_size(density_dpi);
+                        h_dp <= 3.0
+                            && f64::from(w_dp) >= px_to_dp(logical_w as i32, density_dpi) * 0.50
+                            && n.bounds.top >= a.bounds.bottom - 6
+                            && n.bounds.bottom <= b.bounds.top + 6
+                    }
+            });
+
+            if pixel_divider.is_some() || tree_divider {
+                if let Some(hl) = pixel_divider {
+                    flagged_toggle_divider_ys.push(hl.y_start);
+                }
+                findings.push(AuditFinding {
+                    severity,
+                    rule: "excessive-divider-gap".to_string(),
+                    ref_id: format!("{}+{}", a.ref_id, b.ref_id),
+                    detail: format!(
+                        "hairline divider drawn between adjacent toggle rows {:?} and {:?}; omit dividers between switches inside a toggle group",
+                        a.label, b.label
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2. Measure uniform empty background rows directly underneath each detected hairline divider.
+    if let Some(rgba) = img {
+        let (_, img_h) = rgba.dimensions();
+        let py_to_dp =
+            (f64::from(logical_h) / f64::from(img_h.max(1))) * 160.0 / f64::from(density_dpi.max(1));
+        let max_scan_px = ((64.0 / py_to_dp).ceil() as u32).max(8);
+
+        for hl in &hairlines {
+            if flagged_toggle_divider_ys.contains(&hl.y_start) {
+                continue;
+            }
+            let inset_x0 = hl.x_start.saturating_add(4);
+            let inset_x1 = hl.x_end.saturating_sub(4);
+            if inset_x1 <= inset_x0 + 8 {
+                continue;
+            }
+            let step = ((inset_x1 - inset_x0) / 64).max(1);
+
+            let mut empty_rows = 0u32;
+            let mut hit_content = false;
+            let mut scan_y = hl.y_end;
+            let scan_limit = (hl.y_end + max_scan_px).min(img_h);
+
+            while scan_y < scan_limit {
+                let frac =
+                    row_uniform_match_fraction(rgba, scan_y, inset_x0, inset_x1, hl.below_bg, 16, step);
+                if frac >= 0.985 {
+                    empty_rows += 1;
+                    scan_y += 1;
+                } else {
+                    // Distinguish real content from a uniform transition to outer canvas background.
+                    let row_mode = sample_row_mode_rgb(rgba, scan_y, inset_x0, inset_x1, step);
+                    let is_uniform_other_bg = row_mode.is_some_and(|mode| {
+                        row_uniform_match_fraction(rgba, scan_y, inset_x0, inset_x1, mode, 14, step)
+                            >= 0.98
+                    });
+                    hit_content = !is_uniform_other_bg;
+                    break;
+                }
+            }
+
+            let dead_dp = f64::from(empty_rows) * py_to_dp;
+            if hit_content && dead_dp > 12.0 {
+                let y_dp = f64::from(hl.y_start) * py_to_dp;
+                findings.push(AuditFinding {
+                    severity,
+                    rule: "excessive-divider-gap".to_string(),
+                    ref_id: format!("divider@y{:.0}dp", y_dp),
+                    detail: format!(
+                        "horizontal divider at y={:.0}dp has {:.1}dp empty background dead space underneath (> 12dp; tighten post-divider top padding to <= 8-10dp)",
+                        y_dp, dead_dp
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn check_excessive_row_or_card_padding(
+    snapshot: &UiSnapshot,
+    img: Option<&RgbaImage>,
+    logical_w: u32,
+    logical_h: u32,
+    density_dpi: u32,
+    severity: AuditSeverity,
+    findings: &mut Vec<AuditFinding>,
+) {
+    let vp_w_dp = px_to_dp(logical_w as i32, density_dpi).max(320.0);
+
+    // 4a. Grouped vertical list/settings/label rows where total height > 68dp while inner text < 36dp.
+    let wide_rows: Vec<&UiNode> = snapshot
+        .nodes
+        .iter()
+        .filter(|n| {
+            if n.package == "com.android.systemui"
+                || n.bounds.is_empty()
+                || n.scrollable
+                || n.editable
+            {
+                return false;
+            }
+            let (w_dp, h_dp) = n.bounds.dp_size(density_dpi);
+            f64::from(w_dp) >= vp_w_dp * 0.65 && (44.0..=140.0).contains(&h_dp)
+        })
+        .collect();
+
+    for row in &wide_rows {
+        let (_, row_h_dp) = row.bounds.dp_size(density_dpi);
+        if row_h_dp <= 68.0 {
+            continue;
+        }
+        // Require row to be either interactive (clickable/checkable) or part of a grouped stack
+        // of >=2 peer rows at the same depth so standalone hero/empty cards are never flagged.
+        let has_stacked_peer = wide_rows.iter().any(|other| {
+            other.ref_id != row.ref_id
+                && other.depth == row.depth
+                && horizontal_overlap_ratio(&row.bounds, &other.bounds) >= 0.70
+                && {
+                    let gap = (other.bounds.top - row.bounds.bottom)
+                        .max(row.bounds.top - other.bounds.bottom);
+                    gap >= -2 && px_to_dp(gap.max(0), density_dpi) <= 20.0
+                }
+        });
+        if !(row.clickable || row.checkable || has_stacked_peer) {
+            continue;
+        }
+
+        // Guard: skip rows hosting large media thumbnails (>=56x56dp) or stacked vertical action buttons.
+        let has_large_media_child = snapshot.nodes.iter().any(|c| {
+            c.ref_id != row.ref_id
+                && rect_contains(&row.bounds, &c.bounds)
+                && c.role.eq_ignore_ascii_case("image")
+                && {
+                    let (cw, ch) = c.bounds.dp_size(density_dpi);
+                    cw >= 56.0 && ch >= 56.0
+                }
+        });
+        if has_large_media_child {
+            continue;
+        }
+
+        // Check enclosed child text nodes first (unmerged hierarchy).
+        let child_texts: Vec<&UiNode> = snapshot
+            .nodes
+            .iter()
+            .filter(|c| {
+                c.ref_id != row.ref_id
+                    && c.depth > row.depth
+                    && rect_contains(&row.bounds, &c.bounds)
+                    && !c.label.trim().is_empty()
+                    && !c.role.eq_ignore_ascii_case("image")
+            })
+            .collect();
+
+        if !child_texts.is_empty() {
+            let min_t = child_texts.iter().map(|c| c.bounds.top).min().unwrap_or(0);
+            let max_b = child_texts
+                .iter()
+                .map(|c| c.bounds.bottom)
+                .max()
+                .unwrap_or(0);
+            let text_h_dp = px_to_dp(max_b - min_t, density_dpi);
+            if text_h_dp > 0.0 && text_h_dp < 36.0 {
+                let row_label = if !row.label.trim().is_empty() {
+                    row.label.as_str()
+                } else {
+                    child_texts[0].label.as_str()
+                };
+                findings.push(AuditFinding {
+                    severity,
+                    rule: "excessive-row-or-card-padding".to_string(),
+                    ref_id: row.ref_id.clone(),
+                    detail: format!(
+                        "grouped row {:?} is {:.1}dp tall (> 68dp) while inner text spans only {:.1}dp (< 36dp); tighten row vertical padding to 10dp",
+                        row_label, row_h_dp, text_h_dp
+                    ),
+                });
+            }
+            continue;
+        }
+
+        // Merged leaf row fallback (Compose `mergeDescendants = true`): measure vertical ink span in screenshot.
+        if let Some(rgba) = img {
+            if !row.label.trim().is_empty() && row.label.lines().count() <= 2 {
+                if let Some((x0, y0, x1, y1)) = map_bounds_to_image(
+                    row.bounds,
+                    logical_w,
+                    logical_h,
+                    rgba.width(),
+                    rgba.height(),
+                ) {
+                    if let Some(ink_h_dp) =
+                        measure_row_ink_height_dp(rgba, x0, y0, x1, y1, logical_h, density_dpi)
+                    {
+                        if ink_h_dp > 4.0 && ink_h_dp < 36.0 {
+                            findings.push(AuditFinding {
+                                severity,
+                                rule: "excessive-row-or-card-padding".to_string(),
+                                ref_id: row.ref_id.clone(),
+                                detail: format!(
+                                    "grouped row {:?} is {:.1}dp tall (> 68dp) while rendered text ink spans only {:.1}dp (< 36dp); tighten row vertical padding to 10dp",
+                                    row.label, row_h_dp, ink_h_dp
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4b-1. Section-header-to-card/row gap > 18dp (catches double-stacked header + card top spacing).
+    for header in &snapshot.nodes {
+        if header.package == "com.android.systemui"
+            || header.bounds.is_empty()
+            || header.clickable
+            || header.checkable
+            || header.editable
+        {
+            continue;
+        }
+        let role_lc = header.role.to_ascii_lowercase();
+        if role_lc != "text" && role_lc != "heading" {
+            continue;
+        }
+        let text = header.label.trim();
+        let (_, h_dp) = header.bounds.dp_size(density_dpi);
+        let left_dp = px_to_dp(header.bounds.left, density_dpi);
+        let top_dp = px_to_dp(header.bounds.top, density_dpi);
+        if text.is_empty()
+            || text.chars().count() > 36
+            || text.contains('\n')
+            || h_dp > 28.0
+            || left_dp > 40.0
+            || top_dp < 56.0
+        {
+            continue;
+        }
+
+        // Only evaluate headers directly above a wide grouped card or interactive row (>=65% viewport width).
+        let nearest_card_or_row = snapshot
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.ref_id != header.ref_id
+                    && n.package != "com.android.systemui"
+                    && !n.bounds.is_empty()
+                    && n.bounds.top >= header.bounds.bottom
+                    && {
+                        let (nw_dp, nh_dp) = n.bounds.dp_size(density_dpi);
+                        f64::from(nw_dp) >= vp_w_dp * 0.65
+                            && nh_dp >= 44.0
+                            && (n.clickable || n.checkable || nh_dp >= 64.0)
+                    }
+            })
+            .min_by_key(|n| n.bounds.top);
+
+        if let Some(target) = nearest_card_or_row {
+            let gap_dp = px_to_dp(target.bounds.top - header.bounds.bottom, density_dpi);
+            if gap_dp > 18.0 && gap_dp <= 56.0 {
+                // Guard: skip if another visible node already occupies the space between header and target.
+                let occupied = snapshot.nodes.iter().any(|n| {
+                    n.ref_id != header.ref_id
+                        && n.ref_id != target.ref_id
+                        && !n.bounds.is_empty()
+                        && n.bounds.top >= header.bounds.bottom - 2
+                        && n.bounds.bottom <= target.bounds.top + 2
+                        && (!n.label.trim().is_empty() || n.clickable || n.checkable)
+                });
+                if !occupied {
+                    findings.push(AuditFinding {
+                        severity,
+                        rule: "excessive-row-or-card-padding".to_string(),
+                        ref_id: header.ref_id.clone(),
+                        detail: format!(
+                            "section header {:?} has {:.1}dp dead vertical gap before next card/row (> 18dp; target 6-12dp header-to-card spacing)",
+                            text, gap_dp
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4b-2. Card top border to first visible ink/chip > 18dp (pixel scan for double-stacked card top padding).
+    if let Some(rgba) = img {
+        check_card_top_dead_space_pixels(rgba, logical_h, density_dpi, severity, findings);
+    }
+}
+
+fn measure_row_ink_height_dp(
+    img: &RgbaImage,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    logical_h: u32,
+    density_dpi: u32,
+) -> Option<f64> {
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    if w < 24 || h < 16 {
+        return None;
+    }
+    let step = (w / 64).max(1);
+    let bg = sample_row_mode_rgb(img, y0 + 2.min(h - 1), x0 + 4, x1 - 4, step)?;
+    // Sample central horizontal text band (15%..72%) to avoid leading icons and trailing switches.
+    let tx0 = x0 + (w * 15 / 100);
+    let tx1 = x0 + (w * 72 / 100);
+    let mut first_ink: Option<u32> = None;
+    let mut last_ink: Option<u32> = None;
+
+    for y in (y0 + 2)..y1.saturating_sub(2) {
+        let mut has_ink = false;
+        let mut x = tx0;
+        while x < tx1 {
+            let px = img.get_pixel(x, y).0;
+            if color_l1_dist([px[0], px[1], px[2]], bg) > 24 {
+                has_ink = true;
+                break;
+            }
+            x += step;
+        }
+        if has_ink {
+            first_ink.get_or_insert(y);
+            last_ink = Some(y);
+        }
+    }
+
+    let (top, bot) = (first_ink?, last_ink?);
+    let py_to_dp =
+        (f64::from(logical_h) / f64::from(img.height().max(1))) * 160.0 / f64::from(density_dpi.max(1));
+    Some(f64::from(bot - top + 1) * py_to_dp)
+}
+
+fn check_card_top_dead_space_pixels(
+    img: &RgbaImage,
+    logical_h: u32,
+    density_dpi: u32,
+    severity: AuditSeverity,
+    findings: &mut Vec<AuditFinding>,
+) {
+    let (img_w, img_h) = img.dimensions();
+    if img_w < 32 || img_h < 64 {
+        return;
+    }
+    let py_to_dp = (f64::from(logical_h) / f64::from(img_h)) * 160.0 / f64::from(density_dpi.max(1));
+    let vp_h_dp = f64::from(img_h) * py_to_dp;
+    let y_min = ((48.0 / py_to_dp).round() as u32).clamp(4, img_h.saturating_sub(8));
+    let y_max = (((vp_h_dp - 80.0).max(52.0) / py_to_dp).round() as u32)
+        .clamp(y_min, img_h.saturating_sub(8));
+    let min_span = ((f64::from(img_w) * 0.65).ceil() as u32).max(24);
+    let max_scan_px = ((60.0 / py_to_dp).ceil() as u32).max(12);
+
+    let mut y = y_min;
+    while y < y_max {
+        // Locate a card top border: uniform horizontal edge spanning >=65% width where canvas above
+        // transitions to a distinct, brighter/neutral card surface below (e.g., #000000 -> #121214).
+        let x0 = img_w / 10;
+        let x1 = img_w - x0;
+        let step = ((x1 - x0) / 48).max(1);
+
+        let above_y = y.saturating_sub(2);
+        let below_y = (y + 3).min(img_h - 1);
+        let (Some(above_bg), Some(below_bg)) = (
+            sample_row_mode_rgb(img, above_y, x0, x1, step),
+            sample_row_mode_rgb(img, below_y, x0, x1, step),
+        ) else {
+            y += 1;
+            continue;
+        };
+
+        let above_uniform = row_uniform_match_fraction(img, above_y, x0, x1, above_bg, 12, step);
+        let below_uniform = row_uniform_match_fraction(img, below_y, x0, x1, below_bg, 12, step);
+        let border_line_rgb = sample_row_mode_rgb(img, y, x0, x1, step).unwrap_or(below_bg);
+        let border_uniform = row_uniform_match_fraction(img, y, x0, x1, border_line_rgb, 14, step);
+
+        // Distinct card fill below vs canvas above, with a crisp horizontal top edge.
+        let is_card_top = above_uniform >= 0.96
+            && below_uniform >= 0.96
+            && border_uniform >= 0.94
+            && color_l1_dist(above_bg, below_bg) >= 12
+            && (x1 - x0) >= min_span
+            && below_bg[0] as u32 + below_bg[1] as u32 + below_bg[2] as u32
+                > above_bg[0] as u32 + above_bg[1] as u32 + above_bg[2] as u32;
+
+        if !is_card_top {
+            y += 1;
+            continue;
+        }
+
+        // Skip border pixels (1..3px) then count uniform card-bg dead rows before first ink/chip.
+        let mut scan_y = y + 1;
+        while scan_y < (y + 4).min(img_h)
+            && row_uniform_match_fraction(img, scan_y, x0, x1, below_bg, 12, step) < 0.96
+        {
+            scan_y += 1;
+        }
+        let interior_start = scan_y;
+        let mut empty_rows = 0u32;
+        let mut hit_content = false;
+        let scan_limit = (interior_start + max_scan_px).min(img_h);
+
+        while scan_y < scan_limit {
+            let frac = row_uniform_match_fraction(img, scan_y, x0, x1, below_bg, 14, step);
+            if frac >= 0.985 {
+                empty_rows += 1;
+                scan_y += 1;
+            } else {
+                // Verify we hit actual content (not the card's bottom border returning to canvas).
+                let row_mode = sample_row_mode_rgb(img, scan_y, x0, x1, step);
+                let is_back_to_canvas = row_mode.is_some_and(|m| color_l1_dist(m, above_bg) <= 18);
+                hit_content = !is_back_to_canvas;
+                break;
+            }
+        }
+
+        let top_dead_dp = f64::from(empty_rows) * py_to_dp;
+        // Guard: cap at <= 48dp so centered empty-state cards (typically 24dp icon + centered padding
+        // or tall hero boxes) are not confused with double-stacked 20-40dp card header padding.
+        if hit_content && top_dead_dp > 18.0 && top_dead_dp <= 48.0 {
+            let y_dp = f64::from(y) * py_to_dp;
+            findings.push(AuditFinding {
+                severity,
+                rule: "excessive-row-or-card-padding".to_string(),
+                ref_id: format!("card@y{:.0}dp", y_dp),
+                detail: format!(
+                    "card top border at y={:.0}dp has {:.1}dp dead vertical padding before first visible content (> 18dp; avoid stacking card top padding with 48dp action alignment)",
+                    y_dp, top_dead_dp
+                ),
+            });
+        }
+
+        // Advance past this card's top padding region so we don't re-trigger on the same border.
+        y = (scan_y + 2).max(y + 4);
+    }
+}
+
+fn is_media_keyword(text: &str) -> bool {
+    let lc = text.to_ascii_lowercase();
+    [
+        "poster",
+        "cover",
+        "artwork",
+        "thumbnail",
+        "backdrop",
+        "album",
+        "book",
+        "movie",
+        "episode",
+        "show",
+        "media",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
+fn is_empty_state_copy(text: &str) -> bool {
+    let lc = text.to_ascii_lowercase();
+    [
+        "empty",
+        "nothing here",
+        "all clear",
+        "no items",
+        "no results",
+        "sign in",
+        "welcome",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
+/// Computes `(max_channel_std, unique_rgb5_buckets)` over a cropped interior region.
+fn region_color_variance(img: &RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32) -> Option<(f64, usize)> {
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let step = (w.max(h) / 48).max(1);
+    let mut n = 0.0_f64;
+    let mut sum = [0.0_f64; 3];
+    let mut sum_sq = [0.0_f64; 3];
+    let mut buckets: HashMap<u16, u32> = HashMap::new();
+
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let px = img.get_pixel(x, y).0;
+            let rgb = [px[0], px[1], px[2]];
+            *buckets.entry(quantize_rgb5(rgb)).or_default() += 1;
+            for c in 0..3 {
+                let v = f64::from(rgb[c]);
+                sum[c] += v;
+                sum_sq[c] += v * v;
+            }
+            n += 1.0;
+            x += step;
+        }
+        y += step;
+    }
+
+    if n < 16.0 {
+        return None;
+    }
+    let mut max_std = 0.0_f64;
+    for c in 0..3 {
+        let mean = sum[c] / n;
+        let var = (sum_sq[c] / n - mean * mean).max(0.0);
+        max_std = max_std.max(var.sqrt());
+    }
+    Some((max_std, buckets.len()))
+}
+
+fn check_blank_media_placeholders(
+    snapshot: &UiSnapshot,
+    img: &RgbaImage,
+    logical_w: u32,
+    logical_h: u32,
+    density_dpi: u32,
+    severity: AuditSeverity,
+    findings: &mut Vec<AuditFinding>,
+) {
+    let (img_w, img_h) = img.dimensions();
+    if img_w == 0 || img_h == 0 {
+        return;
+    }
+    let vp_w_dp = px_to_dp(logical_w as i32, density_dpi).max(320.0);
+    let vp_h_dp = px_to_dp(logical_h as i32, density_dpi).max(480.0);
+
+    // Precompute large tile nodes (>=96x96dp, non-fullscreen) for peer-grid/carousel detection.
+    let large_tiles: Vec<&UiNode> = snapshot
+        .nodes
+        .iter()
+        .filter(|n| {
+            if n.package == "com.android.systemui" || n.bounds.is_empty() || n.scrollable {
+                return false;
+            }
+            let (w_dp, h_dp) = n.bounds.dp_size(density_dpi);
+            w_dp >= 96.0
+                && h_dp >= 96.0
+                && !(f64::from(w_dp) >= vp_w_dp * 0.92 && f64::from(h_dp) >= vp_h_dp * 0.55)
+        })
+        .collect();
+
+    for node in &large_tiles {
+        let (w_dp, h_dp) = node.bounds.dp_size(density_dpi);
+        let role_lc = node.role.to_ascii_lowercase();
+        if is_empty_state_copy(&node.label) || is_empty_state_copy(&node.content_desc) {
+            continue;
+        }
+
+        let explicit_media = role_lc == "image"
+            || node.class_name.contains("ImageView")
+            || is_media_keyword(&node.resource_id)
+            || is_media_keyword(&node.content_desc)
+            || is_media_keyword(&node.label);
+
+        let has_matching_tile_peer = node.clickable
+            && large_tiles.iter().any(|other| {
+                if other.ref_id == node.ref_id || other.depth != node.depth || !other.clickable {
+                    return false;
+                }
+                let (ow, oh) = other.bounds.dp_size(density_dpi);
+                let aspect = w_dp / h_dp.max(1.0);
+                (w_dp - ow).abs() <= 10.0
+                    && (h_dp - oh).abs() <= 10.0
+                    && (0.45..=2.2).contains(&aspect)
+                    && f64::from(w_dp) <= vp_w_dp * 0.88
+            });
+
+        if !explicit_media && !has_matching_tile_peer {
+            continue;
+        }
+
+        let Some((x0, y0, x1, y1)) =
+            map_bounds_to_image(node.bounds, logical_w, logical_h, img_w, img_h)
+        else {
+            continue;
+        };
+        let bw = x1 - x0;
+        let bh = y1 - y0;
+        let ix0 = x0 + (bw / 10).max(2);
+        let ix1 = x1.saturating_sub((bw / 10).max(2));
+        let iy0 = y0 + (bh / 10).max(2);
+        let iy1 = y1.saturating_sub((bh / 10).max(2));
+
+        // Check full inset interior AND upper 60% artwork zone (catches blank poster boxes with
+        // a title overlay painted at the bottom edge).
+        let upper_y1 = (y0 + (bh * 62 / 100)).min(iy1);
+        let full_var = region_color_variance(img, ix0, iy0, ix1, iy1);
+        let upper_var = if upper_y1 > iy0 + 8 {
+            region_color_variance(img, ix0, iy0, ix1, upper_y1)
+        } else {
+            None
+        };
+
+        let blank_stat = match (full_var, upper_var) {
+            (Some((s, b)), _) if s < 4.5 && b <= 3 => Some((s, b)),
+            (_, Some((s, b))) if s < 4.5 && b <= 3 && (h_dp * 0.62) >= 72.0 => Some((s, b)),
+            _ => None,
+        };
+
+        if let Some((std_val, buckets)) = blank_stat {
+            let label = if !node.label.trim().is_empty() {
+                node.label.as_str()
+            } else if !node.content_desc.trim().is_empty() {
+                node.content_desc.as_str()
+            } else {
+                node.resource_id.as_str()
+            };
+            findings.push(AuditFinding {
+                severity,
+                rule: "blank-media-placeholder".to_string(),
+                ref_id: node.ref_id.clone(),
+                detail: format!(
+                    "media tile {:?} ({:.0}x{:.0}dp) has near-uniform monochrome interior (std={:.2}, buckets={}); check missing cover artwork or broken image URL",
+                    label, w_dp, h_dp, std_val, buckets
                 ),
             });
         }
@@ -1054,5 +2255,396 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == "missing-a11y-label"));
+    }
+
+    #[test]
+    fn density_rule_stacked_filter_chips_and_strict_promotion() {
+        // 320dpi => 2px per dp. 5 filter chips wrapping across 2 rows (row1 y=200..296, row2 y=312..408 => 208px = 104dp > 84dp).
+        let chip = |id: &str, label: &str, rect: Rect| -> UiNode {
+            let mut n = make_node(id, "checkbox", label, rect, true);
+            n.checkable = true;
+            n
+        };
+        let snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.app".to_string()),
+            screen_width: 820,
+            screen_height: 1800,
+            total_raw_nodes: 5,
+            display_id: None,
+            scale_factor: Some(2.0),
+            coord_unit: None,
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![
+                chip("c1", "All", Rect::new(24, 200, 180, 296)),
+                chip("c2", "Review", Rect::new(196, 200, 396, 296)),
+                chip("c3", "Trash", Rect::new(412, 200, 600, 296)),
+                chip("c4", "Archived", Rect::new(24, 312, 240, 408)),
+                chip("c5", "Unread", Rect::new(256, 312, 460, 408)),
+            ],
+        };
+
+        let warn_report = audit_mobile_ui_with_options(
+            &snap,
+            320,
+            None,
+            820,
+            1800,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: false,
+            },
+        );
+        let hit = warn_report
+            .findings
+            .iter()
+            .find(|f| f.rule == "stacked-filter-chips")
+            .expect("expected stacked-filter-chips warning");
+        assert_eq!(hit.severity, AuditSeverity::Warn);
+        assert!(hit.detail.contains("dropdown"));
+
+        let strict_report = audit_mobile_ui_with_options(
+            &snap,
+            320,
+            None,
+            820,
+            1800,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        assert!(strict_report
+            .findings
+            .iter()
+            .any(|f| f.rule == "stacked-filter-chips" && f.severity == AuditSeverity::Error));
+        assert!(strict_report.errors >= 1);
+
+        // Negative: 3 chips on a single row (48dp tall) must NOT trigger stacked-filter-chips.
+        let clean_snap = UiSnapshot {
+            nodes: snap.nodes[..3].to_vec(),
+            ..snap
+        };
+        let clean_report = audit_mobile_ui_with_options(
+            &clean_snap,
+            320,
+            None,
+            820,
+            1800,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        assert!(!clean_report
+            .findings
+            .iter()
+            .any(|f| f.rule == "stacked-filter-chips"));
+    }
+
+    #[test]
+    fn density_rule_excessive_input_gap_flags_over_14dp_and_allows_compact_6dp() {
+        // 320dpi => 2px/dp. Two EditText inputs separated by 44px = 22dp (> 14dp).
+        let input = |id: &str, label: &str, top: i32, bottom: i32| -> UiNode {
+            let mut n = make_node(id, "textfield", label, Rect::new(32, top, 788, bottom), true);
+            n.editable = true;
+            n.class_name = "android.widget.EditText".to_string();
+            n
+        };
+        let wide_gap_snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.app".to_string()),
+            screen_width: 820,
+            screen_height: 1800,
+            total_raw_nodes: 2,
+            display_id: None,
+            scale_factor: Some(2.0),
+            coord_unit: None,
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![
+                input("i1", "From", 200, 312),
+                input("i2", "Subject", 356, 468),
+            ],
+        };
+
+        let r_warn = audit_mobile_ui(&wide_gap_snap, 320);
+        assert!(r_warn
+            .findings
+            .iter()
+            .any(|f| f.rule == "excessive-input-gap" && f.severity == AuditSeverity::Warn));
+
+        let r_strict = audit_mobile_ui_with_options(
+            &wide_gap_snap,
+            320,
+            None,
+            820,
+            1800,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        assert!(r_strict
+            .findings
+            .iter()
+            .any(|f| f.rule == "excessive-input-gap" && f.severity == AuditSeverity::Error));
+
+        // Negative: compact 6dp gap (12px @ 320dpi) passes cleanly.
+        let tight_snap = UiSnapshot {
+            nodes: vec![
+                input("i1", "From", 200, 312),
+                input("i2", "Subject", 324, 436),
+            ],
+            ..wide_gap_snap
+        };
+        let r_clean = audit_mobile_ui_with_options(
+            &tight_snap,
+            320,
+            None,
+            820,
+            1800,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        assert!(!r_clean
+            .findings
+            .iter()
+            .any(|f| f.rule == "excessive-input-gap"));
+    }
+
+    #[test]
+    fn density_rule_excessive_divider_gap_detects_post_divider_dead_space_and_toggle_dividers() {
+        // 320dpi => 2px/dp. Card background #121214, hairline #2e2e36 at y=200..202 (2px),
+        // then 36px (18dp > 12dp) dead card bg before white text ink at y=238..260.
+        let mut img = RgbaImage::from_pixel(400, 600, image::Rgba([18, 18, 20, 255]));
+        paint_box(&mut img, 20, 200, 380, 202, [46, 46, 54, 255]); // 90% width hairline
+        paint_box(&mut img, 40, 238, 220, 260, [244, 244, 245, 255]); // content 18dp below
+
+        // Also place a hairline between two Switch rows at y=360..362.
+        paint_box(&mut img, 20, 360, 380, 362, [46, 46, 54, 255]);
+        paint_box(&mut img, 40, 370, 200, 386, [244, 244, 245, 255]); // tight 4dp below switch divider
+
+        let png = encode_png(&img);
+        let sw = |id: &str, label: &str, top: i32, bottom: i32| -> UiNode {
+            let mut n = make_node(id, "switch", label, Rect::new(20, top, 380, bottom), true);
+            n.checkable = true;
+            n
+        };
+        let snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.app".to_string()),
+            screen_width: 400,
+            screen_height: 600,
+            total_raw_nodes: 2,
+            display_id: None,
+            scale_factor: Some(1.0),
+            coord_unit: None,
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![
+                sw("s1", "Skip Inbox", 310, 358),
+                sw("s2", "Mark as read", 362, 410),
+            ],
+        };
+
+        let report = audit_mobile_ui_with_options(
+            &snap,
+            160,
+            Some(&png),
+            400,
+            600,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        let div_hits: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "excessive-divider-gap")
+            .collect();
+        assert_eq!(
+            div_hits.len(),
+            2,
+            "expected 1 post-divider gap + 1 toggle-group divider finding, got: {div_hits:?}"
+        );
+        assert!(div_hits.iter().all(|f| f.severity == AuditSeverity::Error));
+        assert!(div_hits.iter().any(|f| f.detail.contains("empty background")));
+        assert!(div_hits.iter().any(|f| f.detail.contains("toggle rows")));
+    }
+
+    #[test]
+    fn density_rule_excessive_row_or_card_padding_catches_bloated_rows_and_top_dead_space() {
+        // 160dpi => 1px = 1dp.
+        // Card top border at y=160 transitioning #000000 canvas -> #121214 card, with 26dp dead top
+        // space before white text ink at y=188..204.
+        let mut img = RgbaImage::from_pixel(400, 700, image::Rgba([0, 0, 0, 255]));
+        paint_box(&mut img, 12, 160, 388, 360, [18, 18, 20, 255]); // card fill
+        paint_box(&mut img, 12, 160, 388, 161, [36, 36, 40, 255]); // 1px card top border
+        paint_box(&mut img, 28, 188, 220, 204, [244, 244, 245, 255]); // first text 27dp below border
+        let png = encode_png(&img);
+
+        let mut header = make_node("h1", "text", "Protection", Rect::new(16, 120, 140, 138), false);
+        header.depth = 2;
+        // Gap from header bottom (138) to row top (164) is 26dp (> 18dp).
+        let mut bloated_row =
+            make_node("r1", "button", "", Rect::new(12, 164, 388, 244), true); // 80dp tall (> 68dp)
+        bloated_row.depth = 2;
+        let mut inner_text =
+            make_node("t1", "text", "Connected Mailboxes", Rect::new(28, 194, 240, 214), false); // 20dp tall (< 36dp)
+        inner_text.depth = 3;
+
+        let snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.app".to_string()),
+            screen_width: 400,
+            screen_height: 700,
+            total_raw_nodes: 3,
+            display_id: None,
+            scale_factor: Some(1.0),
+            coord_unit: None,
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![header, bloated_row, inner_text],
+        };
+
+        let report = audit_mobile_ui_with_options(
+            &snap,
+            160,
+            Some(&png),
+            400,
+            700,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        let pad_hits: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == "excessive-row-or-card-padding")
+            .collect();
+        assert!(
+            pad_hits.len() >= 2,
+            "expected bloated row + top gap findings, got: {pad_hits:?}"
+        );
+        assert!(pad_hits.iter().any(|f| f.ref_id == "r1"));
+        assert!(pad_hits.iter().any(|f| f.ref_id == "h1" || f.ref_id.starts_with("card@")));
+        assert!(pad_hits.iter().all(|f| f.severity == AuditSeverity::Error));
+
+        // Negative: compact 52dp row with 20dp inner text and 8dp header gap passes cleanly.
+        let mut compact_img = RgbaImage::from_pixel(400, 700, image::Rgba([0, 0, 0, 255]));
+        paint_box(&mut compact_img, 12, 146, 388, 220, [18, 18, 20, 255]);
+        paint_box(&mut compact_img, 12, 146, 388, 147, [36, 36, 40, 255]);
+        paint_box(&mut compact_img, 28, 156, 220, 174, [244, 244, 245, 255]); // 9dp below top border
+        let compact_png = encode_png(&compact_img);
+
+        let mut h_ok = make_node("h1", "text", "Protection", Rect::new(16, 120, 140, 138), false);
+        h_ok.depth = 2;
+        let mut r_ok = make_node("r1", "button", "", Rect::new(12, 146, 388, 198), true); // 52dp
+        r_ok.depth = 2;
+        let mut t_ok = make_node("t1", "text", "Connected Mailboxes", Rect::new(28, 160, 240, 180), false);
+        t_ok.depth = 3;
+
+        let ok_snap = UiSnapshot {
+            nodes: vec![h_ok, r_ok, t_ok],
+            ..snap
+        };
+        let ok_report = audit_mobile_ui_with_options(
+            &ok_snap,
+            160,
+            Some(&compact_png),
+            400,
+            700,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        assert!(!ok_report
+            .findings
+            .iter()
+            .any(|f| f.rule == "excessive-row-or-card-padding"));
+    }
+
+    #[test]
+    fn density_rule_blank_media_placeholder_flags_monochrome_poster_and_passes_artwork() {
+        // 160dpi => 1px = 1dp. Two 140x200dp media poster tiles side by side:
+        // Left tile: blank dark #141418 monochrome box -> flagged!
+        // Right tile: rich multi-color cover gradient/stripes -> passes!
+        let mut img = RgbaImage::from_pixel(400, 600, image::Rgba([0, 0, 0, 255]));
+        paint_box(&mut img, 20, 120, 160, 320, [20, 20, 24, 255]); // blank poster
+        for y in 120..320u32 {
+            for x in 180..320u32 {
+                let r = ((x - 180) * 255 / 140) as u8;
+                let g = ((y - 120) * 200 / 200) as u8;
+                let b = 210u8;
+                img.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+            }
+        }
+        let png = encode_png(&img);
+
+        let mut blank_tile =
+            make_node("m1", "image", "Missing Cover", Rect::new(20, 120, 160, 320), true);
+        blank_tile.resource_id = "poster_1".to_string();
+        let mut rich_tile =
+            make_node("m2", "image", "Valid Cover", Rect::new(180, 120, 320, 320), true);
+        rich_tile.resource_id = "poster_2".to_string();
+
+        let snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.media".to_string()),
+            screen_width: 400,
+            screen_height: 600,
+            total_raw_nodes: 2,
+            display_id: None,
+            scale_factor: Some(1.0),
+            coord_unit: None,
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![blank_tile, rich_tile],
+        };
+
+        let r_warn = audit_mobile_ui_with_options(
+            &snap,
+            160,
+            Some(&png),
+            400,
+            600,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: false,
+            },
+        );
+        let hits: Vec<_> = r_warn
+            .findings
+            .iter()
+            .filter(|f| f.rule == "blank-media-placeholder")
+            .collect();
+        assert_eq!(hits.len(), 1, "expected only blank tile m1 flagged, got: {hits:?}");
+        assert_eq!(hits[0].ref_id, "m1");
+        assert_eq!(hits[0].severity, AuditSeverity::Warn);
+
+        let r_strict = audit_mobile_ui_with_options(
+            &snap,
+            160,
+            Some(&png),
+            400,
+            600,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        assert!(r_strict
+            .findings
+            .iter()
+            .any(|f| f.rule == "blank-media-placeholder"
+                && f.ref_id == "m1"
+                && f.severity == AuditSeverity::Error));
     }
 }

@@ -51,13 +51,13 @@ use papz_mobile_proto::{
     default_paired_store_path, fetch_companion_status, PairedDeviceStore,
 };
 use papz_mobile_ui::{
-    annotate_set_of_mark, audit_mobile_ui_with_screenshot, build_contact_sheet,
+    annotate_set_of_mark, audit_mobile_ui_with_options, build_contact_sheet,
     compare_and_build_diff_strip, compare_visual_regression, compute_coord_scale_hint,
     compute_dhash, crop_and_prepare_screenshot, crop_png_bytes, dhash_distance, encode_for_agent,
     find_by_selector, format_best_delta, format_snapshot, format_snapshot_diff,
     parse_android_ui_xml, render_qa_html_report, wrap_preencoded_webp, AnnotatedScreen,
-    CompactDelta, ContactTile, EncodedImage, MobileAuditReport, ParseUiOptions, QaCaseReport,
-    QaCaseStatus, QaHtmlReportData, QaTelemetryMetrics, UiSelector,
+    AuditOptions, CompactDelta, ContactTile, EncodedImage, MobileAuditReport, ParseUiOptions,
+    QaCaseReport, QaCaseStatus, QaHtmlReportData, QaTelemetryMetrics, UiSelector,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1893,10 +1893,10 @@ impl MobileSession {
             .with_context(|| format!("failed to resolve takeover state at {}", state_path.display()))
     }
 
-    pub async fn audit(
+    pub async fn audit_with_options(
         &mut self,
         serial_override: Option<&str>,
-        include_wcag: bool,
+        options: AuditOptions,
     ) -> Result<MobileAuditReport> {
         let dev = self.active_device(serial_override).await?;
         let (sw, sh, vd_dpi) = self.resolve_display_geometry(&dev).await;
@@ -1910,19 +1910,21 @@ impl MobileSession {
             d
         };
         let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
-        if include_wcag {
-            let raw_png = self.capture_raw_png(serial_override, false).await?;
-            Ok(audit_mobile_ui_with_screenshot(
-                &snap,
-                dpi,
-                Some(&raw_png),
-                sw,
-                sh,
-                true,
-            ))
+        // Capture screenshot pixels so both optional WCAG checks and pixel-backed density/blank-media
+        // rules run deterministically. Tolerate capture failure when WCAG was not explicitly requested.
+        let raw_png = if options.include_wcag {
+            Some(self.capture_raw_png(serial_override, false).await?)
         } else {
-            Ok(audit_mobile_ui_with_screenshot(&snap, dpi, None, 0, 0, false))
-        }
+            self.capture_raw_png(serial_override, false).await.ok()
+        };
+        Ok(audit_mobile_ui_with_options(
+            &snap,
+            dpi,
+            raw_png.as_deref(),
+            sw,
+            sh,
+            options,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2400,6 +2402,7 @@ impl MobileSession {
     /// virtual displays), disabling global animations during the sweep, emitting a `piccy` contact
     /// sheet PNG + standalone zero-CDN HTML5 QA report, and always restoring display + animation
     /// scales and tearing down every created virtual display afterward.
+    #[allow(clippy::too_many_arguments)]
     pub async fn qa_matrix(
         &mut self,
         serial_override: Option<&str>,
@@ -2407,6 +2410,7 @@ impl MobileSession {
         font_scales: &[f32],
         html_out: Option<&Path>,
         include_wcag: bool,
+        strict_density: bool,
         virtual_displays: &[VirtualDisplaySpec],
     ) -> Result<QaMatrixReport> {
         let dev = self.active_device(serial_override).await?;
@@ -2440,6 +2444,7 @@ impl MobileSession {
                             dark,
                             scale,
                             include_wcag,
+                            strict_density,
                             None,
                             &mut entries,
                             &mut tiles,
@@ -2466,6 +2471,7 @@ impl MobileSession {
                                     dark,
                                     scale,
                                     include_wcag,
+                                    strict_density,
                                     Some(vp_label.as_str()),
                                     &mut entries,
                                     &mut tiles,
@@ -2549,6 +2555,7 @@ impl MobileSession {
         dark: bool,
         scale: f32,
         include_wcag: bool,
+        strict_density: bool,
         viewport: Option<&str>,
         entries: &mut Vec<QaMatrixEntry>,
         tiles: &mut Vec<ContactTile>,
@@ -2582,7 +2589,15 @@ impl MobileSession {
         let img = self
             .screenshot(None, Some("webp"), None, None, true, Some(&shot_path))
             .await?;
-        let report = self.audit(None, include_wcag).await?;
+        let report = self
+            .audit_with_options(
+                None,
+                AuditOptions {
+                    include_wcag,
+                    strict_density,
+                },
+            )
+            .await?;
         let status = if report.errors > 0 {
             QaCaseStatus::Fail
         } else if report.warnings > 0 {
