@@ -19,9 +19,10 @@ pub use config::{
     PolicyConfig,
 };
 pub use driver::{
-    DeviceDriver, DeviceOrientation, DriverCapabilities, FileTransferExt, RemoteFileEntry,
-    SystemStateExt, TelemetryExt, TelemetrySummary, VideoStreamConfig, VideoStreamExt,
-    VirtualDisplayExt, VirtualDisplaySpec,
+    CrashEntry, CrashKind, DeviceDriver, DeviceOrientation, DriverCapabilities, FileTransferExt,
+    GfxStats, LaunchState, MemInfoMetrics, RemoteFileEntry, StartupMetrics, SystemHealth,
+    SystemStateExt, TelemetryExt, TelemetrySummary, ThermalStatus, VideoStreamConfig,
+    VideoStreamExt, VirtualDisplayExt, VirtualDisplaySpec,
 };
 pub use lease::{DeviceLease, LeaseError};
 pub use net::{normalize_ip, parse_ip, CidrSet, GcraLimiter, IpCidr};

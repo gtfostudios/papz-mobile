@@ -1,18 +1,28 @@
 //! `papz-mobile-ui` — Semantic UI tree + diffing, pure-Rust WebP/dHash/SSIM pipeline,
-//! Set-of-Mark overlays, and mobile layout/accessibility auditing.
+//! Set-of-Mark overlays, contact sheets, zero-CDN HTML5 QA reports, and mobile layout/WCAG 2.1
+//! accessibility auditing.
 
 #![forbid(unsafe_code)]
 
 pub mod audit;
+pub mod report;
 pub mod vision;
 pub mod xml;
 
-pub use audit::{audit_mobile_ui, AuditFinding, AuditSeverity, MobileAuditReport};
+pub use audit::{
+    audit_mobile_ui, audit_mobile_ui_with_screenshot, audit_snapshot_with_screenshot,
+    wcag_contrast_ratio, wcag_passes_aa, wcag_passes_aaa, wcag_relative_luminance, AuditFinding,
+    AuditReport, AuditSeverity, MobileAuditReport, WcagContrastResult,
+};
+pub use report::{
+    build_contact_sheet, build_visual_diff_strip, html_escape, render_qa_html_report, ContactTile,
+    QaCaseReport, QaCaseStatus, QaHtmlReportData, QaTelemetryMetrics, ReportError,
+};
 pub use vision::{
-    annotate_set_of_mark, compare_visual_regression, compute_coord_scale_hint, compute_dhash,
-    crop_and_prepare_screenshot, crop_png_bytes, dhash_distance, encode_for_agent,
-    wrap_preencoded_webp, AnnotatedScreen, CoordScaleHint, CropRegion, EncodedImage,
-    SetOfMarkEntry, SsimDiffResult, VisionError,
+    annotate_set_of_mark, compare_and_build_diff_strip, compare_visual_regression,
+    compute_coord_scale_hint, compute_dhash, crop_and_prepare_screenshot, crop_png_bytes,
+    dhash_distance, encode_for_agent, wrap_preencoded_webp, AnnotatedScreen, CoordScaleHint,
+    CropRegion, EncodedImage, SetOfMarkEntry, SsimDiffResult, VisionError,
 };
 pub use xml::{
     find_by_selector, format_best_delta, format_node_line, format_snapshot, format_snapshot_diff,

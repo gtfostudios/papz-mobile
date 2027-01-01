@@ -1,8 +1,8 @@
 //! Line-delimited JSON-RPC 2.0 MCP server over stdio.
 //!
 //! Invariant: `stdout` is strictly reserved for MCP JSON-RPC frames; all diagnostics go to `stderr`.
-//! Supports modular `--caps` profiles (`core` = 19 tools by default, plus opt-in `device`,
-//! `flutter`, `webview`, `media`, or `all` = 28 tools) and `--mode code` (2-tool batch profile).
+//! Supports modular `--caps` profiles (`core` = 20 tools by default, plus opt-in `device`,
+//! `flutter`, `webview`, `media`, `perf`, or `all` = 35 tools) and `--mode code` (2-tool batch profile).
 
 use crate::session::MobileSession;
 use anyhow::{anyhow, bail, Result};
@@ -47,7 +47,7 @@ impl McpMode {
     }
 }
 
-/// Modular capability groups exposed in `--mode standard` (`--caps core,device,...`).
+/// Modular capability groups exposed in `--mode standard` (`--caps core,device,perf,...`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpCapabilities {
     pub core: bool,
@@ -55,6 +55,7 @@ pub struct McpCapabilities {
     pub flutter: bool,
     pub webview: bool,
     pub media: bool,
+    pub perf: bool,
 }
 
 impl Default for McpCapabilities {
@@ -65,6 +66,7 @@ impl Default for McpCapabilities {
             flutter: false,
             webview: false,
             media: false,
+            perf: false,
         }
     }
 }
@@ -78,10 +80,11 @@ impl McpCapabilities {
             flutter: true,
             webview: true,
             media: true,
+            perf: true,
         }
     }
 
-    /// Parses comma-separated capability names (`core`, `device`, `flutter`, `webview`, `media`, `all`).
+    /// Parses comma-separated capability names (`core`, `device`, `flutter`, `webview`, `media`, `perf`, `all`).
     pub fn parse(spec: &str) -> Result<Self> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
@@ -93,6 +96,7 @@ impl McpCapabilities {
             flutter: false,
             webview: false,
             media: false,
+            perf: false,
         };
         let mut any = false;
         for part in trimmed.split(',') {
@@ -107,10 +111,11 @@ impl McpCapabilities {
                 "flutter" => caps.flutter = true,
                 "webview" => caps.webview = true,
                 "media" => caps.media = true,
+                "perf" => caps.perf = true,
                 "all" => caps = Self::all(),
                 other => {
                     bail!(
-                        "unknown MCP capability '{other}' (expected comma-separated core, device, flutter, webview, media, or all)"
+                        "unknown MCP capability '{other}' (expected comma-separated core, device, flutter, webview, media, perf, or all)"
                     );
                 }
             }
@@ -342,12 +347,19 @@ fn list_tools(mode: McpMode, caps: McpCapabilities) -> Vec<Value> {
 fn selector_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Stable semantic locator alternative to ephemeral ref IDs",
+        "description": "Stable semantic/relational locator alternative to ephemeral ref IDs",
         "properties": {
             "text": { "type": "string" },
             "resource_id": { "type": "string" },
             "role": { "type": "string" },
-            "index": { "type": "integer", "minimum": 0, "default": 0 }
+            "regex": { "type": "string", "description": "Optional regex pattern matched against label/content_desc/resource_id" },
+            "checked": { "type": "boolean" },
+            "enabled": { "type": "boolean" },
+            "index": { "type": "integer", "minimum": 0, "default": 0 },
+            "below": { "type": "object", "description": "Anchor UiSelector that this node must appear below" },
+            "above": { "type": "object", "description": "Anchor UiSelector that this node must appear above" },
+            "left_of": { "type": "object", "description": "Anchor UiSelector that this node must appear to the left of" },
+            "right_of": { "type": "object", "description": "Anchor UiSelector that this node must appear to the right of" }
         }
     })
 }
@@ -368,6 +380,9 @@ fn tool_defs_for_caps(caps: McpCapabilities) -> Vec<Value> {
     }
     if caps.media {
         tools.extend(media_tool_defs());
+    }
+    if caps.perf {
+        tools.extend(perf_tool_defs());
     }
     tools
 }
@@ -581,13 +596,13 @@ fn core_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_wait_for",
-            "Poll semantic UI snapshots until a node matching query appears (or timeout expires).",
+            "Poll semantic UI snapshots until a node matching query or relational selector appears (or timeout expires).",
             json!({
                 "type": "object",
-                "required": ["query"],
                 "properties": {
                     "serial": { "type": "string" },
-                    "query": { "type": "string" },
+                    "query": { "type": "string", "description": "Case-insensitive label/resource_id substring or ref" },
+                    "selector": selector_schema(),
                     "timeout_ms": { "type": "integer", "default": 10000 },
                     "poll_ms": { "type": "integer", "default": 350 }
                 }
@@ -595,24 +610,29 @@ fn core_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_assert",
-            "Assert that text is present (or absent) on screen, or assert UI accessibility audit thresholds.",
+            "Assert that text or a relational selector is present (or absent) on screen, or assert UI accessibility audit thresholds.",
             json!({
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "text": { "type": "string", "description": "Text/resource-id substring to assert present (or absent)" },
+                    "selector": selector_schema(),
                     "absent": { "type": "boolean", "default": false },
                     "max_errors": { "type": "integer", "description": "Assert UI audit error count <= max_errors" },
-                    "max_warnings": { "type": "integer", "description": "Assert UI audit warning count <= max_warnings" }
+                    "max_warnings": { "type": "integer", "description": "Assert UI audit warning count <= max_warnings" },
+                    "include_wcag": { "type": "boolean", "default": false, "description": "Include WCAG 2.1 contrast audit checks" }
                 }
             }),
         ),
         tool_def(
             "mobile_audit",
-            "Audit the current screen for <48dp touch targets, unlabeled controls, clipped bounds, and overlaps.",
+            "Audit the current screen for <48dp touch targets, unlabeled controls, clipped bounds, overlaps, and optional WCAG 2.1 contrast.",
             json!({
                 "type": "object",
-                "properties": { "serial": { "type": "string" } }
+                "properties": {
+                    "serial": { "type": "string" },
+                    "include_wcag": { "type": "boolean", "default": false, "description": "Capture screenshot and run WCAG 2.1 pixel-level text contrast checks" }
+                }
             }),
         ),
         tool_def(
@@ -644,6 +664,19 @@ fn core_tool_defs() -> Vec<Value> {
                     "lines": { "type": "integer", "default": 80 },
                     "package": { "type": "string" },
                     "level": { "type": "string", "enum": ["V", "D", "I", "W", "E", "F"] }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_request_human_takeover",
+            "Pause automation and request human intervention (CAPTCHA, 2FA, biometric) via papz-mobile watch banner or `takeover resolve`.",
+            json!({
+                "type": "object",
+                "required": ["reason"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "reason": { "type": "string", "description": "Human-readable prompt explaining what needs manual completion" },
+                    "timeout_secs": { "type": "integer", "default": 300, "minimum": 1, "maximum": 3600 }
                 }
             }),
         ),
@@ -771,7 +804,7 @@ fn media_tool_defs() -> Vec<Value> {
     vec![
         tool_def(
             "mobile_visual_diff",
-            "Compare current screen against a baseline PNG via 8x8 SSIM and emit a thermal heatmap PNG.",
+            "Compare current screen against a baseline PNG via 8x8 SSIM, emitting a thermal heatmap, optional 3-up diff strip, and optional HTML report.",
             json!({
                 "type": "object",
                 "required": ["baseline_path"],
@@ -779,7 +812,20 @@ fn media_tool_defs() -> Vec<Value> {
                     "serial": { "type": "string" },
                     "baseline_path": { "type": "string" },
                     "update_baseline": { "type": "boolean", "default": false },
-                    "heatmap_path": { "type": "string" }
+                    "region": {
+                        "type": "object",
+                        "description": "Optional pixel crop region {x, y, width, height}",
+                        "required": ["x", "y", "width", "height"],
+                        "properties": {
+                            "x": { "type": "integer", "minimum": 0 },
+                            "y": { "type": "integer", "minimum": 0 },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
+                        }
+                    },
+                    "heatmap_path": { "type": "string" },
+                    "diff_strip_path": { "type": "string", "description": "Optional output path for 3-up Baseline | Current | Heatmap PNG strip" },
+                    "html_path": { "type": "string", "description": "Optional output path for standalone zero-CDN HTML visual diff report" }
                 }
             }),
         ),
@@ -808,6 +854,83 @@ fn media_tool_defs() -> Vec<Value> {
                     "dark_mode": { "type": "boolean" },
                     "font_scale": { "type": "number" },
                     "list_webviews": { "type": "boolean" }
+                }
+            }),
+        ),
+    ]
+}
+
+fn perf_tool_defs() -> Vec<Value> {
+    vec![
+        tool_def(
+            "mobile_perf_jank",
+            "Reset or measure Android frame jank and p50/p90/p95/p99 frame timing percentiles via `dumpsys gfxinfo`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "action": { "type": "string", "enum": ["measure", "reset"], "default": "measure" },
+                    "package": { "type": "string", "description": "Target app package (defaults to foreground app)" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_perf_startup",
+            "Measure cold or warm app launch latency (`am start -W [-S]`) for a package or pkg/activity component.",
+            json!({
+                "type": "object",
+                "required": ["package"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "package": { "type": "string", "description": "App package name or pkg/activity component" },
+                    "cold": { "type": "boolean", "default": true, "description": "Force-stop before launching for cold start measurement" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_perf_meminfo",
+            "Collect process PSS/RSS, Java/native heap, view, and activity counts via `dumpsys meminfo`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "package": { "type": "string", "description": "Target app package (defaults to foreground app)" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_crashes",
+            "Collect recent secret-redacted application crashes, ANRs, and native tombstones from dropbox + crash logcat.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "package": { "type": "string", "description": "Optional package filter" },
+                    "limit": { "type": "integer", "default": 10, "minimum": 1, "maximum": 100 }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_system_health",
+            "Inspect device battery percentage, temperature, charging source, and thermal throttling status.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_network",
+            "Toggle Wi-Fi, mobile data, or airplane mode (Wireless ADB safety guard blocks self-disconnect unless force=true).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "wifi": { "type": "boolean" },
+                    "mobile_data": { "type": "boolean" },
+                    "airplane_mode": { "type": "boolean" },
+                    "force": { "type": "boolean", "default": false, "description": "Override Wireless ADB self-disconnect safety guard" }
                 }
             }),
         ),
@@ -946,6 +1069,14 @@ async fn dispatch_tool(
         | "mobile_webview_forward"
         | "mobile_discover" => {
             return Box::pin(dispatch_ext_tool(name, args, serial, session)).await;
+        }
+        "mobile_perf_jank"
+        | "mobile_perf_startup"
+        | "mobile_perf_meminfo"
+        | "mobile_crashes"
+        | "mobile_system_health"
+        | "mobile_network" => {
+            return Box::pin(dispatch_perf_tool(name, args, serial, session)).await;
         }
         _ => {}
     }
@@ -1224,21 +1355,31 @@ async fn dispatch_tool(
             Ok(vec![text_block(format!("Stopped {pkg}"))])
         }
         "mobile_wait_for" => {
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("missing required argument 'query'"))?;
+            let selector = parse_selector_arg(args.get("selector"))?;
             let timeout_ms = args
                 .get("timeout_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(10_000);
             let poll_ms = args.get("poll_ms").and_then(Value::as_u64).unwrap_or(350);
-            let matched = sess.wait_for(serial, query, timeout_ms, poll_ms).await?;
+            let matched = if let Some(sel) = selector {
+                sess.wait_for_selector(serial, &sel, timeout_ms, poll_ms)
+                    .await?
+            } else {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("mobile_wait_for requires 'query' or 'selector'"))?;
+                sess.wait_for(serial, query, timeout_ms, poll_ms).await?
+            };
             Ok(vec![text_block(serde_json::to_string_pretty(&matched)?)])
         }
         "mobile_assert" => {
+            let absent = args.get("absent").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(sel) = parse_selector_arg(args.get("selector"))? {
+                let detail = sess.assert_selector(serial, &sel, absent).await?;
+                return Ok(vec![text_block(detail)]);
+            }
             if let Some(text) = args.get("text").and_then(Value::as_str) {
-                let absent = args.get("absent").and_then(Value::as_bool).unwrap_or(false);
                 let detail = sess.assert_text(serial, text, absent).await?;
                 return Ok(vec![text_block(detail)]);
             }
@@ -1251,9 +1392,13 @@ async fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
             if max_errors.is_none() && max_warnings.is_none() {
-                bail!("mobile_assert requires 'text' or 'max_errors'/'max_warnings'");
+                bail!("mobile_assert requires 'selector', 'text', or 'max_errors'/'max_warnings'");
             }
-            let report = sess.audit(serial).await?;
+            let include_wcag = args
+                .get("include_wcag")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = sess.audit(serial, include_wcag).await?;
             if let Some(me) = max_errors {
                 if report.errors > me {
                     bail!(
@@ -1271,8 +1416,10 @@ async fn dispatch_tool(
                 }
             }
             Ok(vec![text_block(format!(
-                "Audit assertion passed (errors={}, warnings={})",
-                report.errors, report.warnings
+                "Audit assertion passed (errors={}, warnings={}, wcag={})",
+                report.errors,
+                report.warnings,
+                report.wcag_checks.len()
             ))])
         }
         "mobile_install" => {
@@ -1295,8 +1442,26 @@ async fn dispatch_tool(
             Ok(vec![text_block(text)])
         }
         "mobile_audit" => {
-            let report = sess.audit(serial).await?;
+            let include_wcag = args
+                .get("include_wcag")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = sess.audit(serial, include_wcag).await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
+        }
+        "mobile_request_human_takeover" => {
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required argument 'reason'"))?;
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(300);
+            let outcome = sess
+                .request_human_takeover(serial, reason, timeout_secs)
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&outcome)?)])
         }
         other => Err(anyhow!("unknown MCP tool: {other}")),
     }
@@ -1761,12 +1926,29 @@ async fn dispatch_ext_tool(
                 .get("update_baseline")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let region = parse_clip_arg(args.get("region"))?;
             let heatmap = args
                 .get("heatmap_path")
                 .and_then(Value::as_str)
                 .map(Path::new);
+            let diff_strip = args
+                .get("diff_strip_path")
+                .and_then(Value::as_str)
+                .map(Path::new);
+            let html_out = args
+                .get("html_path")
+                .and_then(Value::as_str)
+                .map(Path::new);
             let outcome = sess
-                .visual_regression(serial, Path::new(baseline), update, heatmap)
+                .visual_regression_ex(
+                    serial,
+                    Path::new(baseline),
+                    update,
+                    region,
+                    heatmap,
+                    diff_strip,
+                    html_out,
+                )
                 .await?;
             let summary = format!(
                 "Visual diff: baseline_updated={} mean_ssim={:.5} min_block_ssim={:.5} changed_blocks={}/{}",
@@ -1777,7 +1959,7 @@ async fn dispatch_ext_tool(
                 outcome.total_blocks
             );
             let mut out = vec![text_block(summary)];
-            if let Some(png) = outcome.heatmap_png {
+            if let Some(png) = outcome.diff_strip_png.or(outcome.heatmap_png) {
                 out.push(image_block(&png, "image/png"));
             }
             Ok(out)
@@ -1906,6 +2088,88 @@ async fn dispatch_ext_tool(
     }
 }
 
+async fn dispatch_perf_tool(
+    name: &str,
+    args: &Value,
+    serial: Option<&str>,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let mut sess = session.lock().await;
+    match name {
+        "mobile_perf_jank" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("measure")
+                .to_ascii_lowercase();
+            let pkg = args.get("package").and_then(Value::as_str);
+            match action.as_str() {
+                "reset" => {
+                    let resolved = sess.reset_gfxinfo(serial, pkg).await?;
+                    Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                        "action": "reset",
+                        "package": resolved,
+                        "ok": true
+                    }))?)])
+                }
+                "measure" => {
+                    let stats = sess.collect_gfxinfo(serial, pkg).await?;
+                    Ok(vec![text_block(serde_json::to_string_pretty(&stats)?)])
+                }
+                other => Err(anyhow!(
+                    "invalid mobile_perf_jank action '{other}' (expected 'measure' or 'reset')"
+                )),
+            }
+        }
+        "mobile_perf_startup" => {
+            let pkg = args
+                .get("package")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required argument 'package'"))?;
+            let cold = args.get("cold").and_then(Value::as_bool).unwrap_or(true);
+            let metrics = sess.measure_startup(serial, pkg, cold).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&metrics)?)])
+        }
+        "mobile_perf_meminfo" => {
+            let pkg = args.get("package").and_then(Value::as_str);
+            let mem = sess.collect_meminfo(serial, pkg).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&mem)?)])
+        }
+        "mobile_crashes" => {
+            let pkg = args.get("package").and_then(Value::as_str);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let crashes = sess.collect_crashes(serial, pkg, limit).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&crashes)?)])
+        }
+        "mobile_system_health" => {
+            let health = sess.collect_system_health(serial).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&health)?)])
+        }
+        "mobile_network" => {
+            let wifi = args.get("wifi").and_then(Value::as_bool);
+            let mobile_data = args.get("mobile_data").and_then(Value::as_bool);
+            let airplane_mode = args.get("airplane_mode").and_then(Value::as_bool);
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            if wifi.is_none() && mobile_data.is_none() && airplane_mode.is_none() {
+                bail!("mobile_network requires at least one of wifi, mobile_data, or airplane_mode");
+            }
+            sess.set_network_state(serial, wifi, mobile_data, airplane_mode, force)
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "wifi": wifi,
+                "mobile_data": mobile_data,
+                "airplane_mode": airplane_mode,
+                "force": force
+            }))?)])
+        }
+        other => Err(anyhow!("unknown perf MCP tool: {other}")),
+    }
+}
+
 fn text_block(text: impl Into<String>) -> Value {
     json!({ "type": "text", "text": text.into() })
 }
@@ -1940,7 +2204,7 @@ mod tests {
         .expect("init reply");
         assert_eq!(init.result.unwrap()["serverInfo"]["name"], "papz-mobile");
 
-        // Default `core` profile MUST stay <= 20 tools (19 tools).
+        // Default `core` profile MUST stay <= 20 tools (20 tools incl. mobile_request_human_takeover).
         let core_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
             &sess,
@@ -1958,9 +2222,9 @@ mod tests {
             "core profile must have <= 20 tools, got {}",
             core_tools.len()
         );
-        assert_eq!(core_tools.len(), 19);
+        assert_eq!(core_tools.len(), 20);
 
-        // `all` profile includes every group (19 core + 3 device + 2 flutter + 1 webview + 3 media = 28).
+        // `all` profile includes every group (20 core + 3 device + 2 flutter + 1 webview + 3 media + 6 perf = 35).
         let all_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
             &sess,
@@ -1973,7 +2237,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(all_tools.len(), 28);
+        assert_eq!(all_tools.len(), 35);
         let all_names: Vec<&str> = all_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -1982,6 +2246,7 @@ mod tests {
             "mobile_companion",
             "mobile_wait_for",
             "mobile_assert",
+            "mobile_request_human_takeover",
             "mobile_device_ctl",
             "mobile_files",
             "mobile_install",
@@ -1991,6 +2256,12 @@ mod tests {
             "mobile_visual_diff",
             "mobile_record_video",
             "mobile_display",
+            "mobile_perf_jank",
+            "mobile_perf_startup",
+            "mobile_perf_meminfo",
+            "mobile_crashes",
+            "mobile_system_health",
+            "mobile_network",
         ] {
             assert!(
                 all_names.contains(&expected),
@@ -2031,11 +2302,23 @@ mod tests {
     #[test]
     fn capabilities_parser_handles_subsets_and_rejects_unknown() {
         let def = McpCapabilities::parse("core").unwrap();
-        assert!(def.core && !def.device && !def.flutter && !def.webview && !def.media);
+        assert!(
+            def.core && !def.device && !def.flutter && !def.webview && !def.media && !def.perf
+        );
 
         let combo = McpCapabilities::parse("core,device,flutter").unwrap();
-        assert!(combo.core && combo.device && combo.flutter && !combo.webview && !combo.media);
-        assert_eq!(tool_defs_for_caps(combo).len(), 24);
+        assert!(
+            combo.core && combo.device && combo.flutter && !combo.webview && !combo.media && !combo.perf
+        );
+        assert_eq!(tool_defs_for_caps(combo).len(), 25);
+
+        let perf_combo = McpCapabilities::parse("core,perf").unwrap();
+        assert!(perf_combo.core && perf_combo.perf && !perf_combo.device);
+        assert_eq!(tool_defs_for_caps(perf_combo).len(), 26);
+
+        let perf_only = McpCapabilities::parse("perf").unwrap();
+        assert!(!perf_only.core && perf_only.perf);
+        assert_eq!(tool_defs_for_caps(perf_only).len(), 6);
 
         let all = McpCapabilities::parse("all").unwrap();
         assert_eq!(all, McpCapabilities::all());

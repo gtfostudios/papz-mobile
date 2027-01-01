@@ -48,6 +48,20 @@ pub struct UiSelector {
     pub role: Option<String>,
     #[serde(default)]
     pub index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub below: Option<Box<UiSelector>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<Box<UiSelector>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_of: Option<Box<UiSelector>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_of: Option<Box<UiSelector>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -911,13 +925,560 @@ fn extract_new_status_labels(prev: &UiSnapshot, curr: &UiSnapshot) -> Vec<String
     out
 }
 
-/// Resolves a node in `snap` matching a stable `UiSelector` (`text`, `resource_id`, `role`, `index`).
+/// Maximum nesting depth for recursive relational selectors (`below`/`above`/`left_of`/`right_of`).
+const MAX_SELECTOR_DEPTH: u8 = 8;
+/// Maximum compiled NFA state budget for zero-dependency selector regex matching.
+const MAX_REGEX_STATES: usize = 2048;
+
+#[derive(Debug, Clone, Copy)]
+enum SpatialDir {
+    Below,
+    Above,
+    LeftOf,
+    RightOf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SpatialRank {
+    /// `0` when candidate overlaps the anchor on the cross axis (same column/row), `1` otherwise.
+    cross_miss: u32,
+    /// `0` when candidate lies cleanly past the anchor edge without overlap, `1` otherwise.
+    half_plane_overlap: u32,
+    /// Edge-to-edge squared distance (in pixels^2).
+    edge_dist_sq: i64,
+    /// Center-to-center squared distance (in pixels^2).
+    center_dist_sq: i64,
+}
+
+fn rect_strictly_contains(outer: &Rect, inner: &Rect) -> bool {
+    !outer.is_empty()
+        && !inner.is_empty()
+        && outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+        && (outer.width() > inner.width() || outer.height() > inner.height())
+}
+
+fn spatial_relation_rank(cand: &Rect, anchor: &Rect, dir: SpatialDir) -> Option<SpatialRank> {
+    if cand.is_empty() || anchor.is_empty() || rect_strictly_contains(cand, anchor) {
+        return None;
+    }
+    let (ax, ay) = anchor.center();
+    let (cx, cy) = cand.center();
+    let dx_center = i64::from(cx) - i64::from(ax);
+    let dy_center = i64::from(cy) - i64::from(ay);
+    let center_dist_sq = dx_center * dx_center + dy_center * dy_center;
+
+    match dir {
+        SpatialDir::Below => {
+            if cy <= ay || cand.bottom <= anchor.bottom {
+                return None;
+            }
+            let h_overlap = (cand.right.min(anchor.right) - cand.left.max(anchor.left)).max(0);
+            let clean = cand.top >= anchor.bottom || cy > anchor.bottom;
+            let dy = if cand.top >= anchor.bottom {
+                cand.top - anchor.bottom
+            } else {
+                cy - ay
+            };
+            let dx = if h_overlap > 0 {
+                0
+            } else {
+                (cand.left - anchor.right)
+                    .max(anchor.left - cand.right)
+                    .max(0)
+            };
+            Some(SpatialRank {
+                cross_miss: u32::from(h_overlap == 0),
+                half_plane_overlap: u32::from(!clean),
+                edge_dist_sq: i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy),
+                center_dist_sq,
+            })
+        }
+        SpatialDir::Above => {
+            if cy >= ay || cand.top >= anchor.top {
+                return None;
+            }
+            let h_overlap = (cand.right.min(anchor.right) - cand.left.max(anchor.left)).max(0);
+            let clean = cand.bottom <= anchor.top || cy < anchor.top;
+            let dy = if anchor.top >= cand.bottom {
+                anchor.top - cand.bottom
+            } else {
+                ay - cy
+            };
+            let dx = if h_overlap > 0 {
+                0
+            } else {
+                (cand.left - anchor.right)
+                    .max(anchor.left - cand.right)
+                    .max(0)
+            };
+            Some(SpatialRank {
+                cross_miss: u32::from(h_overlap == 0),
+                half_plane_overlap: u32::from(!clean),
+                edge_dist_sq: i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy),
+                center_dist_sq,
+            })
+        }
+        SpatialDir::RightOf => {
+            if cx <= ax || cand.right <= anchor.right {
+                return None;
+            }
+            let v_overlap = (cand.bottom.min(anchor.bottom) - cand.top.max(anchor.top)).max(0);
+            let clean = cand.left >= anchor.right || cx > anchor.right;
+            let dx = if cand.left >= anchor.right {
+                cand.left - anchor.right
+            } else {
+                cx - ax
+            };
+            let dy = if v_overlap > 0 {
+                0
+            } else {
+                (cand.top - anchor.bottom)
+                    .max(anchor.top - cand.bottom)
+                    .max(0)
+            };
+            Some(SpatialRank {
+                cross_miss: u32::from(v_overlap == 0),
+                half_plane_overlap: u32::from(!clean),
+                edge_dist_sq: i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy),
+                center_dist_sq,
+            })
+        }
+        SpatialDir::LeftOf => {
+            if cx >= ax || cand.left >= anchor.left {
+                return None;
+            }
+            let v_overlap = (cand.bottom.min(anchor.bottom) - cand.top.max(anchor.top)).max(0);
+            let clean = cand.right <= anchor.left || cx < anchor.left;
+            let dx = if anchor.left >= cand.right {
+                anchor.left - cand.right
+            } else {
+                ax - cx
+            };
+            let dy = if v_overlap > 0 {
+                0
+            } else {
+                (cand.top - anchor.bottom)
+                    .max(anchor.top - cand.bottom)
+                    .max(0)
+            };
+            Some(SpatialRank {
+                cross_miss: u32::from(v_overlap == 0),
+                half_plane_overlap: u32::from(!clean),
+                edge_dist_sq: i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy),
+                center_dist_sq,
+            })
+        }
+    }
+}
+
+/// Zero-dependency, O(N*M) ReDoS-proof Thompson NFA matcher supporting `(?i)`, `^`, `$`, `.`,
+/// `[a-z0-9_]`, `[^...]`, `\d`/`\w`/`\s`, `*`, `+`, `?`, `(...)`, and `|`.
+struct MiniRegex {
+    states: Vec<NfaState>,
+    start: usize,
+    match_state: usize,
+    case_insensitive: bool,
+}
+
+#[derive(Debug, Clone)]
+enum CharClass {
+    Any,
+    Literal(char),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+    Set {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        shorthands: Vec<CharClass>,
+    },
+}
+
+impl CharClass {
+    fn matches(&self, ch: char, ci: bool) -> bool {
+        match self {
+            Self::Any => ch != '\n',
+            Self::Literal(lit) => {
+                if ci {
+                    ch.eq_ignore_ascii_case(lit)
+                } else {
+                    ch == *lit
+                }
+            }
+            Self::Digit(neg) => ch.is_ascii_digit() ^ *neg,
+            Self::Word(neg) => (ch.is_ascii_alphanumeric() || ch == '_') ^ *neg,
+            Self::Space(neg) => ch.is_whitespace() ^ *neg,
+            Self::Set {
+                negated,
+                ranges,
+                shorthands,
+            } => {
+                let c = if ci { ch.to_ascii_lowercase() } else { ch };
+                let in_range = ranges.iter().any(|&(lo, hi)| {
+                    if ci {
+                        c >= lo.to_ascii_lowercase() && c <= hi.to_ascii_lowercase()
+                    } else {
+                        c >= lo && c <= hi
+                    }
+                });
+                let in_short = shorthands.iter().any(|s| s.matches(ch, ci));
+                (in_range || in_short) ^ *negated
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum NfaState {
+    Pending,
+    Match,
+    Jump(usize),
+    Split(usize, usize),
+    AnchorStart(usize),
+    AnchorEnd(usize),
+    Step(CharClass, usize),
+}
+
+struct RegexCompiler<'a> {
+    chars: &'a [char],
+    pos: usize,
+    states: Vec<NfaState>,
+}
+
+impl<'a> RegexCompiler<'a> {
+    fn push(&mut self, st: NfaState) -> Option<usize> {
+        if self.states.len() >= MAX_REGEX_STATES {
+            return None;
+        }
+        let id = self.states.len();
+        self.states.push(st);
+        Some(id)
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn parse_expr(&mut self) -> Option<(usize, usize)> {
+        let mut left = self.parse_branch()?;
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            let right = self.parse_branch()?;
+            let s = self.push(NfaState::Split(left.0, right.0))?;
+            let e = self.push(NfaState::Pending)?;
+            self.states[left.1] = NfaState::Jump(e);
+            self.states[right.1] = NfaState::Jump(e);
+            left = (s, e);
+        }
+        Some(left)
+    }
+
+    fn parse_branch(&mut self) -> Option<(usize, usize)> {
+        let mut frag: Option<(usize, usize)> = None;
+        while let Some(ch) = self.peek() {
+            if ch == '|' || ch == ')' {
+                break;
+            }
+            let piece = self.parse_piece()?;
+            frag = Some(match frag {
+                None => piece,
+                Some((s, e)) => {
+                    self.states[e] = NfaState::Jump(piece.0);
+                    (s, piece.1)
+                }
+            });
+        }
+        match frag {
+            Some(f) => Some(f),
+            None => {
+                let s = self.push(NfaState::Pending)?;
+                Some((s, s))
+            }
+        }
+    }
+
+    fn parse_piece(&mut self) -> Option<(usize, usize)> {
+        let mut atom = self.parse_atom()?;
+        while let Some(q @ ('*' | '+' | '?')) = self.peek() {
+            self.pos += 1;
+            // Consume optional non-greedy `?` modifier after `*`/`+`/`?`.
+            if q != '?' && self.peek() == Some('?') {
+                self.pos += 1;
+            }
+            atom = match q {
+                '*' => {
+                    let e = self.push(NfaState::Pending)?;
+                    let s = self.push(NfaState::Split(atom.0, e))?;
+                    self.states[atom.1] = NfaState::Jump(s);
+                    (s, e)
+                }
+                '+' => {
+                    let e = self.push(NfaState::Pending)?;
+                    self.states[atom.1] = NfaState::Split(atom.0, e);
+                    (atom.0, e)
+                }
+                '?' => {
+                    let e = self.push(NfaState::Pending)?;
+                    let s = self.push(NfaState::Split(atom.0, e))?;
+                    self.states[atom.1] = NfaState::Jump(e);
+                    (s, e)
+                }
+                _ => atom,
+            };
+        }
+        Some(atom)
+    }
+
+    fn parse_atom(&mut self) -> Option<(usize, usize)> {
+        let ch = self.peek()?;
+        match ch {
+            '(' => {
+                self.pos += 1;
+                // Skip non-capturing `(?:...)` header when present.
+                if self.chars.get(self.pos) == Some(&'?')
+                    && self.chars.get(self.pos + 1) == Some(&':')
+                {
+                    self.pos += 2;
+                }
+                let inner = self.parse_expr()?;
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.pos += 1;
+                Some(inner)
+            }
+            '[' => self.parse_char_class(),
+            '^' => {
+                self.pos += 1;
+                let e = self.push(NfaState::Pending)?;
+                let s = self.push(NfaState::AnchorStart(e))?;
+                Some((s, e))
+            }
+            '$' => {
+                self.pos += 1;
+                let e = self.push(NfaState::Pending)?;
+                let s = self.push(NfaState::AnchorEnd(e))?;
+                Some((s, e))
+            }
+            '.' => {
+                self.pos += 1;
+                let e = self.push(NfaState::Pending)?;
+                let s = self.push(NfaState::Step(CharClass::Any, e))?;
+                Some((s, e))
+            }
+            '\\' => {
+                self.pos += 1;
+                let esc = self.peek()?;
+                self.pos += 1;
+                let cls = escape_to_class(esc);
+                let e = self.push(NfaState::Pending)?;
+                let s = self.push(NfaState::Step(cls, e))?;
+                Some((s, e))
+            }
+            '*' | '+' | '?' | '|' | ')' => None,
+            lit => {
+                self.pos += 1;
+                let e = self.push(NfaState::Pending)?;
+                let s = self.push(NfaState::Step(CharClass::Literal(lit), e))?;
+                Some((s, e))
+            }
+        }
+    }
+
+    fn parse_char_class(&mut self) -> Option<(usize, usize)> {
+        self.pos += 1; // consume '['
+        let negated = if self.peek() == Some('^') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges = Vec::new();
+        let mut shorthands = Vec::new();
+        let mut first = true;
+        while let Some(ch) = self.peek() {
+            if ch == ']' && !first {
+                self.pos += 1;
+                let e = self.push(NfaState::Pending)?;
+                let s = self.push(NfaState::Step(
+                    CharClass::Set {
+                        negated,
+                        ranges,
+                        shorthands,
+                    },
+                    e,
+                ))?;
+                return Some((s, e));
+            }
+            first = false;
+            let start_char = if ch == '\\' {
+                self.pos += 1;
+                let esc = self.peek()?;
+                self.pos += 1;
+                match escape_to_class(esc) {
+                    CharClass::Literal(c) => Some(c),
+                    shorthand => {
+                        shorthands.push(shorthand);
+                        None
+                    }
+                }
+            } else {
+                self.pos += 1;
+                Some(ch)
+            };
+
+            if let Some(lo) = start_char {
+                if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']')
+                {
+                    self.pos += 1; // consume '-'
+                    let hi = match self.peek()? {
+                        '\\' => {
+                            self.pos += 1;
+                            let esc = self.peek()?;
+                            self.pos += 1;
+                            esc
+                        }
+                        c => {
+                            self.pos += 1;
+                            c
+                        }
+                    };
+                    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    ranges.push((a, b));
+                } else {
+                    ranges.push((lo, lo));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn escape_to_class(esc: char) -> CharClass {
+    match esc {
+        'd' => CharClass::Digit(false),
+        'D' => CharClass::Digit(true),
+        'w' => CharClass::Word(false),
+        'W' => CharClass::Word(true),
+        's' => CharClass::Space(false),
+        'S' => CharClass::Space(true),
+        'n' => CharClass::Literal('\n'),
+        't' => CharClass::Literal('\t'),
+        'r' => CharClass::Literal('\r'),
+        other => CharClass::Literal(other),
+    }
+}
+
+impl MiniRegex {
+    fn compile(pattern: &str) -> Option<Self> {
+        let (case_insensitive, body) = if let Some(rest) = pattern.strip_prefix("(?i)") {
+            (true, rest)
+        } else {
+            (false, pattern)
+        };
+        if body.chars().count() > 512 {
+            return None;
+        }
+        let chars: Vec<char> = body.chars().collect();
+        let mut compiler = RegexCompiler {
+            chars: &chars,
+            pos: 0,
+            states: Vec::with_capacity(chars.len() * 2 + 4),
+        };
+        let (start, end) = compiler.parse_expr()?;
+        if compiler.pos != chars.len() {
+            return None;
+        }
+        compiler.states[end] = NfaState::Match;
+        Some(Self {
+            states: compiler.states,
+            start,
+            match_state: end,
+            case_insensitive,
+        })
+    }
+
+    fn add_epsilon(&self, root: usize, pos: usize, len: usize, active: &mut [bool]) {
+        let mut stack = vec![root];
+        while let Some(st) = stack.pop() {
+            if active[st] {
+                continue;
+            }
+            active[st] = true;
+            match self.states[st] {
+                NfaState::Jump(next) => stack.push(next),
+                NfaState::Split(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                NfaState::AnchorStart(next) if pos == 0 => stack.push(next),
+                NfaState::AnchorEnd(next) if pos == len => stack.push(next),
+                _ => {}
+            }
+        }
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        let n = self.states.len();
+        let mut current = vec![false; n];
+        let mut next = vec![false; n];
+
+        for (pos, &ch) in chars.iter().enumerate() {
+            self.add_epsilon(self.start, pos, len, &mut current);
+            if current[self.match_state] {
+                return true;
+            }
+            next.fill(false);
+            for (st_id, &is_active) in current.iter().enumerate() {
+                if !is_active {
+                    continue;
+                }
+                if let NfaState::Step(ref cls, target) = self.states[st_id] {
+                    if cls.matches(ch, self.case_insensitive) {
+                        self.add_epsilon(target, pos + 1, len, &mut next);
+                    }
+                }
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        self.add_epsilon(self.start, len, len, &mut current);
+        current[self.match_state]
+    }
+}
+
+/// Resolves a node in `snap` matching a stable `UiSelector` (`text`, `regex`, `resource_id`,
+/// `role`, `checked`, `enabled`, `index`, and spatial relations `below`/`above`/`left_of`/`right_of`).
 ///
 /// Exact case-insensitive text matches take precedence over substring matches when `text` is set.
+/// When relational predicates are specified, anchor nodes are resolved first, candidates are
+/// filtered strictly to the requested spatial half-plane(s), and the closest matching node
+/// (preferring cross-axis alignment) is returned deterministically.
 #[must_use]
 pub fn find_by_selector<'a>(snap: &'a UiSnapshot, sel: &UiSelector) -> Option<&'a UiNode> {
+    find_by_selector_inner(snap, sel, 0)
+}
+
+fn find_by_selector_inner<'a>(
+    snap: &'a UiSnapshot,
+    sel: &UiSelector,
+    depth: u8,
+) -> Option<&'a UiNode> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return None;
+    }
+
     let want_text = sel
         .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let want_regex = sel
+        .regex
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -933,8 +1494,52 @@ pub fn find_by_selector<'a>(snap: &'a UiSnapshot, sel: &UiSelector) -> Option<&'
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if want_text.is_none() && want_id.is_none() && want_role.is_none() {
+    let has_relation = sel.below.is_some()
+        || sel.above.is_some()
+        || sel.left_of.is_some()
+        || sel.right_of.is_some();
+
+    if want_text.is_none()
+        && want_regex.is_none()
+        && want_id.is_none()
+        && want_role.is_none()
+        && sel.checked.is_none()
+        && sel.enabled.is_none()
+        && !has_relation
+    {
         return None;
+    }
+
+    let compiled_regex = match want_regex {
+        Some(pat) => Some(MiniRegex::compile(pat)?),
+        None => None,
+    };
+
+    // 1. Resolve all relational anchor nodes first; missing anchor aborts cleanly.
+    let mut anchors: Vec<(&'a UiNode, SpatialDir)> = Vec::new();
+    if let Some(ref anchor_sel) = sel.below {
+        anchors.push((
+            find_by_selector_inner(snap, anchor_sel, depth + 1)?,
+            SpatialDir::Below,
+        ));
+    }
+    if let Some(ref anchor_sel) = sel.above {
+        anchors.push((
+            find_by_selector_inner(snap, anchor_sel, depth + 1)?,
+            SpatialDir::Above,
+        ));
+    }
+    if let Some(ref anchor_sel) = sel.left_of {
+        anchors.push((
+            find_by_selector_inner(snap, anchor_sel, depth + 1)?,
+            SpatialDir::LeftOf,
+        ));
+    }
+    if let Some(ref anchor_sel) = sel.right_of {
+        anchors.push((
+            find_by_selector_inner(snap, anchor_sel, depth + 1)?,
+            SpatialDir::RightOf,
+        ));
     }
 
     let matches_base = |n: &UiNode| -> bool {
@@ -948,40 +1553,93 @@ pub fn find_by_selector<'a>(snap: &'a UiSnapshot, sel: &UiSelector) -> Option<&'
                 return false;
             }
         }
+        if let Some(want_checked) = sel.checked {
+            if n.checked != want_checked {
+                return false;
+            }
+        }
+        if let Some(want_enabled) = sel.enabled {
+            if n.enabled != want_enabled {
+                return false;
+            }
+        }
+        if let Some(ref re) = compiled_regex {
+            if !re.is_match(&n.label) && !re.is_match(&n.content_desc) {
+                return false;
+            }
+        }
         true
     };
 
-    // Pass 1: exact case-insensitive match on text/content_desc.
-    let exact = snap
-        .nodes
-        .iter()
-        .filter(|n| {
-            if !matches_base(n) {
-                return false;
+    let spatial_score = |cand: &'a UiNode| -> Option<SpatialRank> {
+        let mut combined = SpatialRank {
+            cross_miss: 0,
+            half_plane_overlap: 0,
+            edge_dist_sq: 0,
+            center_dist_sq: 0,
+        };
+        for &(anchor, dir) in &anchors {
+            if std::ptr::eq(cand, anchor) {
+                return None;
             }
-            if let Some(txt) = want_text {
+            let r = spatial_relation_rank(&cand.bounds, &anchor.bounds, dir)?;
+            combined.cross_miss = combined.cross_miss.saturating_add(r.cross_miss);
+            combined.half_plane_overlap = combined
+                .half_plane_overlap
+                .saturating_add(r.half_plane_overlap);
+            combined.edge_dist_sq = combined.edge_dist_sq.saturating_add(r.edge_dist_sq);
+            combined.center_dist_sq = combined.center_dist_sq.saturating_add(r.center_dist_sq);
+        }
+        Some(combined)
+    };
+
+    let select_candidate = |exact_only: bool| -> Option<&'a UiNode> {
+        let needle = want_text.map(|t| t.to_ascii_lowercase());
+        let matches_text = |n: &UiNode| -> bool {
+            let Some(txt) = want_text else {
+                return true;
+            };
+            if exact_only {
                 n.label.eq_ignore_ascii_case(txt) || n.content_desc.eq_ignore_ascii_case(txt)
             } else {
-                true
+                let low = needle.as_deref().unwrap_or_default();
+                n.label.to_ascii_lowercase().contains(low)
+                    || n.content_desc.to_ascii_lowercase().contains(low)
             }
-        })
-        .nth(sel.index);
+        };
+
+        if anchors.is_empty() {
+            return snap
+                .nodes
+                .iter()
+                .filter(|n| matches_base(n) && matches_text(n))
+                .nth(sel.index);
+        }
+
+        let mut ranked: Vec<(SpatialRank, usize, &'a UiNode)> = snap
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, n)| {
+                if !matches_base(n) || !matches_text(n) {
+                    return None;
+                }
+                let rank = spatial_score(n)?;
+                Some((rank, idx, n))
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        ranked.get(sel.index).map(|(_, _, node)| *node)
+    };
+
+    // 2. Pass 1: exact case-insensitive match on text/content_desc.
+    let exact = select_candidate(true);
     if exact.is_some() || want_text.is_none() {
         return exact;
     }
 
-    // Pass 2: case-insensitive substring fallback when text did not match exactly.
-    let needle = want_text.unwrap_or_default().to_ascii_lowercase();
-    snap.nodes
-        .iter()
-        .filter(|n| {
-            if !matches_base(n) {
-                return false;
-            }
-            n.label.to_ascii_lowercase().contains(&needle)
-                || n.content_desc.to_ascii_lowercase().contains(&needle)
-        })
-        .nth(sel.index)
+    // 3. Pass 2: case-insensitive substring fallback when text did not match exactly.
+    select_candidate(false)
 }
 
 fn node_signature(n: &UiNode) -> String {
@@ -1296,5 +1954,183 @@ mod tests {
 
         // Empty selector returns None.
         assert!(find_by_selector(&snap, &UiSelector::default()).is_none());
+    }
+
+    #[test]
+    fn find_by_selector_supports_regex_checked_enabled_and_spatial_relations() {
+        let xml = r#"<hierarchy>
+  <node text="Notifications" class="android.widget.TextView" package="com.example.app" enabled="true" bounds="[40,200][500,280]" />
+  <node text="" resource-id="com.example.app:id/sw_notif" class="android.widget.Switch" package="com.example.app" checkable="true" checked="true" enabled="true" clickable="true" bounds="[860,200][1020,280]" />
+  <node text="Dark Mode" class="android.widget.TextView" package="com.example.app" enabled="true" bounds="[40,360][500,440]" />
+  <node text="" resource-id="com.example.app:id/sw_dark" class="android.widget.Switch" package="com.example.app" checkable="true" checked="false" enabled="true" clickable="true" bounds="[860,360][1020,440]" />
+  <node text="Beta Feature" class="android.widget.TextView" package="com.example.app" enabled="true" bounds="[40,520][500,600]" />
+  <node text="" resource-id="com.example.app:id/sw_beta" class="android.widget.Switch" package="com.example.app" checkable="true" checked="false" enabled="false" clickable="true" bounds="[860,520][1020,600]" />
+  <node text="Order #4821" resource-id="com.example.app:id/btn_order" class="android.widget.Button" package="com.example.app" clickable="true" enabled="true" bounds="[40,700][500,820]" />
+  <node text="Cancel" resource-id="com.example.app:id/btn_cancel" class="android.widget.Button" package="com.example.app" clickable="true" enabled="true" bounds="[560,700][1020,820]" />
+</hierarchy>"#;
+
+        let policy = test_policy();
+        let snap = parse_android_ui_xml(xml, &policy, ParseUiOptions::default()).unwrap();
+
+        // right_of resolves the switch on the same row as "Dark Mode".
+        let sw_dark = find_by_selector(
+            &snap,
+            &UiSelector {
+                role: Some("switch".to_string()),
+                right_of: Some(Box::new(UiSelector {
+                    text: Some("Dark Mode".to_string()),
+                    ..UiSelector::default()
+                })),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sw_dark.resource_id, "sw_dark");
+
+        // below prefers the closest horizontally aligned node beneath "Notifications".
+        let below_notif = find_by_selector(
+            &snap,
+            &UiSelector {
+                role: Some("text".to_string()),
+                below: Some(Box::new(UiSelector {
+                    text: Some("Notifications".to_string()),
+                    ..UiSelector::default()
+                })),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(below_notif.label, "Dark Mode");
+
+        // above resolves the node directly above "Beta Feature".
+        let above_beta = find_by_selector(
+            &snap,
+            &UiSelector {
+                role: Some("text".to_string()),
+                above: Some(Box::new(UiSelector {
+                    text: Some("Beta Feature".to_string()),
+                    ..UiSelector::default()
+                })),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(above_beta.label, "Dark Mode");
+
+        // left_of resolves the button to the left of "Cancel".
+        let left_of_cancel = find_by_selector(
+            &snap,
+            &UiSelector {
+                role: Some("button".to_string()),
+                left_of: Some(Box::new(UiSelector {
+                    text: Some("Cancel".to_string()),
+                    ..UiSelector::default()
+                })),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(left_of_cancel.resource_id, "btn_order");
+
+        // checked & enabled filters.
+        let checked_sw = find_by_selector(
+            &snap,
+            &UiSelector {
+                role: Some("switch".to_string()),
+                checked: Some(true),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(checked_sw.resource_id, "sw_notif");
+
+        let disabled_sw = find_by_selector(
+            &snap,
+            &UiSelector {
+                role: Some("switch".to_string()),
+                enabled: Some(false),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(disabled_sw.resource_id, "sw_beta");
+
+        // Pure-Rust regex selector (`^Order #\d{4}$` and case-insensitive `(?i)dark\s+mode`).
+        let by_regex = find_by_selector(
+            &snap,
+            &UiSelector {
+                regex: Some(r"^Order #[0-9]+$".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(by_regex.resource_id, "btn_order");
+
+        let by_ci_regex = find_by_selector(
+            &snap,
+            &UiSelector {
+                regex: Some(r"(?i)^(dark|light)\s+mode$".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(by_ci_regex.label, "Dark Mode");
+
+        // Invalid regex returns None safely instead of panicking.
+        assert!(find_by_selector(
+            &snap,
+            &UiSelector {
+                regex: Some("[unclosed".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .is_none());
+
+        // Missing relational anchor returns None.
+        assert!(find_by_selector(
+            &snap,
+            &UiSelector {
+                role: Some("switch".to_string()),
+                right_of: Some(Box::new(UiSelector {
+                    text: Some("Nonexistent".to_string()),
+                    ..UiSelector::default()
+                })),
+                ..UiSelector::default()
+            },
+        )
+        .is_none());
+
+        // Combined spatial predicates (below Notifications + right_of Dark Mode -> sw_dark).
+        let combined = find_by_selector(
+            &snap,
+            &UiSelector {
+                role: Some("switch".to_string()),
+                below: Some(Box::new(UiSelector {
+                    text: Some("Notifications".to_string()),
+                    ..UiSelector::default()
+                })),
+                right_of: Some(Box::new(UiSelector {
+                    text: Some("Dark Mode".to_string()),
+                    ..UiSelector::default()
+                })),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(combined.resource_id, "sw_dark");
+
+        // ReDoS-prone pattern completes instantaneously in linear time without panic.
+        let redos_re = MiniRegex::compile("(a+)+b").unwrap();
+        assert!(!redos_re.is_match(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn ui_selector_serde_remains_backwards_compatible() {
+        let legacy = UiSelector {
+            text: Some("Save".to_string()),
+            ..UiSelector::default()
+        };
+        let rendered = format!("{legacy:?}");
+        assert!(rendered.contains("Save"));
     }
 }

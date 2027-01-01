@@ -1133,6 +1133,7 @@ dependencies = [
 name = "papz-mobile-ui"
 version = "0.1.8"
 dependencies = [
+ "base64",
  "image",
  "papz-mobile-core",
  "piccy",

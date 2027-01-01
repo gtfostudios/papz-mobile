@@ -3,7 +3,8 @@
 use crate::helper::HelperEvent;
 use crate::wire::{resolve_adb_binary, AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES};
 use papz_mobile_core::{
-    AdbConfig, DeviceDetails, DeviceInfo, DeviceState, MobileKey, Platform, Transport,
+    AdbConfig, CrashEntry, DeviceDetails, DeviceInfo, DeviceState, GfxStats, MemInfoMetrics,
+    MobileKey, Platform, StartupMetrics, SystemHealth, TelemetrySummary, Transport,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -976,6 +977,66 @@ impl AndroidDevice {
         })
     }
 
+    /// Collects recent app crashes, ANRs, and native tombstones from dropbox + crash logcat
+    /// (all text redacted via `papz_mobile_core::sec::redact_secrets`).
+    pub async fn collect_crashes(
+        &self,
+        package: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CrashEntry>, AdbError> {
+        crate::telemetry::collect_crashes(self, package, limit).await
+    }
+
+    /// Resets the rolling frame-timing window for `package` (`dumpsys gfxinfo <pkg> reset`).
+    pub async fn reset_gfxinfo(&self, package: &str) -> Result<(), AdbError> {
+        crate::telemetry::reset_gfxinfo(self, package).await
+    }
+
+    /// Collects windowed frame-jank and percentile metrics (`dumpsys gfxinfo <pkg> framestats`).
+    pub async fn collect_gfxinfo(&self, package: &str) -> Result<GfxStats, AdbError> {
+        crate::telemetry::collect_gfxinfo(self, package).await
+    }
+
+    /// Measures cold/warm/hot startup latency via `am start -W [-S] <component_or_pkg>`.
+    pub async fn measure_startup(
+        &self,
+        component_or_pkg: &str,
+        cold_stop: bool,
+    ) -> Result<StartupMetrics, AdbError> {
+        crate::telemetry::measure_startup(self, component_or_pkg, cold_stop).await
+    }
+
+    /// Collects a process memory and object count snapshot (`dumpsys meminfo <pkg>`).
+    pub async fn collect_meminfo(&self, package: &str) -> Result<MemInfoMetrics, AdbError> {
+        crate::telemetry::collect_meminfo(self, package).await
+    }
+
+    /// Collects battery level, temperature, charging state, and thermal throttling status.
+    pub async fn collect_system_health(&self) -> Result<SystemHealth, AdbError> {
+        crate::telemetry::collect_system_health(self).await
+    }
+
+    /// Toggles Wi-Fi, mobile data, and/or airplane mode with a Wireless ADB safety guard
+    /// that refuses to drop Wi-Fi or enable airplane mode over TCP/mDNS ADB unless `force=true`.
+    pub async fn set_network_state(
+        &self,
+        wifi: Option<bool>,
+        mobile_data: Option<bool>,
+        airplane_mode: Option<bool>,
+        force: bool,
+    ) -> Result<(), AdbError> {
+        crate::telemetry::set_network_state(self, wifi, mobile_data, airplane_mode, force).await
+    }
+
+    /// Collects a combined `TelemetrySummary` (gfx jank/percentiles, total PSS, recent crash count)
+    /// for `package` (or the active foreground app when `None`).
+    pub async fn collect_telemetry_summary(
+        &self,
+        package: Option<&str>,
+    ) -> Result<TelemetrySummary, AdbError> {
+        crate::telemetry::collect_telemetry_summary(self, package).await
+    }
+
     /// Records a hardware-encoded H.264 `.mp4` screen video on-device via `screenrecord` and pulls
     /// the resulting bytes over pure-Rust `sync:RECV` (cleaning up `/data/local/tmp/` afterward).
     pub async fn record_screen_mp4(
@@ -1152,7 +1213,7 @@ pub fn parse_foreground_component(raw: &str) -> Option<(String, String)> {
     None
 }
 
-fn validate_android_ident(pkg: &str) -> Result<(), AdbError> {
+pub(crate) fn validate_android_ident(pkg: &str) -> Result<(), AdbError> {
     if pkg.is_empty()
         || !pkg
             .chars()
@@ -1165,7 +1226,7 @@ fn validate_android_ident(pkg: &str) -> Result<(), AdbError> {
     Ok(())
 }
 
-fn validate_android_component(comp: &str) -> Result<(), AdbError> {
+pub(crate) fn validate_android_component(comp: &str) -> Result<(), AdbError> {
     if comp.is_empty()
         || !comp
             .chars()

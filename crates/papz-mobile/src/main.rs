@@ -83,7 +83,7 @@ enum Commands {
         /// MCP tool profile: "standard" (modular --caps) or "code" (2-tool batch mode)
         #[arg(long)]
         mode: Option<String>,
-        /// Comma-separated MCP capability groups for standard mode (core,device,flutter,webview,media,all)
+        /// Comma-separated MCP capability groups for standard mode (core,device,flutter,webview,media,perf,all)
         #[arg(long, default_value = "core")]
         caps: String,
     },
@@ -346,6 +346,8 @@ enum Commands {
         resource_id: Option<String>,
         #[arg(long)]
         role: Option<String>,
+        #[arg(long)]
+        regex: Option<String>,
         #[arg(long, default_value_t = 0)]
         index: usize,
         #[arg(long, default_value = "up")]
@@ -442,6 +444,9 @@ enum Commands {
         max_errors: usize,
         #[arg(long)]
         max_warnings: Option<usize>,
+        /// Also run WCAG 2.1 pixel contrast checks against a live screenshot
+        #[arg(long)]
+        wcag: bool,
     },
     /// Execute a JSON array of mobile steps in a single CLI invocation (or @steps.json)
     Batch {
@@ -493,13 +498,16 @@ enum Commands {
         #[arg(long)]
         level: Option<String>,
     },
-    /// Audit screen for <48dp touch targets, unlabeled controls, clipped bounds, and overlaps
+    /// Audit screen for <48dp touch targets, unlabeled controls, clipped bounds, overlaps, and optional WCAG 2.1 contrast
     Audit {
         /// Max findings shown in --ai mode (emits `> omitted=N` receipt if clipped)
         #[arg(long, default_value_t = 15)]
         top: usize,
+        /// Capture screenshot and run WCAG 2.1 pixel-level contrast auditing
+        #[arg(long)]
+        wcag: bool,
     },
-    /// Compare live screen against a baseline PNG using 8x8 SSIM heatmaps
+    /// Compare live screen against a baseline PNG using 8x8 SSIM heatmaps and optional 3-up diff strips
     VisualRegression {
         #[arg(long)]
         baseline: PathBuf,
@@ -507,8 +515,53 @@ enum Commands {
         update_baseline: bool,
         #[arg(long)]
         heatmap: Option<PathBuf>,
+        /// Optional output path for a 3-up Baseline | Current | Heatmap PNG strip
+        #[arg(long)]
+        diff_strip: Option<PathBuf>,
+        /// Optional output path for a standalone zero-CDN HTML visual diff report
+        #[arg(long)]
+        html_out: Option<PathBuf>,
         #[arg(long, default_value_t = 0.98)]
         min_ssim: f64,
+    },
+    /// Performance profiling: frame jank (`gfxinfo`), app startup latency (`am start -W`), and memory (`meminfo`)
+    Perf {
+        #[command(subcommand)]
+        action: PerfAction,
+    },
+    /// Collect recent secret-redacted app crashes, ANRs, and native tombstones
+    Crashes {
+        /// Optional Android package filter
+        #[arg(long)]
+        package: Option<String>,
+        /// Maximum crash entries to collect (default 10)
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Max rows shown in --ai mode
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
+    /// Inspect device battery, charging, and thermal throttling health
+    Health,
+    /// Toggle Wi-Fi, mobile data, or airplane mode (Wireless ADB safety guard blocks self-disconnect unless --force)
+    Network {
+        /// Set Wi-Fi state (on|off)
+        #[arg(long)]
+        wifi: Option<String>,
+        /// Set mobile data state (on|off)
+        #[arg(long)]
+        data: Option<String>,
+        /// Set airplane mode state (on|off)
+        #[arg(long)]
+        airplane: Option<String>,
+        /// Override Wireless ADB self-disconnect protection
+        #[arg(long)]
+        force: bool,
+    },
+    /// Request or resolve a cross-process human takeover (coordinated with `papz-mobile watch` banner)
+    Takeover {
+        #[command(subcommand)]
+        action: TakeoverAction,
     },
     /// List debuggable Android WebView / Chrome DevTools sockets for papz CDP handoff
     Webviews,
@@ -565,13 +618,19 @@ enum Commands {
     },
     /// Inspect a secret-redacted .lmirec session recording
     ReplayInfo { file: PathBuf },
-    /// Sweep light/dark themes x font scales, capturing WebP screenshots and UI audits
+    /// Sweep light/dark themes x font scales, emitting WebP captures, piccy contact sheet, and standalone HTML5 QA report
     QaMatrix {
         #[arg(long, short = 'o')]
         out_dir: PathBuf,
         /// Comma-separated font scales (default: 1.0,1.3)
         #[arg(long, default_value = "1.0,1.3")]
         font_scales: String,
+        /// Optional explicit output path for the standalone zero-CDN HTML5 QA report (defaults to `<out_dir>/qa_report.html`)
+        #[arg(long)]
+        html_out: Option<PathBuf>,
+        /// Include WCAG 2.1 contrast auditing on every matrix screen
+        #[arg(long)]
+        wcag: bool,
     },
     /// Serve a local Beta APK + SHA-256 `version.json` update feed over LAN (CIDR-locked)
     ServeApk {
@@ -611,6 +670,47 @@ enum PermissionAction {
     Grant { package: String, permission: String },
     /// Revoke a runtime permission from a package (`pm revoke`)
     Revoke { package: String, permission: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum PerfAction {
+    /// Reset or collect frame jank and p50/p90/p95/p99 frame times (`dumpsys gfxinfo`)
+    Jank {
+        /// Reset gfxinfo counters instead of collecting
+        #[arg(long)]
+        reset: bool,
+        /// Optional Android package (defaults to foreground app)
+        #[arg(long)]
+        package: Option<String>,
+    },
+    /// Measure app startup latency (`am start -W [-S]`)
+    Startup {
+        /// Force-stop before launching for cold start measurement
+        #[arg(long)]
+        cold: bool,
+        /// Target package or `pkg/activity` component
+        target: String,
+    },
+    /// Collect process memory footprint and object counts (`dumpsys meminfo`)
+    Meminfo {
+        /// Optional Android package (defaults to foreground app)
+        #[arg(long)]
+        package: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TakeoverAction {
+    /// Pause and request human intervention via `papz-mobile watch` or `takeover resolve`
+    Request {
+        /// Reason displayed in the Watch banner and operator prompt
+        reason: String,
+        /// Wait timeout in seconds (default 300)
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// Resolve any active human takeover request so waiting agents resume
+    Resolve,
 }
 
 #[tokio::main]
@@ -1132,6 +1232,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             text,
             resource_id,
             role,
+            regex,
             index,
             direction,
             max_scrolls,
@@ -1144,7 +1245,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 text,
                 resource_id,
                 role,
+                regex,
                 index,
+                ..UiSelector::default()
             };
             let m = sess
                 .scroll_to(None, &sel, dir, max_scrolls, duration_ms)
@@ -1428,8 +1531,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         Commands::AssertAudit {
             max_errors,
             max_warnings,
+            wcag,
         } => {
-            let report = sess.audit(None).await?;
+            let report = sess.audit(None, wcag).await?;
             let pass_err = report.errors <= max_errors;
             let pass_warn = max_warnings.map(|mw| report.warnings <= mw).unwrap_or(true);
             let pass = pass_err && pass_warn;
@@ -1442,16 +1546,17 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                         "warnings": report.warnings,
                         "max_errors": max_errors,
                         "max_warnings": max_warnings,
+                        "wcag_checks": report.wcag_checks.len(),
                         "findings": report.findings
                     }))?
                 ),
                 OutputMode::Ai => println!(
-                    "@papz-mobile cmd=assert-audit pass={} errors={} warnings={} max_errors={}",
-                    pass, report.errors, report.warnings, max_errors
+                    "@papz-mobile cmd=assert-audit pass={} errors={} warnings={} max_errors={} wcag_checks={}",
+                    pass, report.errors, report.warnings, max_errors, report.wcag_checks.len()
                 ),
                 OutputMode::Human => println!(
-                    "Audit assertion: pass={} (errors={} max={}, warnings={})",
-                    pass, report.errors, max_errors, report.warnings
+                    "Audit assertion: pass={} (errors={} max={}, warnings={}, wcag_checks={})",
+                    pass, report.errors, max_errors, report.warnings, report.wcag_checks.len()
                 ),
             }
             if !pass {
@@ -1480,7 +1585,14 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             continue_on_error,
         } => {
             let loaded_suite = suite::load_toml_suite(&file)?;
-            let report = suite::run_test_suite(&mut sess, &loaded_suite, continue_on_error).await?;
+            let report = suite::run_test_suite_with_base_dir(
+                &mut sess,
+                &loaded_suite,
+                file.parent(),
+                Some(&file),
+                continue_on_error,
+            )
+            .await?;
             print_suite_report(mode, "test", &report)?;
             if !report.ok {
                 bail!(
@@ -1543,19 +1655,22 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 OutputMode::Ai | OutputMode::Human => print!("{text}"),
             }
         }
-        Commands::Audit { top } => {
-            let report = sess.audit(None).await?;
+        Commands::Audit { top, wcag } => {
+            let report = sess.audit(None, wcag).await?;
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputMode::Ai => {
                     let total = report.findings.len();
                     let shown = total.min(top.max(1));
+                    let wcag_fail = report.wcag_checks.iter().filter(|c| !c.passes_aa).count();
                     println!(
-                        "@papz-mobile cmd=audit dpi={} interactive={} errors={} warnings={}",
+                        "@papz-mobile cmd=audit dpi={} interactive={} errors={} warnings={} wcag={} wcag_fail={}",
                         report.density_dpi,
                         report.interactive_nodes,
                         report.errors,
-                        report.warnings
+                        report.warnings,
+                        report.wcag_checks.len(),
+                        wcag_fail
                     );
                     println!("#findings[{shown}/{total}]\tseverity\trule\tref\tdetail");
                     for f in report.findings.iter().take(shown) {
@@ -1569,19 +1684,58 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                     }
                     if total > shown {
                         println!(
-                            "> omitted={} next=\"papz-mobile audit --top {} --ai\"",
+                            "> omitted={} next=\"papz-mobile audit {}--top {} --ai\"",
                             total - shown,
+                            if wcag { "--wcag " } else { "" },
                             total
                         );
+                    }
+                    if !report.wcag_checks.is_empty() {
+                        let w_total = report.wcag_checks.len();
+                        let w_shown = w_total.min(top.max(1));
+                        println!("#wcag[{w_shown}/{w_total}]\tref\tratio\taa\taaa\tlarge\tlabel");
+                        for c in report.wcag_checks.iter().take(w_shown) {
+                            println!(
+                                "{}\t{:.2}\t{}\t{}\t{}\t{}",
+                                c.ref_id,
+                                c.contrast_ratio,
+                                c.passes_aa,
+                                c.passes_aaa,
+                                c.large_text,
+                                sanitize_field(&c.label)
+                            );
+                        }
                     }
                 }
                 OutputMode::Human => {
                     println!(
-                        "Audit (dpi={}, interactive={}): {} errors, {} warnings",
-                        report.density_dpi, report.interactive_nodes, report.errors, report.warnings
+                        "Audit (dpi={}, interactive={}): {} errors, {} warnings{}",
+                        report.density_dpi,
+                        report.interactive_nodes,
+                        report.errors,
+                        report.warnings,
+                        if wcag {
+                            format!(", {} WCAG checks", report.wcag_checks.len())
+                        } else {
+                            String::new()
+                        }
                     );
                     for f in &report.findings {
                         println!("  [{:?}] {} ({}): {}", f.severity, f.rule, f.ref_id, f.detail);
+                    }
+                    if !report.wcag_checks.is_empty() {
+                        println!("WCAG 2.1 Contrast Checks:");
+                        for c in &report.wcag_checks {
+                            println!(
+                                "  [{}] ({}) {:.2}:1 AA={} AAA={} {:?}",
+                                if c.passes_aa { "PASS" } else { "FAIL" },
+                                c.ref_id,
+                                c.contrast_ratio,
+                                c.passes_aa,
+                                c.passes_aaa,
+                                c.label
+                            );
+                        }
                     }
                 }
             }
@@ -1590,10 +1744,20 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             baseline,
             update_baseline,
             heatmap,
+            diff_strip,
+            html_out,
             min_ssim,
         } => {
             let outcome = sess
-                .visual_regression(None, &baseline, update_baseline, heatmap.as_deref())
+                .visual_regression_ex(
+                    None,
+                    &baseline,
+                    update_baseline,
+                    None,
+                    heatmap.as_deref(),
+                    diff_strip.as_deref(),
+                    html_out.as_deref(),
+                )
                 .await?;
             let pass = outcome.baseline_updated || outcome.mean_ssim >= min_ssim;
             match mode {
@@ -1606,26 +1770,46 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                         "min_block_ssim": outcome.min_block_ssim,
                         "changed_blocks": outcome.changed_blocks,
                         "total_blocks": outcome.total_blocks,
-                        "heatmap": outcome.heatmap_path
+                        "heatmap": outcome.heatmap_path,
+                        "diff_strip": outcome.diff_strip_path,
+                        "html_report": outcome.html_report_path
                     }))?
                 ),
                 OutputMode::Ai => println!(
-                    "@papz-mobile cmd=visual-regression pass={} updated={} mean_ssim={:.5} min_ssim={:.5} changed={}/{}",
+                    "@papz-mobile cmd=visual-regression pass={} updated={} mean_ssim={:.5} min_ssim={:.5} changed={}/{} strip={} html={}",
                     pass,
                     outcome.baseline_updated,
                     outcome.mean_ssim,
                     outcome.min_block_ssim,
                     outcome.changed_blocks,
-                    outcome.total_blocks
+                    outcome.total_blocks,
+                    outcome
+                        .diff_strip_path
+                        .as_ref()
+                        .map(|p| sanitize_field(&p.display().to_string()))
+                        .unwrap_or_else(|| "-".to_string()),
+                    outcome
+                        .html_report_path
+                        .as_ref()
+                        .map(|p| sanitize_field(&p.display().to_string()))
+                        .unwrap_or_else(|| "-".to_string())
                 ),
-                OutputMode::Human => println!(
-                    "Visual regression: pass={} updated={} mean_ssim={:.5} changed_blocks={}/{}",
-                    pass,
-                    outcome.baseline_updated,
-                    outcome.mean_ssim,
-                    outcome.changed_blocks,
-                    outcome.total_blocks
-                ),
+                OutputMode::Human => {
+                    println!(
+                        "Visual regression: pass={} updated={} mean_ssim={:.5} changed_blocks={}/{}",
+                        pass,
+                        outcome.baseline_updated,
+                        outcome.mean_ssim,
+                        outcome.changed_blocks,
+                        outcome.total_blocks
+                    );
+                    if let Some(p) = &outcome.diff_strip_path {
+                        println!("  diff strip:  {}", p.display());
+                    }
+                    if let Some(p) = &outcome.html_report_path {
+                        println!("  html report: {}", p.display());
+                    }
+                }
             }
             if !pass {
                 bail!(
@@ -1635,6 +1819,256 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 );
             }
         }
+        Commands::Perf { action } => match action {
+            PerfAction::Jank { reset, package } => {
+                if reset {
+                    let resolved = sess.reset_gfxinfo(None, package.as_deref()).await?;
+                    print_simple(
+                        mode,
+                        "perf-jank",
+                        &format!("reset gfxinfo for {resolved}"),
+                        json!({ "action": "reset", "package": resolved, "ok": true }),
+                    )?;
+                } else {
+                    let stats = sess.collect_gfxinfo(None, package.as_deref()).await?;
+                    match mode {
+                        OutputMode::Json => println!("{}", serde_json::to_string_pretty(&stats)?),
+                        OutputMode::Ai => println!(
+                            "@papz-mobile cmd=perf-jank pkg={} total={} janky={} pct={:.2} p50={} p90={} p95={} p99={}",
+                            sanitize_field(&stats.package),
+                            stats.total_frames,
+                            stats.janky_frames,
+                            stats.janky_pct,
+                            fmt_opt_f32(stats.p50_ms),
+                            fmt_opt_f32(stats.p90_ms),
+                            fmt_opt_f32(stats.p95_ms),
+                            fmt_opt_f32(stats.p99_ms)
+                        ),
+                        OutputMode::Human => println!(
+                            "Jank ({}): {}/{} frames ({:.2}%) | p50={}ms p90={}ms p95={}ms p99={}ms",
+                            stats.package,
+                            stats.janky_frames,
+                            stats.total_frames,
+                            stats.janky_pct,
+                            fmt_opt_f32(stats.p50_ms),
+                            fmt_opt_f32(stats.p90_ms),
+                            fmt_opt_f32(stats.p95_ms),
+                            fmt_opt_f32(stats.p99_ms)
+                        ),
+                    }
+                }
+            }
+            PerfAction::Startup { cold, target } => {
+                let m = sess.measure_startup(None, &target, cold).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&m)?),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=perf-startup component={} state={:?} total_ms={} wait_ms={} this_ms={}",
+                        sanitize_field(&m.component),
+                        m.launch_state,
+                        m.total_time_ms,
+                        m.wait_time_ms
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        m.this_time_ms
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    ),
+                    OutputMode::Human => println!(
+                        "Startup ({}): state={:?} total={}ms wait={:?}ms this={:?}ms",
+                        m.component, m.launch_state, m.total_time_ms, m.wait_time_ms, m.this_time_ms
+                    ),
+                }
+            }
+            PerfAction::Meminfo { package } => {
+                let m = sess.collect_meminfo(None, package.as_deref()).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&m)?),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=perf-meminfo pkg={} pss_kb={} rss_kb={} java_kb={} native_kb={} views={} activities={} ctx={}",
+                        sanitize_field(&m.package),
+                        m.total_pss_kb,
+                        fmt_opt_u64(m.total_rss_kb),
+                        fmt_opt_u64(m.java_heap_kb),
+                        fmt_opt_u64(m.native_heap_kb),
+                        fmt_opt_u64(m.views),
+                        fmt_opt_u64(m.activities),
+                        fmt_opt_u64(m.app_contexts)
+                    ),
+                    OutputMode::Human => println!(
+                        "MemInfo ({}): PSS={} KB ({:.1} MB) RSS={} KB Java={} KB Native={} KB | views={} activities={} contexts={}",
+                        m.package,
+                        m.total_pss_kb,
+                        m.total_pss_kb as f64 / 1024.0,
+                        fmt_opt_u64(m.total_rss_kb),
+                        fmt_opt_u64(m.java_heap_kb),
+                        fmt_opt_u64(m.native_heap_kb),
+                        fmt_opt_u64(m.views),
+                        fmt_opt_u64(m.activities),
+                        fmt_opt_u64(m.app_contexts)
+                    ),
+                }
+            }
+        },
+        Commands::Crashes {
+            package,
+            limit,
+            top,
+        } => {
+            let crashes = sess
+                .collect_crashes(None, package.as_deref(), Some(limit))
+                .await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&crashes)?),
+                OutputMode::Ai => {
+                    let total = crashes.len();
+                    let shown = total.min(top.max(1));
+                    println!(
+                        "@papz-mobile cmd=crashes total={} pkg={}",
+                        total,
+                        sanitize_field(package.as_deref().unwrap_or("*"))
+                    );
+                    println!("#crashes[{shown}/{total}]\tkind\ttimestamp\tpackage\tsummary");
+                    for c in crashes.iter().take(shown) {
+                        println!(
+                            "{:?}\t{}\t{}\t{}",
+                            c.kind,
+                            sanitize_field(&c.timestamp),
+                            sanitize_field(&c.package),
+                            sanitize_field(&c.summary)
+                        );
+                    }
+                    if total > shown {
+                        println!(
+                            "> omitted={} next=\"papz-mobile crashes --limit {} --top {} --ai\"",
+                            total - shown,
+                            limit,
+                            total
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    if crashes.is_empty() {
+                        println!("No recent crashes or ANRs found.");
+                    } else {
+                        for c in &crashes {
+                            println!(
+                                "  [{:?}] {} ({}) — {}",
+                                c.kind, c.timestamp, c.package, c.summary
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Health => {
+            let h = sess.collect_system_health(None).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&h)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=health battery_pct={} temp_c={} status={} plugged={} source={} thermal={:?}",
+                    h.battery_level_pct
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    fmt_opt_f32(h.battery_temp_c),
+                    sanitize_field(h.battery_status.as_deref().unwrap_or("-")),
+                    h.plugged,
+                    sanitize_field(h.plugged_source.as_deref().unwrap_or("-")),
+                    h.thermal_status
+                ),
+                OutputMode::Human => println!(
+                    "System Health: battery={}% ({}C, {}, plugged={} [{}]) thermal={:?}",
+                    h.battery_level_pct
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    fmt_opt_f32(h.battery_temp_c),
+                    h.battery_status.as_deref().unwrap_or("-"),
+                    h.plugged,
+                    h.plugged_source.as_deref().unwrap_or("none"),
+                    h.thermal_status
+                ),
+            }
+        }
+        Commands::Network {
+            wifi,
+            data,
+            airplane,
+            force,
+        } => {
+            let wifi_b = wifi.as_deref().map(parse_toggle_state).transpose()?;
+            let data_b = data.as_deref().map(parse_toggle_state).transpose()?;
+            let airplane_b = airplane.as_deref().map(parse_toggle_state).transpose()?;
+            if wifi_b.is_none() && data_b.is_none() && airplane_b.is_none() {
+                bail!("specify at least one of --wifi on|off, --data on|off, or --airplane on|off");
+            }
+            sess.set_network_state(None, wifi_b, data_b, airplane_b, force)
+                .await?;
+            print_simple(
+                mode,
+                "network",
+                &format!(
+                    "network updated (wifi={wifi_b:?}, data={data_b:?}, airplane={airplane_b:?})"
+                ),
+                json!({
+                    "ok": true,
+                    "wifi": wifi_b,
+                    "mobile_data": data_b,
+                    "airplane_mode": airplane_b,
+                    "force": force
+                }),
+            )?;
+        }
+        Commands::Takeover { action } => match action {
+            TakeoverAction::Request { reason, timeout } => {
+                let outcome = sess.request_human_takeover(None, &reason, timeout).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&outcome)?),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=takeover-request resolved={} elapsed_ms={} reason={}",
+                        outcome.resolved,
+                        outcome.elapsed_ms,
+                        sanitize_field(&outcome.reason)
+                    ),
+                    OutputMode::Human => println!(
+                        "Human takeover {}: {} ({} ms)",
+                        if outcome.resolved {
+                            "resolved"
+                        } else {
+                            "timed out"
+                        },
+                        outcome.reason,
+                        outcome.elapsed_ms
+                    ),
+                }
+                if !outcome.resolved {
+                    bail!("human takeover timed out after {} ms", outcome.elapsed_ms);
+                }
+            }
+            TakeoverAction::Resolve => {
+                let resolved = MobileSession::resolve_human_takeover()?;
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "resolved": resolved.is_some(),
+                            "state": resolved
+                        }))?
+                    ),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=takeover-resolve ok=true resolved={}",
+                        resolved.is_some()
+                    ),
+                    OutputMode::Human => {
+                        if let Some(st) = resolved {
+                            println!("Resolved human takeover: {}", st.reason);
+                        } else {
+                            println!("No active human takeover request found.");
+                        }
+                    }
+                }
+            }
+        },
         Commands::Webviews => {
             let sockets = sess.list_webview_sockets(None).await?;
             match mode {
@@ -1780,6 +2214,8 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         Commands::QaMatrix {
             out_dir,
             font_scales,
+            html_out,
+            wcag,
         } => {
             let scales: Vec<f32> = font_scales
                 .split(',')
@@ -1790,21 +2226,33 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             } else {
                 scales
             };
-            let entries = sess.qa_matrix(None, &out_dir, &scales).await?;
+            let report = sess
+                .qa_matrix(None, &out_dir, &scales, html_out.as_deref(), wcag)
+                .await?;
             match mode {
-                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&entries)?),
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputMode::Ai => {
                     println!(
-                        "@papz-mobile cmd=qa-matrix dir={} runs={}",
+                        "@papz-mobile cmd=qa-matrix dir={} runs={} sheet={} html={}",
                         sanitize_field(&out_dir.display().to_string()),
-                        entries.len()
+                        report.entries.len(),
+                        report
+                            .contact_sheet_path
+                            .as_ref()
+                            .map(|p| sanitize_field(&p.display().to_string()))
+                            .unwrap_or_else(|| "-".to_string()),
+                        report
+                            .html_report_path
+                            .as_ref()
+                            .map(|p| sanitize_field(&p.display().to_string()))
+                            .unwrap_or_else(|| "-".to_string())
                     );
                     println!(
                         "#matrix[{}/{}]\ttheme\tscale\tpath\terrors\twarnings",
-                        entries.len(),
-                        entries.len()
+                        report.entries.len(),
+                        report.entries.len()
                     );
-                    for e in &entries {
+                    for e in &report.entries {
                         println!(
                             "{}\t{:.2}\t{}\t{}\t{}",
                             e.theme,
@@ -1816,7 +2264,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                     }
                 }
                 OutputMode::Human => {
-                    for e in &entries {
+                    for e in &report.entries {
                         println!(
                             "  [{:<5} {:.2}x] {} -> {} errors, {} warnings",
                             e.theme,
@@ -1825,6 +2273,12 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                             e.errors,
                             e.warnings
                         );
+                    }
+                    if let Some(sheet) = &report.contact_sheet_path {
+                        println!("  contact sheet: {}", sheet.display());
+                    }
+                    if let Some(html) = &report.html_report_path {
+                        println!("  html report:   {}", html.display());
                     }
                 }
             }
@@ -2566,12 +3020,14 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
         OutputMode::Json => println!("{}", serde_json::to_string_pretty(report)?),
         OutputMode::Ai => {
             println!(
-                "@papz-mobile cmd={cmd} suite={} ok={} passed={} failed={} elapsed_ms={}",
+                "@papz-mobile cmd={cmd} suite={} ok={} passed={} failed={} elapsed_ms={} deadline_exceeded={} crashes={}",
                 sanitize_field(&report.name),
                 report.ok,
                 report.passed,
                 report.failed,
-                report.elapsed_ms
+                report.elapsed_ms,
+                report.deadline_exceeded,
+                report.recent_crashes.len()
             );
             println!(
                 "#steps[{}/{}]\tidx\taction\tok\tms\tdetail",
@@ -2588,15 +3044,36 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
                     sanitize_field(&s.detail)
                 );
             }
+            if !report.recent_crashes.is_empty() {
+                println!(
+                    "#crashes[{}/{}]\tkind\ttimestamp\tpackage\tsummary",
+                    report.recent_crashes.len(),
+                    report.recent_crashes.len()
+                );
+                for c in &report.recent_crashes {
+                    println!(
+                        "{:?}\t{}\t{}\t{}",
+                        c.kind,
+                        sanitize_field(&c.timestamp),
+                        sanitize_field(&c.package),
+                        sanitize_field(&c.summary)
+                    );
+                }
+            }
         }
         OutputMode::Human => {
             println!(
-                "Suite {:?}: {} ({} passed, {} failed, {} ms)",
+                "Suite {:?}: {} ({} passed, {} failed, {} ms{})",
                 report.name,
                 if report.ok { "PASS" } else { "FAIL" },
                 report.passed,
                 report.failed,
-                report.elapsed_ms
+                report.elapsed_ms,
+                if report.deadline_exceeded {
+                    ", deadline reached"
+                } else {
+                    ""
+                }
             );
             for s in &report.steps {
                 println!(
@@ -2608,9 +3085,28 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
                     s.detail
                 );
             }
+            if !report.recent_crashes.is_empty() {
+                println!("Recent crashes ({}):", report.recent_crashes.len());
+                for c in &report.recent_crashes {
+                    println!(
+                        "  [{:?}] {} ({}) — {}",
+                        c.kind, c.timestamp, c.package, c.summary
+                    );
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn fmt_opt_f32(v: Option<f32>) -> String {
+    v.map(|x| format!("{x:.2}"))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn fmt_opt_u64(v: Option<u64>) -> String {
+    v.map(|x| x.to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn print_simple(mode: OutputMode, cmd: &str, text: &str, json_val: serde_json::Value) -> Result<()> {

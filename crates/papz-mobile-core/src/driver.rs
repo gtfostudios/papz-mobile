@@ -70,6 +70,114 @@ pub struct TelemetrySummary {
     pub recent_crashes: usize,
 }
 
+/// Classification of a captured application stability event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrashKind {
+    Crash,
+    Anr,
+    NativeCrash,
+}
+
+/// Structured application crash, ANR, or native tombstone entry (secrets redacted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrashEntry {
+    pub kind: CrashKind,
+    pub timestamp: String,
+    pub package: String,
+    pub summary: String,
+    pub stack_excerpt: String,
+}
+
+/// Windowed frame timing and jank statistics parsed from `dumpsys gfxinfo <pkg> framestats`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GfxStats {
+    pub package: String,
+    pub total_frames: u64,
+    pub janky_frames: u64,
+    pub janky_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<f32>,
+}
+
+/// Activity Manager launch classification reported by `am start -W`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchState {
+    Cold,
+    Warm,
+    Hot,
+    #[default]
+    Unknown,
+}
+
+/// App startup timing metrics reported by `am start -W [-S]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupMetrics {
+    pub component: String,
+    pub launch_state: LaunchState,
+    pub total_time_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub this_time_ms: Option<u64>,
+}
+
+/// Process memory footprint and object counts parsed from `dumpsys meminfo <pkg>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemInfoMetrics {
+    pub package: String,
+    pub total_pss_kb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rss_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_heap_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_heap_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activities: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_contexts: Option<u64>,
+}
+
+/// Normalized thermal throttling severity reported by Android `thermalservice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalStatus {
+    None,
+    Light,
+    Moderate,
+    Severe,
+    Critical,
+    Emergency,
+    Shutdown,
+    #[default]
+    Unknown,
+}
+
+/// Device battery, charging, and thermal throttling snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_level_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_temp_c: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_status: Option<String>,
+    pub plugged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugged_source: Option<String>,
+    pub thermal_status: ThermalStatus,
+}
+
 /// Metadata entry returned when listing a remote directory on a target device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteFileEntry {
@@ -239,5 +347,36 @@ mod tests {
         let encoded = toml::to_string(&custom).unwrap();
         let decoded: DriverCapabilities = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn telemetry_structs_roundtrip_toml_and_preserve_summary_compat() {
+        let crash = CrashEntry {
+            kind: CrashKind::NativeCrash,
+            timestamp: "2026-04-12 14:30:00".to_string(),
+            package: "com.example.app".to_string(),
+            summary: "signal 11 (SIGSEGV)".to_string(),
+            stack_excerpt: "#00 pc 0004a120 libfoo.so".to_string(),
+        };
+        let encoded = toml::to_string(&crash).unwrap();
+        let decoded: CrashEntry = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, crash);
+
+        let health = SystemHealth {
+            battery_level_pct: Some(82),
+            battery_temp_c: Some(31.5),
+            battery_status: Some("charging".to_string()),
+            plugged: true,
+            plugged_source: Some("usb".to_string()),
+            thermal_status: ThermalStatus::Light,
+        };
+        let h_enc = toml::to_string(&health).unwrap();
+        let h_dec: SystemHealth = toml::from_str(&h_enc).unwrap();
+        assert_eq!(h_dec, health);
+
+        let summary: TelemetrySummary = toml::from_str("recent_crashes = 2\n").unwrap();
+        assert_eq!(summary.recent_crashes, 2);
+        assert_eq!(summary.package, None);
+        assert_eq!(summary.total_pss_kb, None);
     }
 }

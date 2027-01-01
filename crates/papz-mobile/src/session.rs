@@ -7,20 +7,29 @@ use anyhow::{anyhow, bail, Context, Result};
 use papz_mobile_adb::{AdbClient, AndroidDevice, DeviceNotification, HelperEvent};
 use papz_mobile_core::{
     atomic_write_file, default_lease_store_path, default_local_approver_key_path,
-    ensure_confined_output_path, now_unix_secs, CoordScaleHint, CropRegion, DeviceDetails,
-    DeviceInfo, DeviceLease, DeviceState, LeaseScope, LocalApproverKey, MobileConfig, MobileKey,
-    PolicyGuard, Rect, SessionLeaseStore, SwipeDirection, TrustedApprover, UiNode, UiSnapshot,
+    ensure_confined_output_path, now_unix_secs, CidrSet, CoordScaleHint, CrashEntry, CropRegion,
+    DeviceDetails, DeviceInfo, DeviceLease, DeviceState, GfxStats, LeaseScope, LocalApproverKey,
+    MemInfoMetrics, MobileConfig, MobileKey, PolicyGuard, Rect, SessionLeaseStore, StartupMetrics,
+    SwipeDirection, SystemHealth, TrustedApprover, UiNode, UiSnapshot,
 };
 use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
 };
-use papz_mobile_proto::{default_paired_store_path, PairedDeviceStore};
+use papz_mobile_media::watch::{
+    default_takeover_state_path, read_takeover_state, request_takeover_file, resolve_takeover_file,
+    TakeoverState,
+};
+use papz_mobile_proto::{
+    default_paired_store_path, fetch_companion_status, PairedDeviceStore,
+};
 use papz_mobile_ui::{
-    annotate_set_of_mark, audit_mobile_ui, compare_visual_regression, compute_coord_scale_hint,
-    compute_dhash, crop_and_prepare_screenshot, dhash_distance, encode_for_agent, find_by_selector,
-    format_best_delta, format_snapshot, format_snapshot_diff, parse_android_ui_xml,
-    wrap_preencoded_webp, AnnotatedScreen, CompactDelta, EncodedImage, MobileAuditReport,
-    ParseUiOptions, UiSelector,
+    annotate_set_of_mark, audit_mobile_ui_with_screenshot, build_contact_sheet,
+    compare_and_build_diff_strip, compare_visual_regression, compute_coord_scale_hint,
+    compute_dhash, crop_and_prepare_screenshot, crop_png_bytes, dhash_distance, encode_for_agent,
+    find_by_selector, format_best_delta, format_snapshot, format_snapshot_diff,
+    parse_android_ui_xml, render_qa_html_report, wrap_preencoded_webp, AnnotatedScreen,
+    CompactDelta, ContactTile, EncodedImage, MobileAuditReport, ParseUiOptions, QaCaseReport,
+    QaCaseStatus, QaHtmlReportData, QaTelemetryMetrics, UiSelector,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -525,6 +534,83 @@ impl MobileSession {
         }
     }
 
+    /// Polls semantic snapshots until a node matching `selector` appears (or timeout expires).
+    pub async fn wait_for_selector(
+        &mut self,
+        serial_override: Option<&str>,
+        selector: &UiSelector,
+        timeout_ms: u64,
+        poll_ms: u64,
+    ) -> Result<WaitMatch> {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(timeout_ms.clamp(250, 120_000));
+        let poll = Duration::from_millis(poll_ms.clamp(100, 5_000));
+        let mut attempts = 0usize;
+
+        loop {
+            attempts += 1;
+            let (snap, _) = self.snapshot(serial_override, false, true, None).await?;
+            if let Some(node) = find_by_selector(&snap, selector) {
+                let (cx, cy) = node.bounds.center();
+                return Ok(WaitMatch {
+                    ref_id: node.ref_id.clone(),
+                    role: node.role.clone(),
+                    label: node.label.clone(),
+                    center_x: cx,
+                    center_y: cy,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    attempts,
+                });
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out after {}ms ({attempts} polls) waiting for selector (text={:?}, resource_id={:?}, role={:?}, regex={:?})",
+                    t0.elapsed().as_millis(),
+                    selector.text,
+                    selector.resource_id,
+                    selector.role,
+                    selector.regex
+                );
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
+    /// Deterministic assertion that a node matching `selector` is present (or absent when `absent == true`).
+    pub async fn assert_selector(
+        &mut self,
+        serial_override: Option<&str>,
+        selector: &UiSelector,
+        absent: bool,
+    ) -> Result<String> {
+        let (snap, _) = self.snapshot(serial_override, false, true, None).await?;
+        let found = find_by_selector(&snap, selector);
+        match (absent, found) {
+            (false, Some(node)) => Ok(format!(
+                "found {} ({} {:?}) matching selector",
+                node.ref_id, node.role, node.label
+            )),
+            (false, None) => bail!(
+                "assertion failed: selector (text={:?}, resource_id={:?}, role={:?}, regex={:?}) not found across {} UI nodes",
+                selector.text,
+                selector.resource_id,
+                selector.role,
+                selector.regex,
+                snap.nodes.len()
+            ),
+            (true, None) => Ok(format!(
+                "confirmed selector absent across {} UI nodes",
+                snap.nodes.len()
+            )),
+            (true, Some(node)) => bail!(
+                "assertion failed: expected selector to be absent, but found {} ({} {:?})",
+                node.ref_id,
+                node.role,
+                node.label
+            ),
+        }
+    }
+
     /// Captures a raw PNG screenshot, optionally waiting until `dHash` settles across frames.
     pub async fn capture_raw_png(
         &mut self,
@@ -855,18 +941,6 @@ impl MobileSession {
         }
 
         unreachable!("loop returns or bails on attempt == limit")
-    }
-
-    /// Types text into the focused input (optionally tapping `ref_id` first and pressing Enter).
-    pub async fn type_text(
-        &mut self,
-        serial_override: Option<&str>,
-        ref_id: Option<&str>,
-        text: &str,
-        submit: bool,
-    ) -> Result<()> {
-        self.type_text_ex(serial_override, ref_id, None, text, false, submit)
-            .await
     }
 
     /// Types Unicode/emoji text into a focused or ref/selector-targeted input with optional clear + submit.
@@ -1234,7 +1308,242 @@ impl MobileSession {
         Ok(self.policy.sanitize_untrusted(&raw))
     }
 
-    pub async fn audit(&mut self, serial_override: Option<&str>) -> Result<MobileAuditReport> {
+    /// Resolves an explicit package or falls back to the live foreground app / cached snapshot.
+    async fn resolve_target_package(
+        &self,
+        dev: &AndroidDevice,
+        explicit: Option<&str>,
+    ) -> Result<String> {
+        if let Some(pkg) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(pkg.to_string());
+        }
+        if let Ok(Some((fg_pkg, _))) = dev.foreground_app().await {
+            if !fg_pkg.trim().is_empty() {
+                return Ok(fg_pkg);
+            }
+        }
+        if let Some(pkg) = self
+            .last_snapshot
+            .as_ref()
+            .and_then(|s| s.package.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Ok(pkg.to_string());
+        }
+        bail!("no package specified and unable to determine foreground app package")
+    }
+
+    /// Collects recent redacted application crashes, ANRs, and native tombstones.
+    pub async fn collect_crashes(
+        &mut self,
+        serial_override: Option<&str>,
+        package: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<CrashEntry>> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("collect_crashes", &dev).await?;
+        if let Some(pkg) = package {
+            self.policy
+                .check_scoped_action("collect_crashes", LeaseScope::ReadOnly, Some(pkg))
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        Ok(dev.collect_crashes(package, limit).await?)
+    }
+
+    /// Resets `dumpsys gfxinfo` frame statistics for `package` (or active foreground app).
+    pub async fn reset_gfxinfo(
+        &mut self,
+        serial_override: Option<&str>,
+        package: Option<&str>,
+    ) -> Result<String> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("reset_gfxinfo", &dev).await?;
+        let pkg = self.resolve_target_package(&dev, package).await?;
+        self.policy
+            .check_scoped_action("reset_gfxinfo", LeaseScope::Control, Some(&pkg))
+            .map_err(|e| anyhow!("{e}"))?;
+        dev.reset_gfxinfo(&pkg).await?;
+        Ok(pkg)
+    }
+
+    /// Collects `dumpsys gfxinfo <pkg> framestats` jank and frame percentile metrics.
+    pub async fn collect_gfxinfo(
+        &mut self,
+        serial_override: Option<&str>,
+        package: Option<&str>,
+    ) -> Result<GfxStats> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("collect_gfxinfo", &dev).await?;
+        let pkg = self.resolve_target_package(&dev, package).await?;
+        self.policy
+            .check_scoped_action("collect_gfxinfo", LeaseScope::ReadOnly, Some(&pkg))
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(dev.collect_gfxinfo(&pkg).await?)
+    }
+
+    /// Measures app launch latency (`am start -W [-S]`) for a package or `pkg/activity` component.
+    pub async fn measure_startup(
+        &mut self,
+        serial_override: Option<&str>,
+        component_or_pkg: &str,
+        cold_stop: bool,
+    ) -> Result<StartupMetrics> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("measure_startup", &dev)
+            .await?;
+        let pkg = component_or_pkg
+            .split('/')
+            .next()
+            .unwrap_or(component_or_pkg);
+        self.policy
+            .check_scoped_action("measure_startup", LeaseScope::Control, Some(pkg))
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(dev.measure_startup(component_or_pkg, cold_stop).await?)
+    }
+
+    /// Collects `dumpsys meminfo <pkg>` PSS/RSS/heap/view metrics.
+    pub async fn collect_meminfo(
+        &mut self,
+        serial_override: Option<&str>,
+        package: Option<&str>,
+    ) -> Result<MemInfoMetrics> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("collect_meminfo", &dev).await?;
+        let pkg = self.resolve_target_package(&dev, package).await?;
+        self.policy
+            .check_scoped_action("collect_meminfo", LeaseScope::ReadOnly, Some(&pkg))
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(dev.collect_meminfo(&pkg).await?)
+    }
+
+    /// Collects device battery, charging, and thermal throttling status.
+    pub async fn collect_system_health(
+        &mut self,
+        serial_override: Option<&str>,
+    ) -> Result<SystemHealth> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("collect_system_health", &dev)
+            .await?;
+        Ok(dev.collect_system_health().await?)
+    }
+
+    /// Toggles Wi-Fi, mobile data, or airplane mode (Wireless ADB safety guard blocks self-disconnect unless `force=true`).
+    pub async fn set_network_state(
+        &mut self,
+        serial_override: Option<&str>,
+        wifi: Option<bool>,
+        mobile_data: Option<bool>,
+        airplane_mode: Option<bool>,
+        force: bool,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("set_network_state", &dev)
+            .await?;
+        dev.set_network_state(wifi, mobile_data, airplane_mode, force)
+            .await?;
+        Ok(())
+    }
+
+    /// Requests human intervention (e.g. CAPTCHA, 2FA, biometric prompt) by updating the shared
+    /// cross-process takeover state file used by `papz-mobile watch` and `papz-mobile takeover resolve`,
+    /// waiting cleanly until resolved or `timeout_secs` expires.
+    pub async fn request_human_takeover(
+        &mut self,
+        serial_override: Option<&str>,
+        reason: &str,
+        timeout_secs: u64,
+    ) -> Result<HumanTakeoverOutcome> {
+        let clean_reason = reason.trim();
+        if clean_reason.is_empty() {
+            bail!("human_takeover requires a non-empty reason");
+        }
+        let effective_timeout = timeout_secs.clamp(1, 3600);
+        let serial = serial_override
+            .map(ToString::to_string)
+            .or_else(|| self.active_serial.clone());
+        let state_path = default_takeover_state_path();
+
+        // 1. Write cross-process takeover state for `papz-mobile watch` banner and CLI resolution.
+        request_takeover_file(
+            &state_path,
+            clean_reason,
+            serial.as_deref(),
+            effective_timeout,
+        )
+        .with_context(|| format!("failed to write takeover state at {}", state_path.display()))?;
+
+        // 2. Emit clear operator instructions on stderr (stdout stays clean for MCP/JSON/--ai).
+        eprintln!("[papz-mobile] HUMAN TAKEOVER REQUESTED: {clean_reason}");
+        eprintln!(
+            "[papz-mobile] Resume via `papz-mobile takeover resolve` or click 'Resume Agent' in `papz-mobile watch` (timeout: {effective_timeout}s)."
+        );
+
+        // 3. Best-effort reachability ping to any paired Companion App (never fails takeover if unreachable).
+        if let Ok(allowed) = CidrSet::from_entries(&self.config.network.allowed_wireless_cidrs) {
+            let store = PairedDeviceStore::open(default_paired_store_path());
+            if let Ok(records) = store.list() {
+                if let Some(rec) = records.into_iter().find(|r| r.client_token.is_some()) {
+                    let ping = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        fetch_companion_status(&rec, &allowed, &store),
+                    )
+                    .await;
+                    if let Ok(Ok(st)) = ping {
+                        eprintln!(
+                            "[papz-mobile] Paired Companion '{}' ({}) online during takeover.",
+                            st.device_name, rec.last_ip
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Wait cleanly until resolved or timeout expires.
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(effective_timeout);
+        let mut resolved = false;
+
+        loop {
+            match read_takeover_state(&state_path) {
+                Some(st) if !st.active || st.resolved_at_unix.is_some() => {
+                    resolved = true;
+                    break;
+                }
+                None => {
+                    resolved = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+            if Instant::now() >= deadline {
+                // Clear stale active flag so the watch banner disappears on expiry.
+                let _ = resolve_takeover_file(&state_path);
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(remaining.min(Duration::from_millis(250))).await;
+        }
+
+        Ok(HumanTakeoverOutcome {
+            resolved,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            reason: clean_reason.to_string(),
+            state_path,
+        })
+    }
+
+    /// Resolves any active human takeover request via the shared state file.
+    pub fn resolve_human_takeover() -> Result<Option<TakeoverState>> {
+        let state_path = default_takeover_state_path();
+        resolve_takeover_file(&state_path)
+            .with_context(|| format!("failed to resolve takeover state at {}", state_path.display()))
+    }
+
+    pub async fn audit(
+        &mut self,
+        serial_override: Option<&str>,
+        include_wcag: bool,
+    ) -> Result<MobileAuditReport> {
         let dev = self.active_device(serial_override).await?;
         let dpi = if let Some(cached) = self.last_density_dpi {
             cached
@@ -1244,17 +1553,47 @@ impl MobileSession {
             d
         };
         let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
-        Ok(audit_mobile_ui(&snap, dpi))
+        if include_wcag {
+            let (sw, sh) = dev.screen_size().await.unwrap_or((0, 0));
+            let raw_png = self.capture_raw_png(serial_override, false).await?;
+            Ok(audit_mobile_ui_with_screenshot(
+                &snap,
+                dpi,
+                Some(&raw_png),
+                sw,
+                sh,
+                true,
+            ))
+        } else {
+            Ok(audit_mobile_ui_with_screenshot(&snap, dpi, None, 0, 0, false))
+        }
     }
 
-    pub async fn visual_regression(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn visual_regression_ex(
         &mut self,
         serial_override: Option<&str>,
         baseline_path: &Path,
         update_baseline: bool,
+        region: Option<CropRegion>,
         heatmap_out: Option<&Path>,
+        diff_strip_out: Option<&Path>,
+        html_out: Option<&Path>,
     ) -> Result<VisualRegressionOutcome> {
-        let current_png = self.capture_raw_png(serial_override, true).await?;
+        let mut current_png = self.capture_raw_png(serial_override, true).await?;
+        if let Some(reg) = region {
+            let x1 = reg.x.saturating_add(reg.width).min(i32::MAX as u32) as i32;
+            let y1 = reg.y.saturating_add(reg.height).min(i32::MAX as u32) as i32;
+            let rect = Rect::new(
+                reg.x.min(i32::MAX as u32) as i32,
+                reg.y.min(i32::MAX as u32) as i32,
+                x1,
+                y1,
+            );
+            let (cropped, _) = crop_png_bytes(&current_png, rect)?;
+            current_png = cropped;
+        }
+
         if update_baseline || !baseline_path.exists() {
             save_output_bytes(baseline_path, &current_png)?;
             return Ok(VisualRegressionOutcome {
@@ -1265,19 +1604,77 @@ impl MobileSession {
                 total_blocks: 0,
                 heatmap_path: None,
                 heatmap_png: None,
+                diff_strip_path: None,
+                diff_strip_png: None,
+                html_report_path: None,
             });
         }
 
         let baseline_png = tokio::fs::read(baseline_path)
             .await
             .with_context(|| format!("failed to read baseline {}", baseline_path.display()))?;
-        let diff = compare_visual_regression(&baseline_png, &current_png)?;
+
+        let (diff, strip_png) = if diff_strip_out.is_some() || html_out.is_some() {
+            let (d, strip) = compare_and_build_diff_strip(&baseline_png, &current_png)?;
+            (d, Some(strip))
+        } else {
+            (compare_visual_regression(&baseline_png, &current_png)?, None)
+        };
+
         let saved_heatmap = if let Some(path) = heatmap_out {
             save_output_bytes(path, &diff.heatmap_png)?;
             Some(path.to_path_buf())
         } else {
             None
         };
+        let saved_strip = if let (Some(path), Some(strip)) = (diff_strip_out, strip_png.as_ref()) {
+            save_output_bytes(path, strip)?;
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
+        let saved_html = if let Some(path) = html_out {
+            let status = if diff.mean_ssim >= 0.98 {
+                QaCaseStatus::Pass
+            } else if diff.mean_ssim >= 0.95 {
+                QaCaseStatus::Warn
+            } else {
+                QaCaseStatus::Fail
+            };
+            let report_data = QaHtmlReportData {
+                title: format!(
+                    "Visual Regression — {}",
+                    baseline_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("baseline")
+                ),
+                generated_at: Some(format!("unix:{}", now_unix_secs())),
+                device_serial: self.active_serial.clone(),
+                cases: vec![QaCaseReport {
+                    id: "visual-diff".to_string(),
+                    title: format!("Baseline vs Current (SSIM {:.5})", diff.mean_ssim),
+                    status,
+                    summary: Some(format!(
+                        "mean_ssim={:.5}, min_block_ssim={:.5}, changed_blocks={}/{}",
+                        diff.mean_ssim,
+                        diff.min_block_ssim,
+                        diff.changed_blocks,
+                        diff.total_blocks
+                    )),
+                    ssim: Some(diff.mean_ssim),
+                    diff_strip_bytes: strip_png.clone(),
+                    ..QaCaseReport::default()
+                }],
+                ..QaHtmlReportData::default()
+            };
+            let html = render_qa_html_report(&report_data);
+            save_output_bytes(path, html.as_bytes())?;
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
+
         Ok(VisualRegressionOutcome {
             baseline_updated: false,
             mean_ssim: diff.mean_ssim,
@@ -1286,6 +1683,9 @@ impl MobileSession {
             total_blocks: diff.total_blocks,
             heatmap_path: saved_heatmap,
             heatmap_png: Some(diff.heatmap_png),
+            diff_strip_path: saved_strip,
+            diff_strip_png: strip_png,
+            html_report_path: saved_html,
         })
     }
 
@@ -1413,13 +1813,16 @@ impl MobileSession {
     }
 
     /// Runs an automated mobile QA sweep across (light/dark) × font_scales, disabling global
-    /// animations during the sweep and always restoring display + animation scales afterward.
+    /// animations during the sweep, emitting a `piccy` contact sheet PNG + standalone zero-CDN
+    /// HTML5 QA report, and always restoring display + animation scales afterward.
     pub async fn qa_matrix(
         &mut self,
         serial_override: Option<&str>,
         out_dir: &Path,
         font_scales: &[f32],
-    ) -> Result<Vec<QaMatrixEntry>> {
+        html_out: Option<&Path>,
+        include_wcag: bool,
+    ) -> Result<QaMatrixReport> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_mutation_policy("qa_matrix", &dev).await?;
         std::fs::create_dir_all(out_dir)?;
@@ -1429,11 +1832,14 @@ impl MobileSession {
         let _ = dev.set_animations_enabled(false).await;
 
         // 2. Sweep (light, dark) x font_scales, capturing result so restore always executes.
-        let sweep_res: Result<Vec<QaMatrixEntry>> = async {
+        let sweep_res: Result<(Vec<QaMatrixEntry>, Vec<ContactTile>, Vec<QaCaseReport>)> = async {
             let mut entries = Vec::new();
+            let mut tiles = Vec::new();
+            let mut cases = Vec::new();
             for &dark in &[false, true] {
                 let _ = dev.set_dark_mode(dark).await;
                 for &scale in font_scales {
+                    let case_t0 = Instant::now();
                     let _ = dev.set_font_scale(scale).await;
                     tokio::time::sleep(Duration::from_millis(450)).await;
 
@@ -1443,7 +1849,40 @@ impl MobileSession {
                     let img = self
                         .screenshot(None, Some("webp"), None, None, true, Some(&shot_path))
                         .await?;
-                    let report = self.audit(None).await?;
+                    let report = self.audit(None, include_wcag).await?;
+                    let status = if report.errors > 0 {
+                        QaCaseStatus::Fail
+                    } else if report.warnings > 0 {
+                        QaCaseStatus::Warn
+                    } else {
+                        QaCaseStatus::Pass
+                    };
+                    let tile_label = format!(
+                        "{theme} {scale:.2}x ({}E/{}W)",
+                        report.errors, report.warnings
+                    );
+                    tiles.push(ContactTile::new(tile_label, img.bytes.clone()));
+                    cases.push(QaCaseReport {
+                        id: format!("{theme}-{scale_slug}"),
+                        title: format!("{theme} theme @ {scale:.2}x font scale"),
+                        status,
+                        summary: Some(format!(
+                            "{}x{}, {} errors, {} warnings, {} WCAG checks",
+                            img.width,
+                            img.height,
+                            report.errors,
+                            report.warnings,
+                            report.wcag_checks.len()
+                        )),
+                        duration_ms: Some(case_t0.elapsed().as_millis() as u64),
+                        ssim: None,
+                        screenshot_bytes: Some(img.bytes.clone()),
+                        screenshot_mime: Some(img.mime_type.to_string()),
+                        diff_strip_bytes: None,
+                        findings: report.findings,
+                        wcag_checks: report.wcag_checks,
+                        notes: None,
+                    });
                     entries.push(QaMatrixEntry {
                         theme: theme.to_string(),
                         font_scale: scale,
@@ -1455,7 +1894,7 @@ impl MobileSession {
                     });
                 }
             }
-            Ok(entries)
+            Ok((entries, tiles, cases))
         }
         .await;
 
@@ -1465,8 +1904,69 @@ impl MobileSession {
         if let Some(scales) = saved_scales {
             let _ = dev.set_animation_scales(scales).await;
         }
-        sweep_res
+        let (entries, tiles, cases) = sweep_res?;
+
+        // 4. Emit piccy contact sheet PNG and standalone zero-CDN HTML5 report.
+        let mut contact_sheet_bytes = None;
+        let mut contact_sheet_path = None;
+        if !tiles.is_empty() {
+            if let Ok(sheet_png) = build_contact_sheet(&tiles, 2, 540) {
+                let sheet_path = out_dir.join("contact_sheet.png");
+                save_output_bytes(&sheet_path, &sheet_png)?;
+                contact_sheet_bytes = Some(sheet_png);
+                contact_sheet_path = Some(sheet_path);
+            }
+        }
+
+        let health = dev.collect_system_health().await.ok();
+        let telemetry = health.map(|h| QaTelemetryMetrics {
+            battery_percent: h.battery_level_pct,
+            ..QaTelemetryMetrics::default()
+        });
+        let fg_pkg = self
+            .last_snapshot
+            .as_ref()
+            .and_then(|s| s.package.clone());
+        let target_html_path = html_out
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| out_dir.join("qa_report.html"));
+        let html_data = QaHtmlReportData {
+            title: "papz-mobile QA Matrix Report".to_string(),
+            generated_at: Some(format!("unix:{}", now_unix_secs())),
+            device_serial: Some(dev.serial().to_string()),
+            device_model: None,
+            app_package: fg_pkg,
+            os_version: None,
+            contact_sheet_bytes,
+            telemetry,
+            cases,
+        };
+        let html = render_qa_html_report(&html_data);
+        save_output_bytes(&target_html_path, html.as_bytes())?;
+
+        Ok(QaMatrixReport {
+            entries,
+            contact_sheet_path,
+            html_report_path: Some(target_html_path),
+        })
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HumanTakeoverOutcome {
+    pub resolved: bool,
+    pub elapsed_ms: u64,
+    pub reason: String,
+    pub state_path: PathBuf,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QaMatrixReport {
+    pub entries: Vec<QaMatrixEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_sheet_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_report_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1516,6 +2016,9 @@ pub struct VisualRegressionOutcome {
     pub total_blocks: u32,
     pub heatmap_path: Option<PathBuf>,
     pub heatmap_png: Option<Vec<u8>>,
+    pub diff_strip_path: Option<PathBuf>,
+    pub diff_strip_png: Option<Vec<u8>>,
+    pub html_report_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

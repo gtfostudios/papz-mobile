@@ -2,6 +2,8 @@
 //! lossy quality-controlled WebP/PNG encoding, 64-bit `dHash`, `8×8` SSIM visual regression
 //! thermal heatmaps) plus crisp Set-of-Mark `[1]..[N]` overlay rendering (`#![forbid(unsafe_code)]`).
 
+use crate::report::{build_visual_diff_strip as compose_visual_diff_strip, ReportError};
+pub use crate::report::{build_contact_sheet, build_visual_diff_strip, ContactTile};
 use image::{ImageFormat, ImageReader, RgbaImage};
 pub use papz_mobile_core::{CoordScaleHint, CropRegion};
 use papz_mobile_core::{Rect, UiNode};
@@ -22,6 +24,8 @@ pub enum VisionError {
     InvalidCropRegion(String),
     #[error("visual regression SSIM comparison failed (invalid PNG inputs)")]
     SsimFailed,
+    #[error("report composition failed: {0}")]
+    Report(#[from] ReportError),
 }
 
 /// Encoded screenshot ready for MCP image transport or disk output.
@@ -222,6 +226,21 @@ pub fn compare_visual_regression(
     current_png: &[u8],
 ) -> Result<SsimDiffResult, VisionError> {
     compare_png_ssim_heatmap(baseline_png, current_png).ok_or(VisionError::SsimFailed)
+}
+
+/// Runs `compare_visual_regression` and composes a 3-up `Baseline | Current | Heatmap` strip PNG.
+pub fn compare_and_build_diff_strip(
+    baseline_png: &[u8],
+    current_png: &[u8],
+) -> Result<(SsimDiffResult, Vec<u8>), VisionError> {
+    let diff = compare_visual_regression(baseline_png, current_png)?;
+    let strip = compose_visual_diff_strip(
+        baseline_png,
+        current_png,
+        &diff.heatmap_png,
+        diff.mean_ssim,
+    )?;
+    Ok((diff, strip))
 }
 
 /// Draws numbered Set-of-Mark `[1]..[N]` boxes and crisp bitmap badges onto a screenshot.
@@ -448,6 +467,10 @@ mod tests {
         assert!(diff.changed_blocks > 0);
         assert!(diff.heatmap_png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(dhash_distance("0000000000000000", "0000000000000003"), 2);
+
+        let (diff2, strip) = compare_and_build_diff_strip(&png, &som.image.bytes).expect("strip");
+        assert_eq!(diff2.changed_blocks, diff.changed_blocks);
+        assert!(strip.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     #[test]

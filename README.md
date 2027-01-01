@@ -12,10 +12,10 @@ Sister project to [`papz`](https://github.com/gtfostudios/papz) (web).
   - **Controller / Approver Mode** (`:8466` strictly OFF — safe for everyday personal phones): flat Tactical M3 Security Console to monitor dev phones, hit remote Kill Switch, manage CIDRs & paired hosts, and approve time-boxed AI access leases with hardware biometrics (`BiometricPrompt.CryptoObject`).
   - **2-Flavor Build Split (`beta` vs `play`):** `beta` (`com.gtfostudios.papzmobile.beta`) ships a SHA-256-verified in-app self-updater; `play` (`com.gtfostudios.papzmobile`) compile-time strips all updater code and `REQUEST_INSTALL_PACKAGES` for Google Play compliance.
 - **Pure-Rust ADB Smart-Socket Client + On-Device `papz-helper.dex` v0.2:** Talks directly to `127.0.0.1:5037` over async TCP (USB + Wireless ADB + Emulators) plus an embedded ~33 KB `app_process` DEX helper (`localabstract:papz_mobile_helper`) with concurrent `LocalSocket` handling, multi-window `UI_XML` (overlays, dialogs, IME visibility), 3-tier Unicode/emoji `TYPE` (with `--clear`), `DOUBLE_TAP`/`DRAG`/`PINCH`, `CLIPBOARD_GET`/`CLIPBOARD_SET`, `HIDE_KEYBOARD`, and an `OnAccessibilityEventListener` ring buffer for ephemeral Toasts.
-- **Token-Lean Semantic Snapshots & Action-Returns-Delta:** Multi-window parsing, IME stripping, `<10%` viewport pruning, blocking permission/ANR dialog surfacing, byte-smallest `format_best_delta` post-action updates (`return_snapshot: true`) with `gfxinfo` settle probing + toast piggybacking, stable semantic `UiSelector` targeting, and `scroll-to` momentum bounds re-stabilization.
-- **AI Test-Suite CLI (`--ai` / `--json` / Human):** Cross-process ref cache (`tap e11`, `double-tap`, `drag`, `pinch`, `scroll-to`, `type --ref e19 --clear`, `hide-keyboard`), ref/region-cropped `shot --ref`/`--clip` with 1-line `CoordScaleHint`, everyday device controls (`clipboard`, `push`, `pull`, `app-clear`, `packages`, `uninstall`, `permission`, `orientation`, `demo-mode`, `animations`, `notifications`, `location`, `locale`), `wait-for`, `assert-text`, `assert-audit`, single-call `batch`, declarative TOML `test <suite.toml>`, and LAN `serve-apk`.
-- **Vision, Flutter, WebView & Live Watch:** Pure-Rust WebP/PNG downscaling, `dHash` settle detection, Set-of-Mark `[1]..[N]` overlays, `8×8` SSIM visual-regression heatmaps, RAII animation disable/restore in `qa-matrix`, Flutter Dart VM Service widget tree + hot reload, WebView CDP port forwarding, and zero-CDN live browser watch (`papz-mobile watch`) with secret-redacted `.lmirec` recordings.
-- **Modular MCP Server (`--caps` & Code Mode):** Default `--caps core` exposes **19** token-lean `mobile_*` tools; opt-in capability groups add `device` (+3), `flutter` (+2), `webview` (+1), and `media` (+3) up to **28** tools (`--caps all`), or use `--mode code` for the ultra-lean **2-tool** (`mobile_api_search`, `mobile_run_batch`) batch profile covering the entire catalog.
+- **Token-Lean Semantic Snapshots & Action-Returns-Delta:** Multi-window parsing, IME stripping, `<10%` viewport pruning, blocking permission/ANR dialog surfacing, byte-smallest `format_best_delta` post-action updates (`return_snapshot: true`) with `gfxinfo` settle probing + toast piggybacking, relational/regex `UiSelector` targeting (`below`/`above`/`left_of`/`right_of`/`regex`/`checked`/`enabled`), and `scroll-to` momentum bounds re-stabilization.
+- **AI Test-Suite CLI (`--ai` / `--json` / Human):** Cross-process ref cache (`tap e11`, `double-tap`, `drag`, `pinch`, `scroll-to`, `type --ref e19 --clear`, `hide-keyboard`), ref/region-cropped `shot --ref`/`--clip` with 1-line `CoordScaleHint`, everyday device controls (`clipboard`, `push`, `pull`, `app-clear`, `packages`, `uninstall`, `permission`, `orientation`, `demo-mode`, `animations`, `notifications`, `location`, `locale`), telemetry & health (`perf jank`, `perf startup`, `perf meminfo`, `crashes`, `health`, `network`), `takeover request|resolve`, `wait-for`, `assert-text`, `assert-audit`, single-call `batch`, declarative TOML v2 `test <suite.toml>` (`selector`, `include`, `[[watcher]]`, `when`, `retry`/`repeat`, `$SECRET:ENV_VAR` zero-echo substitution, `deadline_ms`, perf/visual assertions, `human_takeover`, auto-attached crash logs), and LAN `serve-apk`.
+- **Vision, WCAG 2.1, Flutter, WebView & Live Watch:** Pure-Rust WebP/PNG downscaling, `dHash` settle detection, Set-of-Mark `[1]..[N]` overlays, WCAG 2.1 pixel contrast auditing (`audit --wcag`), `8×8` SSIM visual-regression heatmaps + 3-up `Baseline | Current | Heatmap` diff strips, `piccy` contact sheets + standalone zero-CDN HTML5 QA reports (`qa-matrix --html-out`), Flutter Dart VM Service widget tree + hot reload, WebView CDP port forwarding, and zero-CDN live browser watch (`papz-mobile watch`) with interactive Dark-Zinc `human_takeover` alert banners (`/api/takeover`, `/api/takeover/resolve`) and secret-redacted `.lmirec` recordings.
+- **Modular MCP Server (`--caps` & Code Mode):** Default `--caps core` exposes **20** token-lean `mobile_*` tools (including `mobile_request_human_takeover`); opt-in capability groups add `device` (+3), `flutter` (+2), `webview` (+1), `media` (+3), and `perf` (+6: `mobile_perf_jank`, `mobile_perf_startup`, `mobile_perf_meminfo`, `mobile_crashes`, `mobile_system_health`, `mobile_network`) up to **35** tools (`--caps all`), or use `--mode code` for the ultra-lean **2-tool** (`mobile_api_search`, `mobile_run_batch`) batch profile covering the entire catalog.
 
 ## Quick Start
 
@@ -40,12 +40,17 @@ papz-mobile scroll-to --text "Settings" --ai
 papz-mobile shot --ref e11 --out target.webp --ai
 papz-mobile annotate --out som.webp
 papz-mobile clipboard get --ai
-papz-mobile audit --ai
+papz-mobile audit --wcag --ai
+papz-mobile qa-matrix -o ./qa-out --html-out ./qa-out/report.html --ai
+papz-mobile perf jank --ai
+papz-mobile crashes --ai
+papz-mobile health --ai
 
 # Run as stdio MCP server (modular --caps profiles or 2-tool Code Mode)
-papz-mobile mcp                          # default: --caps core (19 tools)
-papz-mobile mcp --caps core,device       # core + device controls/files/install (22 tools)
-papz-mobile mcp --caps all               # all capability groups (28 tools)
+papz-mobile mcp                          # default: --caps core (20 tools)
+papz-mobile mcp --caps core,perf         # core + unrooted perf/crash/health/network (26 tools)
+papz-mobile mcp --caps core,device       # core + device controls/files/install (23 tools)
+papz-mobile mcp --caps all               # all capability groups (35 tools)
 papz-mobile mcp --mode code              # 2-tool batch profile (full catalog)
 ```
 

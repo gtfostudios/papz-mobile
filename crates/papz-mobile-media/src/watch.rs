@@ -9,10 +9,10 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use papz_mobile_adb::AndroidDevice;
-use papz_mobile_core::{ct_eq_str, random_token_b64url, MobileKey};
+use papz_mobile_core::{atomic_write_file, ct_eq_str, now_unix_secs, random_token_b64url, MobileKey};
 use papz_mobile_ui::{dhash_distance, encode_for_agent, wrap_preencoded_webp};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +21,103 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
+
+/// Shared cross-process state file coordinating `human_takeover` requests between
+/// `papz-mobile watch`, CLI `takeover request|resolve`, MCP tools, and TOML suites.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverState {
+    pub active: bool,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    pub requested_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_unix: Option<u64>,
+    pub timeout_secs: u64,
+}
+
+impl TakeoverState {
+    /// Returns true if the takeover request is active and has not exceeded its timeout.
+    #[must_use]
+    pub fn is_pending_at(&self, now_unix: u64) -> bool {
+        if !self.active || self.resolved_at_unix.is_some() {
+            return false;
+        }
+        if self.timeout_secs == 0 {
+            return true;
+        }
+        now_unix <= self.requested_at_unix.saturating_add(self.timeout_secs)
+    }
+}
+
+/// Returns the default cross-process takeover rendezvous path
+/// (`$XDG_CACHE_HOME/papz-mobile/takeover.json`, `~/.cache/papz-mobile/takeover.json`, or temp dir).
+#[must_use]
+pub fn default_takeover_state_path() -> PathBuf {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("papz-mobile").join("takeover.json")
+}
+
+/// Reads the current takeover state file if present and valid JSON.
+#[must_use]
+pub fn read_takeover_state(path: &Path) -> Option<TakeoverState> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Atomically persists takeover state with mode `0600`.
+pub fn write_takeover_state(path: &Path, state: &TakeoverState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| std::io::Error::other(format!("serialize takeover state: {e}")))?;
+    atomic_write_file(path, &bytes, 0o600)
+        .map_err(|e| std::io::Error::other(format!("write takeover state: {e}")))
+}
+
+/// Writes an active human takeover request to `path`.
+pub fn request_takeover_file(
+    path: &Path,
+    reason: &str,
+    serial: Option<&str>,
+    timeout_secs: u64,
+) -> std::io::Result<TakeoverState> {
+    let state = TakeoverState {
+        active: true,
+        reason: reason.trim().to_string(),
+        serial: serial.map(ToString::to_string),
+        requested_at_unix: now_unix_secs(),
+        resolved_at_unix: None,
+        timeout_secs,
+    };
+    write_takeover_state(path, &state)?;
+    Ok(state)
+}
+
+/// Marks any takeover request in `path` as resolved so waiting agents resume cleanly.
+pub fn resolve_takeover_file(path: &Path) -> std::io::Result<Option<TakeoverState>> {
+    let now = now_unix_secs();
+    let Some(mut state) = read_takeover_state(path) else {
+        return Ok(None);
+    };
+    state.active = false;
+    state.resolved_at_unix = Some(now);
+    write_takeover_state(path, &state)?;
+    Ok(Some(state))
+}
 
 #[derive(Debug, Error)]
 pub enum WatchError {
@@ -247,7 +344,10 @@ async fn handle_connection(
     }
     let head = String::from_utf8_lossy(&peek_buf[..n]);
     let first_line = head.lines().next().unwrap_or("");
-    let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let path_and_query = parts.next().unwrap_or("/");
+    let route_path = path_and_query.split('?').next().unwrap_or("/");
 
     if !is_authorized(&head, path_and_query, expected_token) {
         let mut discard = vec![0u8; n];
@@ -261,7 +361,7 @@ async fn handle_connection(
         .lines()
         .any(|l| l.to_ascii_lowercase().starts_with("upgrade:") && l.to_ascii_lowercase().contains("websocket"));
 
-    if is_ws && path_and_query.starts_with("/ws") {
+    if is_ws && route_path == "/ws" {
         let ws = tokio_tungstenite::accept_async(stream)
             .await
             .map_err(|e| WatchError::Io(std::io::Error::other(e.to_string())))?;
@@ -304,14 +404,56 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // Plain HTTP GET / -> serve embedded live watch HTML page.
+    // Consume peeked HTTP request bytes for non-WebSocket routes.
     let mut discard = vec![0u8; n];
     let _ = stream.read(&mut discard).await;
+
+    // Cross-process human takeover status and resolution API.
+    if route_path == "/api/takeover" && method.eq_ignore_ascii_case("GET") {
+        let state_path = default_takeover_state_path();
+        let now = now_unix_secs();
+        let mut state = read_takeover_state(&state_path).unwrap_or_default();
+        if !state.is_pending_at(now) {
+            state.active = false;
+        }
+        let body = serde_json::to_string(&state).unwrap_or_else(|_| r#"{"active":false}"#.to_string());
+        write_json_response(&mut stream, "200 OK", &body).await?;
+        return Ok(());
+    }
+
+    if route_path == "/api/takeover/resolve" && method.eq_ignore_ascii_case("POST") {
+        let state_path = default_takeover_state_path();
+        let resolved = resolve_takeover_file(&state_path)?;
+        let body = serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "resolved": resolved.is_some(),
+            "state": resolved.unwrap_or_default()
+        }))
+        .unwrap_or_else(|_| r#"{"ok":true,"resolved":false}"#.to_string());
+        write_json_response(&mut stream, "200 OK", &body).await?;
+        return Ok(());
+    }
+
+    // Plain HTTP GET / -> serve embedded live watch HTML page.
     let body = WATCH_HTML.replace("__SERIAL__", device.serial());
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    Ok(())
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: &str,
+    json_body: &str,
+) -> Result<(), WatchError> {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+        json_body.len(),
+        json_body
     );
     stream.write_all(resp.as_bytes()).await?;
     Ok(())
@@ -388,14 +530,21 @@ const WATCH_HTML: &str = r#"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>papz-mobile live watch — __SERIAL__</title>
 <style>
-  body { margin:0; background:#0b0f17; color:#e5e7eb; font:14px/1.4 system-ui,sans-serif; display:flex; flex-direction:column; align-items:center; min-height:100vh; }
-  header { width:100%; max-width:900px; padding:12px 16px; display:flex; gap:10px; align-items:center; justify-content:space-between; border-bottom:1px solid #1f2937; }
-  .pill { background:#111827; border:1px solid #374151; border-radius:999px; padding:4px 10px; font-size:12px; }
+  body { margin:0; background:#09090b; color:#e4e4e7; font:14px/1.4 system-ui,sans-serif; display:flex; flex-direction:column; align-items:center; min-height:100vh; }
+  header { width:100%; max-width:900px; padding:12px 16px; display:flex; gap:10px; align-items:center; justify-content:space-between; border-bottom:1px solid #27272a; box-sizing:border-box; }
+  .pill { background:#18181b; border:1px solid #3f3f46; border-radius:999px; padding:4px 10px; font-size:12px; color:#d4d4d8; }
   .controls { display:flex; gap:8px; flex-wrap:wrap; }
-  button { background:#1f2937; color:#f9fafb; border:1px solid #374151; border-radius:8px; padding:6px 12px; cursor:pointer; }
-  button:hover { background:#374151; }
+  button { background:#18181b; color:#fafafa; border:1px solid #3f3f46; border-radius:8px; padding:6px 12px; cursor:pointer; }
+  button:hover { background:#27272a; }
+  #takeoverBanner { display:none; width:100%; max-width:900px; margin:12px 16px 0; padding:12px 16px; background:#18181b; border:1px solid #f59e0b; border-left:4px solid #f59e0b; border-radius:10px; box-sizing:border-box; align-items:center; justify-content:space-between; gap:12px; }
+  #takeoverBanner.visible { display:flex; }
+  .takeover-copy { display:flex; flex-direction:column; gap:2px; }
+  .takeover-title { font-size:12px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:#fbbf24; }
+  #takeoverReason { font-size:14px; color:#fafafa; }
+  #resumeAgentBtn { background:#059669; border-color:#10b981; color:#ecfdf5; font-weight:600; white-space:nowrap; }
+  #resumeAgentBtn:hover { background:#10b981; }
   main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; gap:12px; }
-  #screen { max-height:78vh; max-width:92vw; border-radius:16px; border:2px solid #374151; background:#000; cursor:crosshair; user-select:none; }
+  #screen { max-height:78vh; max-width:92vw; border-radius:16px; border:2px solid #27272a; background:#000; cursor:crosshair; user-select:none; }
   .nav { display:flex; gap:12px; }
 </style>
 </head>
@@ -409,6 +558,13 @@ const WATCH_HTML: &str = r#"<!doctype html>
     <button onclick="sendKey('recents')">Recents</button>
   </div>
 </header>
+<section id="takeoverBanner" role="alert" aria-live="assertive">
+  <div class="takeover-copy">
+    <span class="takeover-title">Human Takeover Requested</span>
+    <span id="takeoverReason"></span>
+  </div>
+  <button id="resumeAgentBtn" type="button">Resume Agent</button>
+</section>
 <main>
   <img id="screen" alt="Live device screen" draggable="false" />
 </main>
@@ -420,7 +576,37 @@ const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURICompon
 const img = document.getElementById('screen');
 const statusEl = document.getElementById('status');
 const pauseBtn = document.getElementById('pauseBtn');
+const takeoverBanner = document.getElementById('takeoverBanner');
+const takeoverReason = document.getElementById('takeoverReason');
+const resumeAgentBtn = document.getElementById('resumeAgentBtn');
 let devW = 1080, devH = 2400, paused = false, downPt = null, frames = 0;
+
+async function pollTakeover() {
+  try {
+    const res = await fetch(`/api/takeover?token=${encodeURIComponent(token)}`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const st = await res.json();
+    if (st && st.active) {
+      takeoverReason.textContent = st.reason || 'Complete the manual action on device, then resume the agent.';
+      takeoverBanner.classList.add('visible');
+    } else {
+      takeoverBanner.classList.remove('visible');
+    }
+  } catch (_) {}
+}
+
+resumeAgentBtn.onclick = async () => {
+  resumeAgentBtn.disabled = true;
+  try {
+    await fetch(`/api/takeover/resolve?token=${encodeURIComponent(token)}`, { method: 'POST' });
+    takeoverBanner.classList.remove('visible');
+  } finally {
+    resumeAgentBtn.disabled = false;
+  }
+};
+
+pollTakeover();
+setInterval(pollTakeover, 1500);
 
 ws.onopen = () => { statusEl.textContent = 'live'; };
 ws.onclose = () => { statusEl.textContent = 'disconnected'; };
@@ -491,5 +677,35 @@ mod tests {
         let mut enc = SessionEncoder::new(false).expect("encoder");
         let bytes = encode_lmi1_webp_frame(&mut enc, 360, 720, vec![1, 2, 3, 4]).expect("encode");
         assert!(bytes.len() > 6);
+    }
+
+    #[test]
+    fn takeover_state_file_roundtrip_and_resolve() {
+        let dir = std::env::temp_dir().join(format!(
+            "papz-mobile-takeover-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("takeover.json");
+        let _ = std::fs::remove_file(&path);
+
+        let req = request_takeover_file(&path, "Approve 2FA prompt", Some("emulator-5554"), 120)
+            .expect("request takeover");
+        assert!(req.active);
+        assert!(req.is_pending_at(req.requested_at_unix));
+        assert!(!req.is_pending_at(req.requested_at_unix + 121));
+
+        let loaded = read_takeover_state(&path).expect("read state");
+        assert_eq!(loaded.reason, "Approve 2FA prompt");
+        assert_eq!(loaded.serial.as_deref(), Some("emulator-5554"));
+
+        let resolved = resolve_takeover_file(&path)
+            .expect("resolve")
+            .expect("existing state");
+        assert!(!resolved.active);
+        assert!(resolved.resolved_at_unix.is_some());
+        assert!(!resolved.is_pending_at(now_unix_secs()));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -1,16 +1,48 @@
-//! Declarative TOML v1.1 test suite runner (`papz-mobile test`) and single-call CLI batch runner
-//! (`papz-mobile batch`), sharing `MobileSession` with the MCP server.
+//! Declarative TOML v1.1 / v2 test suite runner (`papz-mobile test`) and single-call CLI batch
+//! runner (`papz-mobile batch`), sharing `MobileSession` with the MCP server.
+//!
+//! Supports v1 backwards-compatible `[[step]]` files plus v2 relational/regex `selector`,
+//! cycle-guarded `include` subflows (max depth 8), `when` guards, `retry`/`repeat`,
+//! event-driven `[[watcher]]` popup dismissal, `$SECRET:ENV_VAR` zero-echo substitution,
+//! `deadline_ms` with 3s transport headroom, performance/visual/takeover assertions, and
+//! automatic crash-log attachment on failure.
 
 use crate::session::MobileSession;
 use anyhow::{anyhow, bail, Context, Result};
-use papz_mobile_core::SwipeDirection;
+use papz_mobile_core::{CrashEntry, CropRegion, SwipeDirection, UiSnapshot};
+use papz_mobile_ui::{find_by_selector, UiSelector};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// Maximum nested `include` depth for TOML v2 subflows.
+pub const MAX_INCLUDE_DEPTH: usize = 8;
+
+/// Transport headroom reserved when enforcing suite-level `deadline_ms` so the caller receives a
+/// structured partial `SuiteReport` instead of a hard timeout kill.
+pub const DEADLINE_HEADROOM_MS: u64 = 3_000;
+
+fn default_watcher_action() -> String {
+    "tap".to_string()
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TestSuiteFile {
     pub suite: SuiteMeta,
+    #[serde(default)]
+    pub watcher: Vec<PopupWatcher>,
+    #[serde(default)]
+    pub step: Vec<BatchStep>,
+}
+
+/// Included subflow file — allows either a full `[suite]` file or headerless `[[step]]` snippet.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubflowFile {
+    #[serde(default)]
+    pub suite: Option<SuiteMeta>,
+    #[serde(default)]
+    pub watcher: Vec<PopupWatcher>,
     #[serde(default)]
     pub step: Vec<BatchStep>,
 }
@@ -22,15 +54,49 @@ pub struct SuiteMeta {
     pub package: Option<String>,
     #[serde(default)]
     pub stop_after: bool,
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Event-driven popup/dialog watcher evaluated only on accessibility event/snapshot change or
+/// before a step retries/fails (never blind periodic polling).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PopupWatcher {
+    pub name: String,
+    pub selector: UiSelector,
+    #[serde(default = "default_watcher_action")]
+    pub action: String,
+}
+
+/// Conditional guard evaluated against the live UI tree before running a step.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StepCondition {
+    #[serde(default)]
+    pub if_present: Option<UiSelector>,
+    #[serde(default)]
+    pub if_absent: Option<UiSelector>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct BatchStep {
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
     pub action: String,
     #[serde(rename = "ref", default)]
     pub ref_id: Option<String>,
+    #[serde(default)]
+    pub selector: Option<UiSelector>,
+    #[serde(default)]
+    pub include: Option<PathBuf>,
+    #[serde(default)]
+    pub retry: Option<u32>,
+    #[serde(default)]
+    pub retry_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub repeat: Option<u32>,
+    #[serde(default)]
+    pub when: Option<StepCondition>,
     #[serde(default)]
     pub x: Option<i32>,
     #[serde(default)]
@@ -40,11 +106,15 @@ pub struct BatchStep {
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
     pub submit: bool,
     #[serde(default)]
     pub direction: Option<String>,
     #[serde(default)]
     pub duration_ms: Option<u32>,
+    #[serde(default)]
+    pub max_scrolls: Option<usize>,
     #[serde(default)]
     pub key: Option<String>,
     #[serde(default)]
@@ -65,6 +135,28 @@ pub struct BatchStep {
     pub max_errors: Option<usize>,
     #[serde(default)]
     pub max_warnings: Option<usize>,
+    #[serde(default)]
+    pub include_wcag: bool,
+    #[serde(default)]
+    pub baseline: Option<PathBuf>,
+    #[serde(default)]
+    pub min_ssim: Option<f64>,
+    #[serde(default)]
+    pub region: Option<CropRegion>,
+    #[serde(default)]
+    pub diff_out: Option<PathBuf>,
+    #[serde(default)]
+    pub html_out: Option<PathBuf>,
+    #[serde(default)]
+    pub max_jank_pct: Option<f32>,
+    #[serde(default)]
+    pub max_ms: Option<u64>,
+    #[serde(default)]
+    pub cold: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub out: Option<PathBuf>,
     #[serde(default)]
@@ -92,13 +184,203 @@ pub struct SuiteReport {
     pub passed: usize,
     pub failed: usize,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deadline_exceeded: bool,
     pub steps: Vec<StepOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_crashes: Vec<CrashEntry>,
+}
+
+/// Resolution result for `$SECRET:ENV_VAR` placeholders inside `text` fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretResolution {
+    /// Actual secret-substituted text sent strictly to the target device input.
+    pub resolved: String,
+    /// Safe display representation where every `$SECRET:VAR` is replaced with `[REDACTED:$SECRET:VAR]`.
+    pub redacted_display: String,
+    /// Raw resolved secret values used to guarantee zero accidental leakage in logs/errors.
+    pub secret_values: Vec<String>,
+    /// True when at least one `$SECRET:ENV_VAR` token was expanded.
+    pub had_secret: bool,
+}
+
+impl SecretResolution {
+    /// Scrubs any expanded secret value from `text` (defense-in-depth for error messages).
+    #[must_use]
+    pub fn scrub(&self, text: &str) -> String {
+        if !self.had_secret {
+            return text.to_string();
+        }
+        let mut out = text.to_string();
+        for secret in &self.secret_values {
+            if !secret.is_empty() {
+                out = out.replace(secret, "[REDACTED:$SECRET]");
+            }
+        }
+        out
+    }
+}
+
+/// Expands `$SECRET:ENV_VAR` tokens in `raw` using host `std::env::var`.
+pub fn resolve_secret_text(raw: &str) -> Result<SecretResolution> {
+    resolve_secret_text_with(raw, |var| std::env::var(var).ok())
+}
+
+/// Pure, testable `$SECRET:ENV_VAR` expander parameterized by a lookup function.
+pub fn resolve_secret_text_with<F>(raw: &str, mut lookup: F) -> Result<SecretResolution>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    const PREFIX: &str = "$SECRET:";
+    if !raw.contains(PREFIX) {
+        return Ok(SecretResolution {
+            resolved: raw.to_string(),
+            redacted_display: raw.to_string(),
+            secret_values: Vec::new(),
+            had_secret: false,
+        });
+    }
+
+    let mut resolved = String::with_capacity(raw.len());
+    let mut redacted_display = String::with_capacity(raw.len());
+    let mut secret_values = Vec::new();
+    let mut rest = raw;
+
+    while let Some(pos) = rest.find(PREFIX) {
+        let (head, after_head) = rest.split_at(pos);
+        resolved.push_str(head);
+        redacted_display.push_str(head);
+
+        let after_prefix = &after_head[PREFIX.len()..];
+        let var_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if var_len == 0 {
+            bail!("invalid $SECRET: placeholder (expected $SECRET:ENV_VAR_NAME)");
+        }
+        let var_name = &after_prefix[..var_len];
+        let first_byte = var_name.as_bytes()[0];
+        if !(first_byte.is_ascii_alphabetic() || first_byte == b'_') {
+            bail!("invalid environment variable name in $SECRET:{var_name}");
+        }
+
+        let value = lookup(var_name).ok_or_else(|| {
+            anyhow!("missing environment variable '{var_name}' referenced by $SECRET:{var_name}")
+        })?;
+        resolved.push_str(&value);
+        redacted_display.push_str(&format!("[REDACTED:$SECRET:{var_name}]"));
+        secret_values.push(value);
+        rest = &after_prefix[var_len..];
+    }
+
+    resolved.push_str(rest);
+    redacted_display.push_str(rest);
+
+    Ok(SecretResolution {
+        resolved,
+        redacted_display,
+        secret_values,
+        had_secret: true,
+    })
+}
+
+/// Evaluates a `StepCondition` against a snapshot. Returns `Ok(None)` when the step should run,
+/// or `Ok(Some(reason))` when the step should be skipped.
+#[must_use]
+pub fn evaluate_when_condition(cond: &StepCondition, snap: &UiSnapshot) -> Option<String> {
+    if let Some(sel) = &cond.if_present {
+        if find_by_selector(snap, sel).is_none() {
+            return Some("skipped (when.if_present not matched)".to_string());
+        }
+    }
+    if let Some(sel) = &cond.if_absent {
+        if find_by_selector(snap, sel).is_some() {
+            return Some("skipped (when.if_absent matched)".to_string());
+        }
+    }
+    None
+}
+
+/// Computes the effective step-dispatch deadline after reserving `DEADLINE_HEADROOM_MS`.
+#[must_use]
+pub fn compute_effective_deadline(started: Instant, deadline_ms: Option<u64>) -> Option<Instant> {
+    deadline_ms.map(|ms| started + Duration::from_millis(ms.saturating_sub(DEADLINE_HEADROOM_MS)))
+}
+
+/// Validates static step configuration (`retry`, `repeat`, `when`, `include` action consistency).
+pub fn validate_step(step: &BatchStep) -> Result<()> {
+    if let Some(r) = step.repeat {
+        if r == 0 || r > 100 {
+            bail!("step `repeat` must be between 1 and 100 (got {r})");
+        }
+    }
+    if let Some(retries) = step.retry {
+        if retries > 20 {
+            bail!("step `retry` must be <= 20 (got {retries})");
+        }
+    }
+    if let Some(when) = &step.when {
+        if when.if_present.is_none() && when.if_absent.is_none() {
+            bail!("step `when` condition requires `if_present` and/or `if_absent`");
+        }
+    }
+    let eff_action = effective_step_action(step);
+    if eff_action.is_empty() {
+        bail!("step requires `action` (or `include` path)");
+    }
+    Ok(())
+}
+
+fn effective_step_action(step: &BatchStep) -> &str {
+    let trimmed = step.action.trim();
+    if trimmed.is_empty() && step.include.is_some() {
+        "include"
+    } else {
+        trimmed
+    }
+}
+
+/// Normalizes and checks an `include` target against `active_includes` and `MAX_INCLUDE_DEPTH`.
+pub fn load_included_subflow(
+    include_path: &Path,
+    base_dir: Option<&Path>,
+    depth: usize,
+    active_includes: &HashSet<PathBuf>,
+) -> Result<(PathBuf, SubflowFile)> {
+    if depth >= MAX_INCLUDE_DEPTH {
+        bail!(
+            "include max depth ({MAX_INCLUDE_DEPTH}) exceeded while loading {}",
+            include_path.display()
+        );
+    }
+    let joined = if include_path.is_absolute() {
+        include_path.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(include_path)
+    } else {
+        include_path.to_path_buf()
+    };
+    let canonical = std::fs::canonicalize(&joined)
+        .with_context(|| format!("failed to locate included subflow {}", joined.display()))?;
+    if active_includes.contains(&canonical) {
+        bail!(
+            "include cycle detected for subflow {}",
+            canonical.display()
+        );
+    }
+    let raw = std::fs::read_to_string(&canonical)
+        .with_context(|| format!("failed to read included subflow {}", canonical.display()))?;
+    let parsed: SubflowFile = toml::from_str(&raw)
+        .with_context(|| format!("failed to parse TOML subflow {}", canonical.display()))?;
+    Ok((canonical, parsed))
 }
 
 pub fn load_toml_suite(path: &Path) -> Result<TestSuiteFile> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read test suite {}", path.display()))?;
-    toml::from_str(&raw).with_context(|| format!("failed to parse TOML test suite {}", path.display()))
+    toml::from_str(&raw)
+        .with_context(|| format!("failed to parse TOML test suite {}", path.display()))
 }
 
 pub fn parse_batch_steps(spec: &str) -> Result<Vec<BatchStep>> {
@@ -113,29 +395,52 @@ pub fn parse_batch_steps(spec: &str) -> Result<Vec<BatchStep>> {
         .context("batch input must be a JSON array of step objects (or @path/to/steps.json)")
 }
 
-pub async fn run_test_suite(
+pub async fn run_test_suite_with_base_dir(
     sess: &mut MobileSession,
     suite: &TestSuiteFile,
+    base_dir: Option<&Path>,
+    suite_file_path: Option<&Path>,
     continue_on_error: bool,
 ) -> Result<SuiteReport> {
     let t0 = Instant::now();
-    let mut steps = Vec::new();
-    let mut idx = 1usize;
+    let effective_deadline = compute_effective_deadline(t0, suite.suite.deadline_ms);
+    let mut active_includes = HashSet::new();
+    if let Some(root_path) = suite_file_path {
+        if let Ok(canon) = std::fs::canonicalize(root_path) {
+            active_includes.insert(canon);
+        }
+    }
 
+    let mut ctx = RunCtx {
+        suite_package: suite.suite.package.clone(),
+        effective_deadline,
+        deadline_ms: suite.suite.deadline_ms,
+        deadline_exceeded: false,
+        continue_on_error,
+        steps: Vec::new(),
+        next_idx: 1,
+        watchers: suite.watcher.clone(),
+        active_includes,
+    };
+
+    // 1. Optional suite-level package launch.
     if let Some(pkg) = suite.suite.package.as_deref() {
         let s0 = Instant::now();
-        let res = sess.launch(None, Some(pkg), None, None).await;
-        match res {
-            Ok(_) => steps.push(StepOutcome {
-                index: idx,
-                name: format!("launch:{pkg}"),
-                action: "launch".to_string(),
-                ok: true,
-                elapsed_ms: s0.elapsed().as_millis() as u64,
-                detail: format!("launched {pkg}"),
-            }),
+        match sess.launch(None, Some(pkg), None, None).await {
+            Ok(_) => {
+                let idx = ctx.alloc_idx();
+                ctx.push(StepOutcome {
+                    index: idx,
+                    name: format!("launch:{pkg}"),
+                    action: "launch".to_string(),
+                    ok: true,
+                    elapsed_ms: s0.elapsed().as_millis() as u64,
+                    detail: format!("launched {pkg}"),
+                });
+            }
             Err(e) => {
-                steps.push(StepOutcome {
+                let idx = ctx.alloc_idx();
+                ctx.push(StepOutcome {
                     index: idx,
                     name: format!("launch:{pkg}"),
                     action: "launch".to_string(),
@@ -144,30 +449,44 @@ pub async fn run_test_suite(
                     detail: format!("{e:#}"),
                 });
                 if !continue_on_error {
-                    return Ok(finish_report(&suite.suite.name, t0, steps));
+                    let crashes = collect_failure_crashes(sess, suite.suite.package.as_deref()).await;
+                    return Ok(finish_report(
+                        &suite.suite.name,
+                        t0,
+                        ctx.steps,
+                        ctx.deadline_exceeded,
+                        crashes,
+                    ));
                 }
             }
         }
-        idx += 1;
     }
 
-    for step in &suite.step {
-        let outcome = execute_step(sess, idx, step).await;
-        let failed = !outcome.ok;
-        steps.push(outcome);
-        idx += 1;
-        if failed && !continue_on_error {
-            break;
-        }
-    }
+    // 2. Execute top-level steps (supporting include, repeat, retry, when, watchers, deadline).
+    execute_step_list(sess, &suite.step, base_dir, 0, &mut ctx).await;
 
+    // 3. Optional stop_after teardown.
     if suite.suite.stop_after {
         if let Some(pkg) = suite.suite.package.as_deref() {
             let _ = sess.stop_app(None, pkg).await;
         }
     }
 
-    Ok(finish_report(&suite.suite.name, t0, steps))
+    // 4. Auto-attach redacted recent crashes whenever any step failed.
+    let any_failed = ctx.steps.iter().any(|s| !s.ok);
+    let recent_crashes = if any_failed {
+        collect_failure_crashes(sess, suite.suite.package.as_deref()).await
+    } else {
+        Vec::new()
+    };
+
+    Ok(finish_report(
+        &suite.suite.name,
+        t0,
+        ctx.steps,
+        ctx.deadline_exceeded,
+        recent_crashes,
+    ))
 }
 
 pub async fn run_batch_steps(
@@ -177,47 +496,398 @@ pub async fn run_batch_steps(
     continue_on_error: bool,
 ) -> Result<SuiteReport> {
     let t0 = Instant::now();
-    let mut steps = Vec::with_capacity(items.len());
-    for (i, step) in items.iter().enumerate() {
-        let outcome = execute_step(sess, i + 1, step).await;
-        let failed = !outcome.ok;
-        steps.push(outcome);
-        if failed && !continue_on_error {
-            break;
+    let mut ctx = RunCtx {
+        suite_package: None,
+        effective_deadline: None,
+        deadline_ms: None,
+        deadline_exceeded: false,
+        continue_on_error,
+        steps: Vec::with_capacity(items.len()),
+        next_idx: 1,
+        watchers: Vec::new(),
+        active_includes: HashSet::new(),
+    };
+    execute_step_list(sess, items, None, 0, &mut ctx).await;
+
+    let any_failed = ctx.steps.iter().any(|s| !s.ok);
+    let recent_crashes = if any_failed {
+        collect_failure_crashes(sess, None).await
+    } else {
+        Vec::new()
+    };
+    Ok(finish_report(
+        batch_name,
+        t0,
+        ctx.steps,
+        ctx.deadline_exceeded,
+        recent_crashes,
+    ))
+}
+
+struct RunCtx {
+    suite_package: Option<String>,
+    effective_deadline: Option<Instant>,
+    deadline_ms: Option<u64>,
+    deadline_exceeded: bool,
+    continue_on_error: bool,
+    steps: Vec<StepOutcome>,
+    next_idx: usize,
+    watchers: Vec<PopupWatcher>,
+    active_includes: HashSet<PathBuf>,
+}
+
+impl RunCtx {
+    fn alloc_idx(&mut self) -> usize {
+        let i = self.next_idx;
+        self.next_idx += 1;
+        i
+    }
+
+    fn push(&mut self, outcome: StepOutcome) {
+        self.steps.push(outcome);
+    }
+
+    fn check_deadline(&mut self) -> bool {
+        if let Some(limit) = self.effective_deadline {
+            if Instant::now() >= limit {
+                if !self.deadline_exceeded {
+                    self.deadline_exceeded = true;
+                    let idx = self.alloc_idx();
+                    self.push(StepOutcome {
+                        index: idx,
+                        name: "suite_deadline".to_string(),
+                        action: "deadline".to_string(),
+                        ok: false,
+                        elapsed_ms: 0,
+                        detail: format!(
+                            "stopped cleanly before suite deadline ({}ms with {}ms transport headroom)",
+                            self.deadline_ms.unwrap_or(0),
+                            DEADLINE_HEADROOM_MS
+                        ),
+                    });
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+async fn collect_failure_crashes(
+    sess: &mut MobileSession,
+    package: Option<&str>,
+) -> Vec<CrashEntry> {
+    sess.collect_crashes(None, package, Some(5))
+        .await
+        .unwrap_or_default()
+}
+
+/// Evaluates `[[watcher]]` entries once against a live snapshot. Returns true if any watcher fired.
+async fn evaluate_watchers_once(sess: &mut MobileSession, watchers: &[PopupWatcher]) -> bool {
+    if watchers.is_empty() {
+        return false;
+    }
+    let Ok((snap, _)) = sess.snapshot(None, false, false, None).await else {
+        return false;
+    };
+    let mut fired = false;
+    for w in watchers {
+        if let Some(node) = find_by_selector(&snap, &w.selector) {
+            let act = w.action.trim().to_ascii_lowercase();
+            let res = if act == "back" {
+                sess.press_key(None, "back").await.map(|_| ())
+            } else {
+                let (cx, cy) = node.bounds.center();
+                sess.tap(None, None, Some((cx, cy)), None)
+                    .await
+                    .map(|_| ())
+            };
+            if res.is_ok() {
+                fired = true;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                break;
+            }
         }
     }
-    Ok(finish_report(batch_name, t0, steps))
+    fired
 }
 
-async fn execute_step(sess: &mut MobileSession, index: usize, step: &BatchStep) -> StepOutcome {
-    let label = step
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("step_{index}_{}", step.action));
-    let t0 = Instant::now();
-    let res = execute_step_inner(sess, step).await;
-    match res {
-        Ok(detail) => StepOutcome {
-            index,
-            name: label,
-            action: step.action.clone(),
-            ok: true,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            detail,
-        },
-        Err(e) => StepOutcome {
-            index,
-            name: label,
-            action: step.action.clone(),
-            ok: false,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            detail: format!("{e:#}"),
-        },
+/// Event-driven watcher check: only inspects the screen if `EVENTS_GET` delivered new window/toast
+/// events since the previous cursor (zero blind periodic polling).
+async fn maybe_run_event_driven_watchers(sess: &mut MobileSession, watchers: &[PopupWatcher]) {
+    if watchers.is_empty() {
+        return;
+    }
+    if let Ok((_, events)) = sess.recent_events(None, None).await {
+        if !events.is_empty() {
+            let _ = evaluate_watchers_once(sess, watchers).await;
+        }
     }
 }
 
-async fn execute_step_inner(sess: &mut MobileSession, step: &BatchStep) -> Result<String> {
-    match step.action.trim().to_ascii_lowercase().as_str() {
+fn execute_step_list<'a>(
+    sess: &'a mut MobileSession,
+    items: &'a [BatchStep],
+    base_dir: Option<&'a Path>,
+    depth: usize,
+    ctx: &'a mut RunCtx,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + 'a>> {
+    Box::pin(async move {
+        for step in items {
+            if ctx.check_deadline() {
+                return false;
+            }
+            if let Err(e) = validate_step(step) {
+                let idx = ctx.alloc_idx();
+                ctx.push(StepOutcome {
+                    index: idx,
+                    name: step
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("step_{idx}_invalid")),
+                    action: effective_step_action(step).to_string(),
+                    ok: false,
+                    elapsed_ms: 0,
+                    detail: format!("{e:#}"),
+                });
+                if !ctx.continue_on_error {
+                    return false;
+                }
+                continue;
+            }
+
+            let eff_action = effective_step_action(step).to_ascii_lowercase();
+
+            // Event-driven watcher check before running step (fires only when new events arrived).
+            maybe_run_event_driven_watchers(sess, &ctx.watchers).await;
+
+            // Optional `when` conditional guard.
+            if let Some(cond) = &step.when {
+                let t0 = Instant::now();
+                match sess.snapshot(None, false, true, None).await {
+                    Ok((snap, _)) => {
+                        if let Some(skip_reason) = evaluate_when_condition(cond, &snap) {
+                            let idx = ctx.alloc_idx();
+                            ctx.push(StepOutcome {
+                                index: idx,
+                                name: step
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| format!("step_{idx}_{eff_action}")),
+                                action: eff_action,
+                                ok: true,
+                                elapsed_ms: t0.elapsed().as_millis() as u64,
+                                detail: skip_reason,
+                            });
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        let idx = ctx.alloc_idx();
+                        ctx.push(StepOutcome {
+                            index: idx,
+                            name: step
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| format!("step_{idx}_{eff_action}")),
+                            action: eff_action,
+                            ok: false,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            detail: format!("failed to evaluate `when` guard: {e:#}"),
+                        });
+                        if !ctx.continue_on_error {
+                            return false;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let repeat_count = step.repeat.unwrap_or(1).max(1);
+            for rep in 0..repeat_count {
+                if ctx.check_deadline() {
+                    return false;
+                }
+
+                // `include` subflow expansion with cycle detection & max depth guard.
+                if eff_action == "include" {
+                    let t0 = Instant::now();
+                    let Some(inc_path) = step.include.as_deref() else {
+                        let idx = ctx.alloc_idx();
+                        ctx.push(StepOutcome {
+                            index: idx,
+                            name: step
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| format!("step_{idx}_include")),
+                            action: "include".to_string(),
+                            ok: false,
+                            elapsed_ms: 0,
+                            detail: "include step requires `include` path".to_string(),
+                        });
+                        if !ctx.continue_on_error {
+                            return false;
+                        }
+                        continue;
+                    };
+
+                    match load_included_subflow(inc_path, base_dir, depth, &ctx.active_includes) {
+                        Ok((canon_path, subflow)) => {
+                            let idx = ctx.alloc_idx();
+                            let sub_label = subflow
+                                .suite
+                                .as_ref()
+                                .map(|m| format!("{} ({})", m.name, inc_path.display()))
+                                .unwrap_or_else(|| inc_path.display().to_string());
+                            ctx.push(StepOutcome {
+                                index: idx,
+                                name: step
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| format!("include:{}", inc_path.display())),
+                                action: "include".to_string(),
+                                ok: true,
+                                elapsed_ms: t0.elapsed().as_millis() as u64,
+                                detail: format!(
+                                    "loaded subflow {sub_label} ({} steps)",
+                                    subflow.step.len()
+                                ),
+                            });
+                            let prev_watcher_len = ctx.watchers.len();
+                            ctx.watchers.extend(subflow.watcher);
+                            ctx.active_includes.insert(canon_path.clone());
+                            let sub_base = canon_path.parent();
+                            let keep_going =
+                                execute_step_list(sess, &subflow.step, sub_base, depth + 1, ctx)
+                                    .await;
+                            ctx.active_includes.remove(&canon_path);
+                            ctx.watchers.truncate(prev_watcher_len);
+                            if !keep_going {
+                                return false;
+                            }
+                        }
+                        Err(e) => {
+                            let idx = ctx.alloc_idx();
+                            ctx.push(StepOutcome {
+                                index: idx,
+                                name: step
+                                    .name
+                                    .clone()
+                                    .unwrap_or_else(|| format!("include:{}", inc_path.display())),
+                                action: "include".to_string(),
+                                ok: false,
+                                elapsed_ms: t0.elapsed().as_millis() as u64,
+                                detail: format!("{e:#}"),
+                            });
+                            if !ctx.continue_on_error {
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Normal step execution with retry + watcher recovery on failure.
+                let idx = ctx.alloc_idx();
+                let mut label = step
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("step_{idx}_{eff_action}"));
+                if repeat_count > 1 {
+                    label = format!("{label}[{}/{}]", rep + 1, repeat_count);
+                }
+
+                let max_retries = step.retry.unwrap_or(0);
+                let retry_delay = Duration::from_millis(step.retry_delay_ms.unwrap_or(350));
+                let step_t0 = Instant::now();
+                let mut attempt = 0u32;
+                let mut watcher_recovered = false;
+
+                let final_res = loop {
+                    let res = execute_step_inner(
+                        sess,
+                        step,
+                        &eff_action,
+                        ctx.suite_package.as_deref(),
+                        base_dir,
+                    )
+                    .await;
+                    match res {
+                        Ok(detail) => break Ok((detail, attempt)),
+                        Err(e) => {
+                            // Evaluate [[watcher]] before retrying or failing.
+                            let dismissed = evaluate_watchers_once(sess, &ctx.watchers).await;
+                            let can_retry = attempt < max_retries || (dismissed && !watcher_recovered);
+                            if can_retry && !ctx.check_deadline() {
+                                if dismissed && attempt >= max_retries {
+                                    watcher_recovered = true;
+                                } else {
+                                    attempt += 1;
+                                }
+                                if !retry_delay.is_zero() {
+                                    tokio::time::sleep(retry_delay).await;
+                                }
+                                continue;
+                            }
+                            break Err(e);
+                        }
+                    }
+                };
+
+                let outcome = match final_res {
+                    Ok((detail, retries_used)) => {
+                        let annotated = if retries_used > 0 {
+                            format!("{detail} (after {retries_used} retries)")
+                        } else {
+                            detail
+                        };
+                        StepOutcome {
+                            index: idx,
+                            name: label,
+                            action: eff_action.clone(),
+                            ok: true,
+                            elapsed_ms: step_t0.elapsed().as_millis() as u64,
+                            detail: annotated,
+                        }
+                    }
+                    Err(e) => StepOutcome {
+                        index: idx,
+                        name: label,
+                        action: eff_action.clone(),
+                        ok: false,
+                        elapsed_ms: step_t0.elapsed().as_millis() as u64,
+                        detail: format!("{e:#}"),
+                    },
+                };
+                let failed = !outcome.ok;
+                ctx.push(outcome);
+                if failed && !ctx.continue_on_error {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
+fn resolve_suite_relative_path(path: &Path, base_dir: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+async fn execute_step_inner(
+    sess: &mut MobileSession,
+    step: &BatchStep,
+    action: &str,
+    suite_package: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<String> {
+    match action {
         "snap" | "snapshot" => {
             let (snap, _) = sess.snapshot(None, false, step.all, None).await?;
             Ok(format!(
@@ -227,19 +897,18 @@ async fn execute_step_inner(sess: &mut MobileSession, step: &BatchStep) -> Resul
             ))
         }
         "wait_for" | "wait-for" => {
-            let query = step
-                .query
-                .as_deref()
-                .or(step.text.as_deref())
-                .ok_or_else(|| anyhow!("wait_for step requires `query`"))?;
-            let m = sess
-                .wait_for(
-                    None,
-                    query,
-                    step.timeout_ms.unwrap_or(10_000),
-                    step.poll_ms.unwrap_or(350),
-                )
-                .await?;
+            let timeout = step.timeout_ms.unwrap_or(10_000);
+            let poll = step.poll_ms.unwrap_or(350);
+            let m = if let Some(sel) = &step.selector {
+                sess.wait_for_selector(None, sel, timeout, poll).await?
+            } else {
+                let query = step
+                    .query
+                    .as_deref()
+                    .or(step.text.as_deref())
+                    .ok_or_else(|| anyhow!("wait_for step requires `selector` or `query`"))?;
+                sess.wait_for(None, query, timeout, poll).await?
+            };
             Ok(format!(
                 "matched {} ({:?}) @({},{}) in {}ms",
                 m.ref_id, m.label, m.center_x, m.center_y, m.elapsed_ms
@@ -251,18 +920,67 @@ async fn execute_step_inner(sess: &mut MobileSession, step: &BatchStep) -> Resul
                 _ => None,
             };
             let (tx, ty) = sess
-                .tap(None, step.ref_id.as_deref(), coords, step.long_press_ms)
+                .tap_ex(
+                    None,
+                    step.ref_id.as_deref(),
+                    step.selector.as_ref(),
+                    coords,
+                    false,
+                    step.long_press_ms,
+                )
                 .await?;
             Ok(format!("tapped ({tx},{ty})"))
         }
         "type" | "input" => {
-            let text = step
+            let raw_text = step
                 .text
                 .as_deref()
                 .ok_or_else(|| anyhow!("type step requires `text`"))?;
-            sess.type_text(None, step.ref_id.as_deref(), text, step.submit)
-                .await?;
-            Ok(format!("typed {} chars", text.chars().count()))
+            let secret = resolve_secret_text(raw_text)?;
+            let res = sess
+                .type_text_ex(
+                    None,
+                    step.ref_id.as_deref(),
+                    step.selector.as_ref(),
+                    &secret.resolved,
+                    step.clear,
+                    step.submit,
+                )
+                .await;
+            if let Err(e) = res {
+                bail!("{}", secret.scrub(&format!("{e:#}")));
+            }
+            if secret.had_secret {
+                Ok(format!("typed {}", secret.redacted_display))
+            } else {
+                Ok(format!("typed {} chars", secret.resolved.chars().count()))
+            }
+        }
+        "scroll_to" | "scroll-to" => {
+            let sel = if let Some(s) = step.selector.clone() {
+                s
+            } else {
+                let text = step.text.clone().or_else(|| step.query.clone());
+                if text.is_none() {
+                    bail!("scroll_to step requires `selector` (or `text`/`query`)");
+                }
+                UiSelector {
+                    text,
+                    ..UiSelector::default()
+                }
+            };
+            let dir = step
+                .direction
+                .as_deref()
+                .and_then(SwipeDirection::parse)
+                .unwrap_or(SwipeDirection::Up);
+            let max_scrolls = step.max_scrolls.unwrap_or(6);
+            let dur = step.duration_ms.unwrap_or(300);
+            let m = sess.scroll_to(None, &sel, dir, max_scrolls, dur).await?;
+            Ok(format!(
+                "scrolled to {} ({:?}) @({},{}) in {} scrolls",
+                m.ref_id, m.label, m.center_x, m.center_y, m.scrolls
+            ))
         }
         "swipe" => {
             let dir = step
@@ -302,6 +1020,7 @@ async fn execute_step_inner(sess: &mut MobileSession, step: &BatchStep) -> Resul
             let pkg = step
                 .package
                 .as_deref()
+                .or(suite_package)
                 .ok_or_else(|| anyhow!("stop step requires `package`"))?;
             sess.stop_app(None, pkg).await?;
             Ok(format!("stopped {pkg}"))
@@ -311,22 +1030,54 @@ async fn execute_step_inner(sess: &mut MobileSession, step: &BatchStep) -> Resul
                 .out
                 .as_deref()
                 .ok_or_else(|| anyhow!("shot step requires `out` path"))?;
+            let resolved_out = resolve_suite_relative_path(out, base_dir);
             let img = sess
-                .screenshot(None, None, None, None, step.settle, Some(out))
+                .screenshot(None, None, None, None, step.settle, Some(&resolved_out))
                 .await?;
-            Ok(format!("saved {} ({}x{})", out.display(), img.width, img.height))
+            Ok(format!(
+                "saved {} ({}x{})",
+                resolved_out.display(),
+                img.width,
+                img.height
+            ))
         }
         "assert_text" | "assert-text" => {
+            if let Some(sel) = &step.selector {
+                return sess.assert_selector(None, sel, step.absent).await;
+            }
             let text = step
                 .text
                 .as_deref()
                 .or(step.query.as_deref())
-                .ok_or_else(|| anyhow!("assert_text step requires `text`"))?;
-            let matched = sess.assert_text(None, text, step.absent).await?;
-            Ok(matched)
+                .ok_or_else(|| anyhow!("assert_text step requires `text` or `selector`"))?;
+            sess.assert_text(None, text, step.absent).await
+        }
+        "assert_present" | "assert-present" => {
+            if let Some(sel) = &step.selector {
+                sess.assert_selector(None, sel, false).await
+            } else {
+                let text = step
+                    .text
+                    .as_deref()
+                    .or(step.query.as_deref())
+                    .ok_or_else(|| anyhow!("assert_present step requires `selector` or `text`"))?;
+                sess.assert_text(None, text, false).await
+            }
+        }
+        "assert_absent" | "assert-absent" => {
+            if let Some(sel) = &step.selector {
+                sess.assert_selector(None, sel, true).await
+            } else {
+                let text = step
+                    .text
+                    .as_deref()
+                    .or(step.query.as_deref())
+                    .ok_or_else(|| anyhow!("assert_absent step requires `selector` or `text`"))?;
+                sess.assert_text(None, text, true).await
+            }
         }
         "assert_audit" | "assert-audit" => {
-            let report = sess.audit(None).await?;
+            let report = sess.audit(None, step.include_wcag).await?;
             let max_e = step.max_errors.unwrap_or(0);
             if report.errors > max_e {
                 bail!(
@@ -345,8 +1096,140 @@ async fn execute_step_inner(sess: &mut MobileSession, step: &BatchStep) -> Resul
                 }
             }
             Ok(format!(
-                "audit ok (errors={} warnings={})",
-                report.errors, report.warnings
+                "audit ok (errors={} warnings={} wcag={})",
+                report.errors,
+                report.warnings,
+                report.wcag_checks.len()
+            ))
+        }
+        "assert_screenshot" | "assert-screenshot" => {
+            let baseline = step
+                .baseline
+                .as_deref()
+                .ok_or_else(|| anyhow!("assert_screenshot step requires `baseline` path"))?;
+            let resolved_baseline = resolve_suite_relative_path(baseline, base_dir);
+            let resolved_diff = step
+                .diff_out
+                .as_deref()
+                .map(|p| resolve_suite_relative_path(p, base_dir));
+            let resolved_html = step
+                .html_out
+                .as_deref()
+                .map(|p| resolve_suite_relative_path(p, base_dir));
+            let min_ssim = step.min_ssim.unwrap_or(0.95);
+            let outcome = sess
+                .visual_regression_ex(
+                    None,
+                    &resolved_baseline,
+                    false,
+                    step.region,
+                    None,
+                    resolved_diff.as_deref(),
+                    resolved_html.as_deref(),
+                )
+                .await?;
+            if !outcome.baseline_updated && outcome.mean_ssim < min_ssim {
+                bail!(
+                    "visual regression failed: mean_ssim={:.5} < min_ssim={:.5} (changed_blocks={}/{})",
+                    outcome.mean_ssim,
+                    min_ssim,
+                    outcome.changed_blocks,
+                    outcome.total_blocks
+                );
+            }
+            Ok(format!(
+                "screenshot ok (updated={} mean_ssim={:.5} min_ssim={:.5})",
+                outcome.baseline_updated, outcome.mean_ssim, min_ssim
+            ))
+        }
+        "reset_jank" | "reset-jank" => {
+            let pkg = step.package.as_deref().or(suite_package);
+            let resolved_pkg = sess.reset_gfxinfo(None, pkg).await?;
+            Ok(format!("reset gfxinfo for {resolved_pkg}"))
+        }
+        "assert_jank_pct_max" | "assert-jank-pct-max" => {
+            let max_jank = step
+                .max_jank_pct
+                .ok_or_else(|| anyhow!("assert_jank_pct_max step requires `max_jank_pct`"))?;
+            let pkg = step.package.as_deref().or(suite_package);
+            let stats = sess.collect_gfxinfo(None, pkg).await?;
+            if stats.janky_pct > max_jank {
+                bail!(
+                    "jank assertion failed for {}: {:.2}% > max {:.2}% ({}/{} frames)",
+                    stats.package,
+                    stats.janky_pct,
+                    max_jank,
+                    stats.janky_frames,
+                    stats.total_frames
+                );
+            }
+            Ok(format!(
+                "jank ok for {} ({:.2}% <= {:.2}%, {}/{} frames)",
+                stats.package, stats.janky_pct, max_jank, stats.janky_frames, stats.total_frames
+            ))
+        }
+        "assert_startup_ms_max" | "assert-startup-ms-max" => {
+            let max_ms = step
+                .max_ms
+                .ok_or_else(|| anyhow!("assert_startup_ms_max step requires `max_ms`"))?;
+            let target = match (step.package.as_deref().or(suite_package), step.activity.as_deref()) {
+                (Some(pkg), Some(act)) => format!("{pkg}/{act}"),
+                (Some(pkg), None) => pkg.to_string(),
+                (None, _) => bail!("assert_startup_ms_max requires `package` (or suite.package)"),
+            };
+            let metrics = sess.measure_startup(None, &target, step.cold).await?;
+            if metrics.total_time_ms > max_ms {
+                bail!(
+                    "startup assertion failed for {}: {}ms > max {}ms (state={:?})",
+                    metrics.component,
+                    metrics.total_time_ms,
+                    max_ms,
+                    metrics.launch_state
+                );
+            }
+            Ok(format!(
+                "startup ok for {} ({}ms <= {}ms, state={:?})",
+                metrics.component, metrics.total_time_ms, max_ms, metrics.launch_state
+            ))
+        }
+        "assert_no_crashes" | "assert-no-crashes" => {
+            let pkg = step.package.as_deref().or(suite_package);
+            let crashes = sess.collect_crashes(None, pkg, Some(10)).await?;
+            if !crashes.is_empty() {
+                let first = &crashes[0];
+                bail!(
+                    "crash assertion failed: found {} recent crash(es), latest [{:?}] {} — {}",
+                    crashes.len(),
+                    first.kind,
+                    first.package,
+                    first.summary
+                );
+            }
+            Ok(format!(
+                "confirmed 0 crashes (pkg={})",
+                pkg.unwrap_or("*")
+            ))
+        }
+        "human_takeover" | "human-takeover" => {
+            let reason = step
+                .reason
+                .as_deref()
+                .or(step.text.as_deref())
+                .unwrap_or("Human intervention requested by test suite");
+            let timeout_secs = step.timeout_secs.unwrap_or(300);
+            let outcome = sess
+                .request_human_takeover(None, reason, timeout_secs)
+                .await?;
+            if !outcome.resolved {
+                bail!(
+                    "human_takeover timed out after {}ms (reason={:?})",
+                    outcome.elapsed_ms,
+                    outcome.reason
+                );
+            }
+            Ok(format!(
+                "human_takeover resolved in {}ms ({})",
+                outcome.elapsed_ms, outcome.reason
             ))
         }
         "sleep" | "wait" => {
@@ -358,25 +1241,34 @@ async fn execute_step_inner(sess: &mut MobileSession, step: &BatchStep) -> Resul
     }
 }
 
-fn finish_report(name: &str, t0: Instant, steps: Vec<StepOutcome>) -> SuiteReport {
+fn finish_report(
+    name: &str,
+    t0: Instant,
+    steps: Vec<StepOutcome>,
+    deadline_exceeded: bool,
+    recent_crashes: Vec<CrashEntry>,
+) -> SuiteReport {
     let passed = steps.iter().filter(|s| s.ok).count();
     let failed = steps.len().saturating_sub(passed);
     SuiteReport {
         name: name.to_string(),
-        ok: failed == 0,
+        ok: failed == 0 && !deadline_exceeded,
         passed,
         failed,
         elapsed_ms: t0.elapsed().as_millis() as u64,
+        deadline_exceeded,
         steps,
+        recent_crashes,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use papz_mobile_core::{Platform, Rect, UiNode};
 
     #[test]
-    fn parses_toml_suite_and_json_batch() {
+    fn parses_v1_toml_suite_and_json_batch() {
         let toml_src = r#"
 [suite]
 name = "companion-smoke"
@@ -395,7 +1287,7 @@ ref = "e11"
 action = "assert_text"
 text = "Expires in"
 "#;
-        let parsed: TestSuiteFile = toml::from_str(toml_src).expect("parse toml");
+        let parsed: TestSuiteFile = toml::from_str(toml_src).expect("parse v1 toml");
         assert_eq!(parsed.suite.name, "companion-smoke");
         assert_eq!(parsed.step.len(), 3);
         assert_eq!(parsed.step[1].ref_id.as_deref(), Some("e11"));
@@ -404,5 +1296,276 @@ text = "Expires in"
             .expect("parse batch");
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[1].ref_id.as_deref(), Some("e5"));
+    }
+
+    #[test]
+    fn parses_v2_toml_suite_with_relational_selectors_watchers_and_perf_assertions() {
+        let toml_src = r#"
+[suite]
+name = "checkout-v2"
+package = "com.example.shop"
+deadline_ms = 60000
+
+[[watcher]]
+name = "dismiss-cookies"
+action = "tap"
+[watcher.selector]
+text = "Accept All"
+role = "button"
+
+[[step]]
+name = "login-subflow"
+include = "subflows/login.toml"
+
+[[step]]
+name = "type-password"
+action = "type"
+text = "$SECRET:SHOP_TEST_PASS"
+retry = 2
+retry_delay_ms = 250
+[step.selector]
+role = "input"
+below = { text = "Password" }
+[step.when]
+if_present = { text = "Sign In" }
+
+[[step]]
+action = "reset_jank"
+
+[[step]]
+action = "scroll_to"
+repeat = 2
+[step.selector]
+regex = "(?i)order #\\d+"
+
+[[step]]
+action = "assert_screenshot"
+baseline = "baselines/cart.png"
+min_ssim = 0.96
+diff_out = "out/cart_diff.png"
+[step.region]
+x = 0
+y = 100
+width = 1080
+height = 1800
+
+[[step]]
+action = "assert_jank_pct_max"
+max_jank_pct = 5.0
+
+[[step]]
+action = "assert_startup_ms_max"
+max_ms = 1200
+cold = true
+
+[[step]]
+action = "assert_no_crashes"
+
+[[step]]
+action = "human_takeover"
+reason = "Complete 2FA challenge"
+timeout_secs = 180
+"#;
+        let parsed: TestSuiteFile = toml::from_str(toml_src).expect("parse v2 toml");
+        assert_eq!(parsed.suite.name, "checkout-v2");
+        assert_eq!(parsed.suite.deadline_ms, Some(60_000));
+        assert_eq!(parsed.watcher.len(), 1);
+        assert_eq!(parsed.watcher[0].name, "dismiss-cookies");
+        assert_eq!(parsed.watcher[0].action, "tap");
+        assert_eq!(parsed.step.len(), 9);
+
+        assert_eq!(
+            parsed.step[0].include.as_deref(),
+            Some(Path::new("subflows/login.toml"))
+        );
+        assert_eq!(effective_step_action(&parsed.step[0]), "include");
+
+        let s1 = &parsed.step[1];
+        assert_eq!(s1.retry, Some(2));
+        assert_eq!(s1.retry_delay_ms, Some(250));
+        assert!(s1.selector.as_ref().unwrap().below.is_some());
+        assert!(s1.when.as_ref().unwrap().if_present.is_some());
+
+        let s3 = &parsed.step[3];
+        assert_eq!(s3.repeat, Some(2));
+        assert_eq!(
+            s3.selector.as_ref().unwrap().regex.as_deref(),
+            Some("(?i)order #\\d+")
+        );
+
+        let s4 = &parsed.step[4];
+        assert_eq!(s4.min_ssim, Some(0.96));
+        assert_eq!(s4.region.unwrap().height, 1800);
+
+        assert_eq!(parsed.step[5].max_jank_pct, Some(5.0));
+        assert_eq!(parsed.step[6].max_ms, Some(1200));
+        assert!(parsed.step[6].cold);
+        assert_eq!(parsed.step[8].timeout_secs, Some(180));
+
+        for st in &parsed.step {
+            validate_step(st).expect("step valid");
+        }
+    }
+
+    #[test]
+    fn secret_env_resolution_redacts_display_and_scrubs_errors() {
+        let secret_val = "s3cr3t_P@ss_999";
+        let res = resolve_secret_text_with("user:$SECRET:DEMO_PASS!", |k| {
+            if k == "DEMO_PASS" {
+                Some(secret_val.to_string())
+            } else {
+                None
+            }
+        })
+        .expect("resolve secret");
+
+        assert!(res.had_secret);
+        assert_eq!(res.resolved, format!("user:{secret_val}!"));
+        assert_eq!(res.redacted_display, "user:[REDACTED:$SECRET:DEMO_PASS]!");
+        assert!(!res.redacted_display.contains(secret_val));
+
+        let err_msg = format!("ADB failed while typing {secret_val}");
+        let scrubbed = res.scrub(&err_msg);
+        assert!(!scrubbed.contains(secret_val));
+        assert!(scrubbed.contains("[REDACTED:$SECRET]"));
+
+        // Missing variable returns clear error mentioning variable name.
+        let missing = resolve_secret_text_with("$SECRET:MISSING_VAR_XYZ", |_| None)
+            .expect_err("missing env var must fail");
+        assert!(missing.to_string().contains("MISSING_VAR_XYZ"));
+
+        // Plain text passes through unchanged with had_secret = false.
+        let plain = resolve_secret_text_with("hello world", |_| None).expect("plain");
+        assert!(!plain.had_secret);
+        assert_eq!(plain.resolved, "hello world");
+    }
+
+    #[test]
+    fn include_loader_detects_cycles_and_enforces_max_depth() {
+        let dir = std::env::temp_dir().join(format!(
+            "papz-mobile-suite-include-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let a_path = dir.join("a.toml");
+        let b_path = dir.join("b.toml");
+        std::fs::write(&a_path, "[[step]]\ninclude = \"b.toml\"\n").expect("write a");
+        std::fs::write(&b_path, "[[step]]\naction = \"snap\"\n").expect("write b");
+
+        let canon_a = std::fs::canonicalize(&a_path).expect("canon a");
+        let mut active = HashSet::new();
+        active.insert(canon_a.clone());
+
+        // Self-cycle is rejected.
+        let cyc = load_included_subflow(Path::new("a.toml"), Some(&dir), 0, &active)
+            .expect_err("cycle must fail");
+        assert!(cyc.to_string().contains("cycle"));
+
+        // Valid include loads cleanly.
+        let (canon_b, sub) = load_included_subflow(Path::new("b.toml"), Some(&dir), 0, &active)
+            .expect("load b");
+        assert_eq!(sub.step.len(), 1);
+        assert_eq!(canon_b, std::fs::canonicalize(&b_path).unwrap());
+
+        // Max depth guard rejects depth >= MAX_INCLUDE_DEPTH.
+        let deep = load_included_subflow(
+            Path::new("b.toml"),
+            Some(&dir),
+            MAX_INCLUDE_DEPTH,
+            &active,
+        )
+        .expect_err("max depth must fail");
+        assert!(deep.to_string().contains("max depth"));
+
+        let _ = std::fs::remove_file(&a_path);
+        let _ = std::fs::remove_file(&b_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn validates_when_retry_repeat_and_evaluates_conditions() {
+        let bad_repeat = BatchStep {
+            action: "snap".to_string(),
+            repeat: Some(0),
+            ..BatchStep::default()
+        };
+        assert!(validate_step(&bad_repeat).is_err());
+
+        let bad_retry = BatchStep {
+            action: "snap".to_string(),
+            retry: Some(99),
+            ..BatchStep::default()
+        };
+        assert!(validate_step(&bad_retry).is_err());
+
+        let empty_when = BatchStep {
+            action: "snap".to_string(),
+            when: Some(StepCondition::default()),
+            ..BatchStep::default()
+        };
+        assert!(validate_step(&empty_when).is_err());
+
+        let snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example".to_string()),
+            display_id: None,
+            screen_width: 1080,
+            screen_height: 2400,
+            coord_unit: Some(papz_mobile_core::CoordUnit::PhysicalPx),
+            scale_factor: Some(2.625),
+            keyboard_visible: false,
+            blocking_dialog: None,
+            total_raw_nodes: 1,
+            nodes: vec![UiNode {
+                ref_id: "e1".to_string(),
+                role: "button".to_string(),
+                label: "Continue".to_string(),
+                resource_id: "btn_continue".to_string(),
+                content_desc: String::new(),
+                class_name: "android.widget.Button".to_string(),
+                package: "com.example".to_string(),
+                bounds: Rect::new(100, 100, 400, 220),
+                clickable: true,
+                editable: false,
+                scrollable: false,
+                checkable: false,
+                checked: false,
+                focused: false,
+                selected: false,
+                enabled: true,
+                password: false,
+                depth: 1,
+            }],
+        };
+
+        let run_cond = StepCondition {
+            if_present: Some(UiSelector {
+                text: Some("Continue".to_string()),
+                ..UiSelector::default()
+            }),
+            if_absent: Some(UiSelector {
+                text: Some("Error".to_string()),
+                ..UiSelector::default()
+            }),
+        };
+        assert!(evaluate_when_condition(&run_cond, &snap).is_none());
+
+        let skip_cond = StepCondition {
+            if_present: Some(UiSelector {
+                text: Some("Missing".to_string()),
+                ..UiSelector::default()
+            }),
+            if_absent: None,
+        };
+        assert!(evaluate_when_condition(&skip_cond, &snap).is_some());
+
+        let skip_absent = StepCondition {
+            if_present: None,
+            if_absent: Some(UiSelector {
+                text: Some("Continue".to_string()),
+                ..UiSelector::default()
+            }),
+        };
+        assert!(evaluate_when_condition(&skip_absent, &snap).is_some());
     }
 }

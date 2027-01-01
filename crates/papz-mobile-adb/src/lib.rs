@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod helper;
+pub mod telemetry;
 pub mod wire;
 
 pub use client::{
@@ -16,5 +17,11 @@ pub use helper::{
     helper_dex_hash, helper_dex_size, parse_clipboard_get_response, parse_helper_events_response,
     HelperClient, HelperEvent, HelperStatus, HELPER_EXPECTED_VERSION, HELPER_PROTOCOL_BANNER,
     HELPER_SOCKET_NAME, HELPER_VERSION,
+};
+pub use telemetry::{
+    check_network_state_safety, is_wireless_adb_serial, merge_and_filter_crashes,
+    parse_battery_dumpsys, parse_dropbox_crashes, parse_gfxinfo_stats, parse_logcat_crashes,
+    parse_meminfo, parse_resolved_activity, parse_startup_metrics, parse_thermal_status,
+    DEFAULT_CRASH_LIMIT,
 };
 pub use wire::{AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES, MAX_TEXT_PAYLOAD_BYTES};
