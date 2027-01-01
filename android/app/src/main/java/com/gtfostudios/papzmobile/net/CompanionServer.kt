@@ -1,6 +1,11 @@
 package com.gtfostudios.papzmobile.net
 
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import com.gtfostudios.papzmobile.BuildConfig
 import com.gtfostudios.papzmobile.jni.PapzRustBridge
 import com.gtfostudios.papzmobile.security.AppMode
@@ -43,6 +48,7 @@ import javax.net.ssl.SSLSocket
 class CompanionServer(
     private val port: Int = DEFAULT_PORT,
     private val scope: CoroutineScope,
+    private val appContext: Context? = null,
 ) {
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
@@ -244,6 +250,7 @@ class CompanionServer(
             put("trusted_approvers", approversToJson(st.trustedApprovers))
             put("active_leases", validLeases.size)
             put("pending_requests", pendingCount)
+            appendDeviceHealth(this)
             if (st.localTestActive &&
                 st.localTestExpiresAtUnix > now &&
                 !st.localSelfSignedLeaseJson.isNullOrBlank()
@@ -714,6 +721,41 @@ class CompanionServer(
         val mfg = Build.MANUFACTURER.orEmpty().trim()
         val model = Build.MODEL.orEmpty().trim()
         return if (model.startsWith(mfg, ignoreCase = true)) model else "$mfg $model".trim()
+    }
+
+    /** Reads sticky battery intent + PowerManager state on-demand (<1 ms, zero permissions). */
+    private fun appendDeviceHealth(target: JSONObject) {
+        val ctx = appContext ?: return
+        runCatching {
+            val batt = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (batt != null) {
+                val level = batt.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = batt.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level >= 0 && scale > 0) {
+                    target.put("battery_pct", ((level * 100) / scale).coerceIn(0, 100))
+                }
+                val tempTenths = batt.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                if (tempTenths > -500 && tempTenths < 1500) {
+                    target.put("battery_temp_c", tempTenths / 10.0)
+                }
+                val status = batt.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+                target.put("battery_charging", charging)
+                val plugged = when (batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)) {
+                    BatteryManager.BATTERY_PLUGGED_AC -> "ac"
+                    BatteryManager.BATTERY_PLUGGED_USB -> "usb"
+                    BatteryManager.BATTERY_PLUGGED_WIRELESS -> "wireless"
+                    BatteryManager.BATTERY_PLUGGED_DOCK -> "dock"
+                    else -> "none"
+                }
+                target.put("battery_plugged", plugged)
+            }
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null) {
+                target.put("screen_on", pm.isInteractive)
+            }
+        }
     }
 
     companion object {

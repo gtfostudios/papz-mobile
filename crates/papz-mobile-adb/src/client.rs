@@ -43,6 +43,13 @@ pub struct DeviceNotification {
     pub post_time: u64,
 }
 
+/// Active `adb reverse` TCP tunnel mapping a port on the Android device to a port on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReverseTunnel {
+    pub remote: String,
+    pub local: String,
+}
+
 /// High-level async ADB client managing device discovery, wireless pairing, and per-device actions.
 #[derive(Debug, Clone)]
 pub struct AdbClient {
@@ -202,6 +209,55 @@ impl AdbClient {
     pub async fn remove_forward(&self, serial: &str, local_port: u16) -> Result<(), AdbError> {
         let cmd = format!("host-serial:{serial}:killforward:tcp:{local_port}");
         self.wire.host_double_okay_cmd(&cmd).await
+    }
+
+    /// Sets up an `adb reverse` TCP tunnel (`device:remote_port -> host:local_port`), allowing
+    /// apps on the phone to reach a local dev server at `127.0.0.1:<remote_port>` with zero
+    /// firewall or portproxy changes.
+    pub async fn reverse_port(
+        &self,
+        serial: &str,
+        remote_port: u16,
+        local_port: u16,
+    ) -> Result<u16, AdbError> {
+        if local_port == 0 {
+            return Err(AdbError::ProtocolFail(
+                "local host port for reverse tunnel must be in 1..=65535".to_string(),
+            ));
+        }
+        let cmd = format!("reverse:forward:tcp:{remote_port};tcp:{local_port}");
+        if remote_port == 0 {
+            let reply = self.wire.device_double_okay_query(serial, &cmd).await?;
+            reply
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| AdbError::MalformedResponse(format!("invalid bound reverse port: {reply:?}")))
+        } else {
+            self.wire.device_double_okay_cmd(serial, &cmd).await?;
+            Ok(remote_port)
+        }
+    }
+
+    /// Removes one `adb reverse` TCP tunnel on `serial` (`reverse:killforward:tcp:<remote_port>`).
+    pub async fn remove_reverse(&self, serial: &str, remote_port: u16) -> Result<(), AdbError> {
+        let cmd = format!("reverse:killforward:tcp:{remote_port}");
+        self.wire.device_double_okay_cmd(serial, &cmd).await
+    }
+
+    /// Removes all active `adb reverse` tunnels on `serial` (`reverse:killforward-all`).
+    pub async fn remove_all_reverses(&self, serial: &str) -> Result<(), AdbError> {
+        self.wire
+            .device_double_okay_cmd(serial, "reverse:killforward-all")
+            .await
+    }
+
+    /// Lists all active `adb reverse` tunnels on `serial` (`reverse:list-forward`).
+    pub async fn list_reverses(&self, serial: &str) -> Result<Vec<ReverseTunnel>, AdbError> {
+        let raw = self
+            .wire
+            .device_length_prefixed_query(serial, "reverse:list-forward")
+            .await?;
+        Ok(parse_reverse_list(&raw))
     }
 }
 
@@ -2162,6 +2218,21 @@ pub fn escape_android_input_text(text: &str) -> String {
     out
 }
 
+/// Parses output of `reverse:list-forward` (`<serial> <remote> <local>` per line).
+fn parse_reverse_list(raw: &str) -> Vec<ReverseTunnel> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 {
+            out.push(ReverseTunnel {
+                remote: parts[1].to_string(),
+                local: parts[2].to_string(),
+            });
+        }
+    }
+    out
+}
+
 /// Parses screen wake state from `dumpsys deviceidle get screen` (`true`/`false`) or
 /// `dumpsys power` (`mWakefulness=...` / `Display Power: state=...`).
 fn parse_screen_awake_output(raw: &str) -> Option<bool> {
@@ -2437,5 +2508,16 @@ Packages:
             Some(false)
         );
         assert_eq!(parse_screen_awake_output(""), None);
+    }
+
+    #[test]
+    fn parses_reverse_tunnel_list() {
+        let raw = "(reverse) tcp:8080 tcp:8080\n(reverse) tcp:5173 tcp:3000\n\n";
+        let tunnels = parse_reverse_list(raw);
+        assert_eq!(tunnels.len(), 2);
+        assert_eq!(tunnels[0].remote, "tcp:8080");
+        assert_eq!(tunnels[0].local, "tcp:8080");
+        assert_eq!(tunnels[1].remote, "tcp:5173");
+        assert_eq!(tunnels[1].local, "tcp:3000");
     }
 }

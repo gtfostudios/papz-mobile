@@ -209,6 +209,23 @@ enum Commands {
     Doctor,
     /// List connected Android (USB, Wireless ADB, Emulator) and iOS (Simulator, USB) devices
     Devices,
+    /// Manage `adb reverse` TCP dev-server tunnels (`device 127.0.0.1:<port> -> host 127.0.0.1:<local>`)
+    Tunnel {
+        /// Remote port on the Android device to expose (and default host port unless --local is set)
+        port: Option<u16>,
+        /// Local host TCP port to forward to (defaults to the same port as `port`)
+        #[arg(long)]
+        local: Option<u16>,
+        /// List all active `adb reverse` tunnels on the target device
+        #[arg(long, conflicts_with_all = ["remove", "remove_all"])]
+        list: bool,
+        /// Remove one active `adb reverse` tunnel by remote device port
+        #[arg(long, conflicts_with_all = ["list", "remove_all"])]
+        remove: Option<u16>,
+        /// Remove all active `adb reverse` tunnels on the target device
+        #[arg(long, conflicts_with_all = ["list", "remove"])]
+        remove_all: bool,
+    },
     /// Auto-discover LAN phones & ports (mDNS + fixed-port 8466/5555 + stickybeak + opt-in --probe-adb)
     Discover {
         /// Optional explicit IPv4 /24 subnet CIDR to sweep (e.g. 192.168.1.0/24)
@@ -2293,6 +2310,105 @@ async fn run_cli_command(
         Commands::Connect { address } => {
             let reply = sess.connect_wireless(&address).await?;
             print_simple(mode, "connect", &reply, json!({ "address": address, "reply": reply }))?;
+        }
+        Commands::Tunnel {
+            port,
+            local,
+            list,
+            remove,
+            remove_all,
+        } => {
+            let dev = sess.active_device(None).await?;
+            let serial = dev.serial().to_string();
+            if remove_all {
+                sess.adb.remove_all_reverses(&serial).await?;
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        json!({ "ok": true, "serial": serial, "action": "remove_all" })
+                    ),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=tunnel ok=true action=remove_all serial={}",
+                        sanitize_field(&serial)
+                    ),
+                    OutputMode::Human => println!("Removed all reverse tunnels on {serial}"),
+                }
+            } else if let Some(remote_port) = remove {
+                sess.adb.remove_reverse(&serial, remote_port).await?;
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        json!({ "ok": true, "serial": serial, "action": "remove", "remote_port": remote_port })
+                    ),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=tunnel ok=true action=remove serial={} remote_port={}",
+                        sanitize_field(&serial),
+                        remote_port
+                    ),
+                    OutputMode::Human => {
+                        println!("Removed reverse tunnel tcp:{remote_port} on {serial}")
+                    }
+                }
+            } else if let Some(remote_port) = if list { None } else { port } {
+                let local_port = local.unwrap_or(remote_port);
+                let bound = sess.adb.reverse_port(&serial, remote_port, local_port).await?;
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "serial": serial,
+                            "action": "add",
+                            "remote_port": bound,
+                            "local_port": local_port,
+                            "device_url": format!("http://127.0.0.1:{bound}")
+                        })
+                    ),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=tunnel ok=true action=add serial={} remote_port={} local_port={} url=http://127.0.0.1:{}",
+                        sanitize_field(&serial),
+                        bound,
+                        local_port,
+                        bound
+                    ),
+                    OutputMode::Human => println!(
+                        "Tunnel active on {serial}: device 127.0.0.1:{bound} -> host 127.0.0.1:{local_port}"
+                    ),
+                }
+            } else {
+                let tunnels = sess.adb.list_reverses(&serial).await?;
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "serial": serial,
+                            "tunnels": tunnels
+                        }))?
+                    ),
+                    OutputMode::Ai => {
+                        println!(
+                            "@papz-mobile cmd=tunnel ok=true action=list serial={} count={}",
+                            sanitize_field(&serial),
+                            tunnels.len()
+                        );
+                        println!("#tunnels[{}/{}]\tremote\tlocal", tunnels.len(), tunnels.len());
+                        for t in &tunnels {
+                            println!("{}\t{}", sanitize_field(&t.remote), sanitize_field(&t.local));
+                        }
+                    }
+                    OutputMode::Human => {
+                        if tunnels.is_empty() {
+                            println!("No active reverse tunnels on {serial}");
+                        } else {
+                            println!("Active reverse tunnels on {serial} ({}):", tunnels.len());
+                            for t in &tunnels {
+                                println!("  device {} -> host {}", t.remote, t.local);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Commands::Disconnect { address } => {
             let reply = sess.disconnect_wireless(&address).await?;
@@ -5070,15 +5186,17 @@ async fn run_cli_command(
                     for entry in &statuses {
                         if entry.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                             let st = &entry["status"];
+                            let detail = format_companion_health_summary(st);
                             println!(
-                                "{}\t{}\ttrue\t{}\t{}\tok",
+                                "{}\t{}\ttrue\t{}\t{}\t{}",
                                 st["device_id"].as_str().unwrap_or("-"),
                                 sanitize_field(st["device_name"].as_str().unwrap_or("-")),
                                 st["paused"].as_bool().unwrap_or(false),
                                 st["adb_connect_port"]
                                     .as_u64()
                                     .map(|p| p.to_string())
-                                    .unwrap_or_else(|| "-".to_string())
+                                    .unwrap_or_else(|| "-".to_string()),
+                                sanitize_field(&detail)
                             );
                         } else {
                             println!(
@@ -5094,13 +5212,15 @@ async fn run_cli_command(
                     for entry in &statuses {
                         if entry.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                             let st = &entry["status"];
+                            let health = format_companion_health_summary(st);
                             println!(
-                                "  {} ({})  ip={}  paused={}  adb_port={:?}",
+                                "  {} ({})  ip={}  paused={}  adb_port={:?}  {}",
                                 st["device_name"].as_str().unwrap_or("-"),
                                 st["device_id"].as_str().unwrap_or("-"),
                                 st["wifi_ip"].as_str().unwrap_or("-"),
                                 st["paused"].as_bool().unwrap_or(false),
-                                st["adb_connect_port"].as_u64()
+                                st["adb_connect_port"].as_u64(),
+                                health
                             );
                         } else {
                             println!(
@@ -5527,6 +5647,7 @@ fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)
         | Commands::PairApprover { .. }
         | Commands::RemoteAdmin { .. }
         | Commands::Connect { .. }
+        | Commands::Tunnel { .. }
         | Commands::Disconnect { .. }
         | Commands::Pair { .. }
         | Commands::ReplayInfo { .. }
@@ -5688,6 +5809,28 @@ async fn resolve_broker_target_serial(
     resolve_broker_target(sess, preferred)
         .await
         .map(|(serial, _)| serial)
+}
+
+/// Formats optional battery/thermal/screen fields from Companion `/api/status` into a terse summary.
+fn format_companion_health_summary(st: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(pct) = st.get("battery_pct").and_then(serde_json::Value::as_u64) {
+        parts.push(format!("bat={pct}%"));
+    }
+    if let Some(temp) = st.get("battery_temp_c").and_then(serde_json::Value::as_f64) {
+        parts.push(format!("temp={temp:.1}C"));
+    }
+    if let Some(plugged) = st.get("battery_plugged").and_then(serde_json::Value::as_str) {
+        parts.push(format!("plugged={plugged}"));
+    }
+    if let Some(screen) = st.get("screen_on").and_then(serde_json::Value::as_bool) {
+        parts.push(format!("screen={}", if screen { "on" } else { "off" }));
+    }
+    if parts.is_empty() {
+        "ok".to_string()
+    } else {
+        parts.join(" ")
+    }
 }
 
 fn print_farm_serve_started(

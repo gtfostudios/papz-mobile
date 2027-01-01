@@ -92,7 +92,11 @@ class CompanionService : Service() {
             CompanionState.refreshWifiIp(this)
             CompanionState.setServiceError(null)
             val started = runCatching {
-                CompanionServer(CompanionServer.DEFAULT_PORT, serviceScope).also { it.start() }
+                CompanionServer(
+                    CompanionServer.DEFAULT_PORT,
+                    serviceScope,
+                    applicationContext,
+                ).also { it.start() }
             }
             if (started.isFailure) {
                 val msg = started.exceptionOrNull()?.message ?: "port ${CompanionServer.DEFAULT_PORT} busy"

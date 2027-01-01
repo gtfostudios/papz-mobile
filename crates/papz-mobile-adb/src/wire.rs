@@ -205,6 +205,58 @@ impl AdbWire {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// Sends a device-transport command (e.g. `reverse:forward:...` / `reverse:killforward:...`)
+    /// that returns two `OKAY` statuses (service open + reverse setup) and no payload.
+    pub async fn device_double_okay_cmd(
+        &self,
+        serial: &str,
+        service: &str,
+    ) -> Result<(), AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, service).await?;
+            read_status(&mut stream).await?;
+            read_status(&mut stream).await
+        })
+        .await
+    }
+
+    /// Sends a device-transport command (e.g. `reverse:forward:tcp:0;tcp:<local>`) returning two
+    /// `OKAY` statuses followed by a 4-hex-length-prefixed string payload.
+    pub async fn device_double_okay_query(
+        &self,
+        serial: &str,
+        service: &str,
+    ) -> Result<String, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, service).await?;
+            read_status(&mut stream).await?;
+            read_status(&mut stream).await?;
+            read_length_prefixed_string(&mut stream, MAX_TEXT_PAYLOAD_BYTES).await
+        })
+        .await
+    }
+
+    /// Sends a device-transport command (e.g. `reverse:list-forward`) returning one `OKAY` status
+    /// followed by a 4-hex-length-prefixed string payload.
+    pub async fn device_length_prefixed_query(
+        &self,
+        serial: &str,
+        service: &str,
+    ) -> Result<String, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, service).await?;
+            read_status(&mut stream).await?;
+            read_length_prefixed_string(&mut stream, MAX_TEXT_PAYLOAD_BYTES).await
+        })
+        .await
+    }
+
     /// Opens an abstract UNIX socket (`localabstract:<socket_name>`) on `serial`, sends `request`,
     /// and reads the framed helper reply: 1-byte status (`0`=OK, `1`=ERR) + 4-byte BE length + body.
     pub async fn device_abstract_exchange(

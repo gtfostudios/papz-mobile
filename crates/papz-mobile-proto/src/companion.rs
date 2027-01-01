@@ -125,6 +125,21 @@ pub struct CompanionStatusInfo {
     pub active_lease: Option<SignedSessionLease>,
     #[serde(default)]
     pub active_lease_approver: Option<TrustedApprover>,
+    /// Battery charge percentage (`0..=100`), reported on-demand from `ACTION_BATTERY_CHANGED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_pct: Option<u8>,
+    /// Battery temperature in Celsius (e.g. `28.4`), useful for lab swelling / thermal early warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_temp_c: Option<f32>,
+    /// Whether the battery is actively charging or full on external power.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_charging: Option<bool>,
+    /// External power source (`"ac"`, `"usb"`, `"wireless"`, `"dock"`, or `"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_plugged: Option<String>,
+    /// Whether the device display is currently interactive/awake (`PowerManager.isInteractive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_on: Option<bool>,
 }
 
 /// Parameters for requesting a time-boxed, package-scoped Session Lease from a Dev Target.
