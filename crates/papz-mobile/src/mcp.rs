@@ -6,9 +6,10 @@
 
 use crate::broker::build_tab_virtual_display_spec;
 use crate::session::{
-    inspect_ios_ddi_status, inspect_ios_device_info, parse_ios_runner_client, run_fleet_suites,
-    AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions,
-    MobileSession, TabState, VoiceSpeakRequest, DEFAULT_TAB_NAME,
+    empty_devices_hint, empty_devices_hints, inspect_ios_ddi_status, inspect_ios_device_info,
+    run_fleet_suites, summarize_ios_runner_health, AudioCaptureRequest, AudioRouteKind,
+    DeviceSimulateAction, FleetRunMode, FleetRunOptions, MobileSession, TabState,
+    VoiceSpeakRequest, DEFAULT_TAB_NAME,
 };
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
@@ -45,6 +46,15 @@ pub const SERVER_NAME: &str = "papz-mobile";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_RPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BATCH_DELAY_MS: u64 = 30_000;
+
+/// Concise high-signal instructions returned in the MCP `initialize` response.
+const SERVER_INSTRUCTIONS: &str = "\
+papz-mobile automates Android (USB, Wireless ADB, Emulator) and iOS (Simulator, USB usbmuxd, PapzIosRunner) devices.\n\
+1. Discover targets first via `mobile_devices` (or `mobile_ios_control` with `action: \"devices\"`).\n\
+2. Inspect UI with `mobile_snapshot` (use `diff: true` on follow-ups) before acting; target `eN` refs or stable `selector` locators instead of guessing raw coordinates, and reserve `mobile_screenshot`/`mobile_annotate` for visual checks.\n\
+3. Batch multi-step interactions in a single call with `mobile_run_batch`: use `delay_ms` (top-level, per-step, or `{\"tool\":\"delay\",\"delay_ms\":...}`) for UI transitions and `return_snapshot_at_end: true` to inspect the resulting UI without an extra round-trip.\n\
+4. For iOS targets, attach directly with `--ios-runner <host:port|usb:id[:port]>` (or `[ios].runner_addr` / `[ios].runner_url`) and set `PAPZ_USBMUXD_ADDR` (e.g. `127.0.0.1:27015` for Windows/WSL2 iTunes) when `usbmuxd` is not on `/var/run/usbmuxd`.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpMode {
@@ -414,7 +424,8 @@ async fn handle_raw_frame_with_broker_inner(
                     "serverInfo": {
                         "name": SERVER_NAME,
                         "version": SERVER_VERSION
-                    }
+                    },
+                    "instructions": SERVER_INSTRUCTIONS
                 }),
             ))
         }
@@ -457,47 +468,95 @@ async fn handle_raw_frame_with_broker_inner(
     }
 }
 
-fn list_tools(mode: McpMode, caps: McpCapabilities) -> Vec<Value> {
-    if mode == McpMode::Code {
-        return vec![
+fn code_mode_tool_defs() -> Vec<Value> {
+    vec![
+        tool_def(
+            "mobile_api_search",
+            "Search available papz-mobile actions and parameter schemas across all capability groups and batch options (`delay_ms`, `return_snapshot_at_end`, iOS controls) in Code Mode.",
             json!({
-                "name": "mobile_api_search",
-                "description": "Search available papz-mobile actions and parameter schemas across all capability groups (Code Mode).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Optional keyword filter (e.g. tap, screenshot, clipboard, flutter)" }
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional keyword filter (e.g. batch, delay_ms, return_snapshot_at_end, tap, screenshot, clipboard, ios, flutter)"
                     }
                 }
             }),
+        ),
+        tool_def(
+            "mobile_run_batch",
+            "Execute a sequence of papz-mobile tool steps in one round-trip with optional inter-step `delay_ms`, `delay` pseudo-steps, `return_snapshot_at_end`, and parallel execution across distinct named tabs.",
             json!({
-                "name": "mobile_run_batch",
-                "description": "Execute a sequence of papz-mobile tool steps in one round-trip (supports every tool across all capability groups and optional parallel execution across distinct named tabs).",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["steps"],
-                    "properties": {
-                        "parallel": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "Run steps targeting distinct named tabs (or read-only steps) concurrently via isolated per-tab sessions while serializing steps on the same tab or Display 0"
-                        },
-                        "steps": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "required": ["tool"],
-                                "properties": {
-                                    "tool": { "type": "string" },
-                                    "tab": { "type": "string", "description": "Optional named VirtualDisplay tab (overrides or sets args.tab)" },
-                                    "args": { "type": "object" }
-                                }
+                "type": "object",
+                "required": ["steps"],
+                "properties": {
+                    "parallel": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Run steps targeting distinct named tabs (or read-only steps) concurrently via isolated per-tab sessions while serializing steps on the same tab or Display 0"
+                    },
+                    "delay_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 30000,
+                        "default": 0,
+                        "description": "Optional default wait in milliseconds between sequential steps (max 30000)"
+                    },
+                    "return_snapshot_at_end": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Capture and append a compact UI snapshot after all batch steps complete (preserves step results even if the trailing snapshot fails)"
+                    },
+                    "snapshot_serial": {
+                        "type": "string",
+                        "description": "Optional target device serial for return_snapshot_at_end (defaults to last step's serial or active device)"
+                    },
+                    "snapshot_tab": {
+                        "type": "string",
+                        "description": "Optional named VirtualDisplay tab for return_snapshot_at_end"
+                    },
+                    "snapshot_diff": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When return_snapshot_at_end is true, emit only semantic diff since previous snapshot"
+                    },
+                    "snapshot_max_chars": {
+                        "type": "integer",
+                        "description": "Optional max character limit for the trailing snapshot"
+                    },
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["tool"],
+                            "properties": {
+                                "tool": {
+                                    "type": "string",
+                                    "description": "Tool name to invoke, or \"delay\" / \"sleep\" / \"wait\" pseudo-step"
+                                },
+                                "tab": {
+                                    "type": "string",
+                                    "description": "Optional named VirtualDisplay tab (overrides or sets args.tab)"
+                                },
+                                "delay_ms": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 30000,
+                                    "description": "Optional sleep duration in ms after this step (or wait duration for a delay pseudo-step)"
+                                },
+                                "args": { "type": "object" }
                             }
                         }
                     }
                 }
             }),
-        ];
+        ),
+    ]
+}
+
+fn list_tools(mode: McpMode, caps: McpCapabilities) -> Vec<Value> {
+    if mode == McpMode::Code {
+        return code_mode_tool_defs();
     }
     tool_defs_for_caps(caps)
 }
@@ -1367,11 +1426,108 @@ fn perf_tool_defs() -> Vec<Value> {
     ]
 }
 
+/// MCP 2025-03-26 tool behavior annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+#[derive(Debug, Clone, Copy)]
+struct ToolAnnotations {
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+}
+
+impl ToolAnnotations {
+    const fn new(read_only: bool, destructive: bool, idempotent: bool, open_world: bool) -> Self {
+        Self {
+            read_only,
+            destructive,
+            idempotent,
+            open_world,
+        }
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "readOnlyHint": self.read_only,
+            "destructiveHint": self.destructive,
+            "idempotentHint": self.idempotent,
+            "openWorldHint": self.open_world
+        })
+    }
+}
+
+/// Classifies each exposed MCP tool with accurate MCP 2025-03-26 behavioral annotations.
+fn tool_annotations(name: &str) -> ToolAnnotations {
+    match name {
+        // Pure read-only local/device inspection tools.
+        "mobile_api_search"
+        | "mobile_devices"
+        | "mobile_info"
+        | "mobile_snapshot"
+        | "mobile_screenshot"
+        | "mobile_annotate"
+        | "mobile_wait_for"
+        | "mobile_assert"
+        | "mobile_audit"
+        | "mobile_logcat"
+        | "mobile_flutter_tree"
+        | "mobile_audio_capture"
+        | "mobile_perf_meminfo"
+        | "mobile_crashes"
+        | "mobile_system_health"
+        | "mobile_apk_audit" => ToolAnnotations::new(true, false, true, false),
+
+        // Network/LAN discovery or connection tools.
+        "mobile_discover" | "mobile_connect" => ToolAnnotations::new(false, false, true, true),
+        "mobile_companion" | "mobile_request_human_takeover" => {
+            ToolAnnotations::new(false, false, false, true)
+        }
+        "mobile_network" => ToolAnnotations::new(false, true, true, true),
+        "mobile_clearinghouse" | "mobile_run_batch" => {
+            ToolAnnotations::new(false, true, false, true)
+        }
+
+        // Idempotent non-destructive state changes.
+        "mobile_select"
+        | "mobile_launch"
+        | "mobile_flutter_reload"
+        | "mobile_webview_forward"
+        | "mobile_visual_diff"
+        | "mobile_display"
+        | "mobile_camera_inject"
+        | "mobile_perf_jank"
+        | "mobile_perf_startup" => ToolAnnotations::new(false, false, true, false),
+
+        // Destructive or potentially data-clearing/terminating device actions.
+        "mobile_stop" | "mobile_install" => ToolAnnotations::new(false, true, true, false),
+        "mobile_device_ctl"
+        | "mobile_files"
+        | "mobile_virtual_display"
+        | "mobile_fleet" => ToolAnnotations::new(false, true, false, false),
+
+        // Non-idempotent interactive/media/control actions (tap, type, swipe, key, etc.).
+        "mobile_tap"
+        | "mobile_type"
+        | "mobile_swipe"
+        | "mobile_key"
+        | "mobile_device_simulate"
+        | "mobile_ios_control"
+        | "mobile_record_video"
+        | "mobile_record_start"
+        | "mobile_record_stop"
+        | "mobile_replay_save"
+        | "mobile_voice_speak" => ToolAnnotations::new(false, false, false, false),
+
+        // Conservative default for any future tool.
+        _ => ToolAnnotations::new(false, true, false, true),
+    }
+}
+
 fn tool_def(name: &str, description: &str, schema: Value) -> Value {
     json!({
         "name": name,
         "description": description,
-        "inputSchema": schema
+        "inputSchema": schema,
+        "annotations": tool_annotations(name).to_json()
     })
 }
 
@@ -2489,7 +2645,41 @@ fn classify_parallel_batch_lane(idx: usize, tool: &str, args: &Value) -> Option<
     }
 }
 
-type BatchStepInput = (usize, String, Value);
+fn is_delay_pseudo_step(tool: &str) -> bool {
+    matches!(tool, "delay" | "sleep" | "wait")
+}
+
+fn parse_optional_batch_delay_ms(raw: Option<&Value>, label: &str) -> Result<Option<u64>> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let ms = v
+        .as_u64()
+        .ok_or_else(|| anyhow!("{label} must be a non-negative integer in 0..={MAX_BATCH_DELAY_MS}"))?;
+    if ms > MAX_BATCH_DELAY_MS {
+        bail!("{label}={ms} exceeds maximum allowed batch delay ({MAX_BATCH_DELAY_MS}ms)");
+    }
+    Ok(Some(ms))
+}
+
+fn search_api_catalog(args: &Value) -> Result<Vec<Value>> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let matched: Vec<Value> = code_mode_tool_defs()
+        .into_iter()
+        .chain(tool_defs_for_caps(McpCapabilities::all()))
+        .filter(|t| query.is_empty() || t.to_string().to_ascii_lowercase().contains(&query))
+        .collect();
+    Ok(vec![text_block(serde_json::to_string_pretty(&matched)?)])
+}
+
+type BatchStepInput = (usize, String, Value, Option<u64>);
 type BatchStepOutput = (usize, String, Vec<Value>);
 
 async fn run_parallel_batch_wave(
@@ -2503,10 +2693,13 @@ async fn run_parallel_batch_wave(
     if lanes.len() == 1 {
         let mut results = Vec::new();
         for (_, lane_steps) in lanes {
-            for (idx, tool, step_args) in lane_steps {
+            for (idx, tool, step_args, step_delay_ms) in lane_steps {
                 let res =
                     Box::pin(dispatch_single_tool(&tool, &step_args, session, broker_state))
                         .await?;
+                if let Some(ms) = step_delay_ms.filter(|&m| m > 0) {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
                 results.push((idx, tool, res));
             }
         }
@@ -2530,7 +2723,7 @@ async fn run_parallel_batch_wave(
                 BatchLane::Tab(_) => sess_arc,
             };
             let mut out = Vec::with_capacity(lane_steps.len());
-            for (idx, tool, step_args) in lane_steps {
+            for (idx, tool, step_args, step_delay_ms) in lane_steps {
                 let res = Box::pin(dispatch_single_tool(
                     &tool,
                     &step_args,
@@ -2538,6 +2731,9 @@ async fn run_parallel_batch_wave(
                     &broker_arc,
                 ))
                 .await?;
+                if let Some(ms) = step_delay_ms.filter(|&m| m > 0) {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
                 out.push((idx, tool, res));
             }
             Ok(out)
@@ -2584,16 +2780,7 @@ async fn dispatch_tool_inner(
     broker_state: &Arc<Mutex<McpBrokerState>>,
 ) -> Result<Vec<Value>> {
     if name == "mobile_api_search" {
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let matched: Vec<Value> = tool_defs_for_caps(McpCapabilities::all())
-            .into_iter()
-            .filter(|t| query.is_empty() || t.to_string().to_ascii_lowercase().contains(&query))
-            .collect();
-        return Ok(vec![text_block(serde_json::to_string_pretty(&matched)?)]);
+        return search_api_catalog(args);
     }
 
     if name == "mobile_run_batch" {
@@ -2605,9 +2792,33 @@ async fn dispatch_tool_inner(
             .get("parallel")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let default_delay_ms =
+            parse_optional_batch_delay_ms(args.get("delay_ms"), "delay_ms")?.unwrap_or(0);
+        let return_snapshot_at_end = args
+            .get("return_snapshot_at_end")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let snapshot_serial = args
+            .get("snapshot_serial")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let snapshot_tab = args
+            .get("snapshot_tab")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let snapshot_diff = args
+            .get("snapshot_diff")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let snapshot_max_chars = args.get("snapshot_max_chars").and_then(Value::as_u64);
 
-        // Normalize steps and reject nested mobile_run_batch upfront.
-        let mut normalized: Vec<(usize, String, Value)> = Vec::with_capacity(steps.len());
+        // 1. Normalize steps, validate delays, and reject nested mobile_run_batch upfront.
+        let mut normalized: Vec<BatchStepInput> = Vec::with_capacity(steps.len());
+        let mut inferred_serial: Option<String> = None;
         for (idx, step) in steps.iter().enumerate() {
             let tool = step
                 .get("tool")
@@ -2624,58 +2835,166 @@ async fn dispatch_tool_inner(
                     }
                 }
             }
-            normalized.push((idx, tool.to_string(), step_args));
+            if let Some(s) = step_args
+                .get("serial")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                inferred_serial = Some(s.to_string());
+            }
+            let step_delay_ms = if is_delay_pseudo_step(tool) {
+                let raw_ms = step
+                    .get("delay_ms")
+                    .or_else(|| step_args.get("delay_ms"))
+                    .or_else(|| step_args.get("ms"));
+                Some(
+                    parse_optional_batch_delay_ms(raw_ms, &format!("step[{idx}].delay_ms"))?
+                        .unwrap_or(default_delay_ms),
+                )
+            } else {
+                parse_optional_batch_delay_ms(
+                    step.get("delay_ms"),
+                    &format!("step[{idx}].delay_ms"),
+                )?
+            };
+            normalized.push((idx, tool.to_string(), step_args, step_delay_ms));
         }
 
         let mut combined = Vec::new();
+        let total_steps = normalized.len();
         if !parallel {
-            for (idx, tool, step_args) in normalized {
-                let res =
-                    Box::pin(dispatch_single_tool(&tool, &step_args, session, broker_state))
-                        .await?;
-                combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
-                combined.extend(res);
-            }
-            return Ok(combined);
-        }
-
-        // Parallel wave scheduling: fan out distinct named-tab and read-only lanes via JoinSet,
-        // flushing cleanly around sequential barriers (Display 0 mutations / exclusive / broker ops).
-        let mut wave: BTreeMap<BatchLane, Vec<(usize, String, Value)>> = BTreeMap::new();
-        for (idx, tool, step_args) in normalized {
-            if let Some(lane) = classify_parallel_batch_lane(idx, &tool, &step_args) {
-                wave.entry(lane).or_default().push((idx, tool, step_args));
-            } else {
-                if !wave.is_empty() {
-                    let pending = std::mem::take(&mut wave);
-                    for (done_idx, done_tool, blocks) in
-                        Box::pin(run_parallel_batch_wave(pending, session, broker_state)).await?
-                    {
-                        combined.push(text_block(format!(
-                            "--- step {} ({done_tool}) ---",
-                            done_idx + 1
-                        )));
-                        combined.extend(blocks);
+            // 2a. Sequential execution with optional per-step or inter-step `delay_ms`.
+            for (pos, (idx, tool, step_args, step_delay_ms)) in normalized.into_iter().enumerate() {
+                if is_delay_pseudo_step(&tool) {
+                    let ms = step_delay_ms.unwrap_or(0);
+                    if ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
                     }
+                    combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
+                    combined.push(text_block(format!("slept {ms}ms")));
+                    continue;
                 }
                 let res =
                     Box::pin(dispatch_single_tool(&tool, &step_args, session, broker_state))
                         .await?;
                 combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
                 combined.extend(res);
+
+                let post_wait_ms = match step_delay_ms {
+                    Some(ms) => ms,
+                    None if pos + 1 < total_steps => default_delay_ms,
+                    None => 0,
+                };
+                if post_wait_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(post_wait_ms)).await;
+                }
+            }
+        } else {
+            // 2b. Parallel wave scheduling: fan out distinct named-tab and read-only lanes via JoinSet,
+            // flushing cleanly around sequential barriers (Display 0 mutations / exclusive / broker / delay ops).
+            let mut wave: BTreeMap<BatchLane, Vec<BatchStepInput>> = BTreeMap::new();
+            for (idx, tool, step_args, step_delay_ms) in normalized {
+                if is_delay_pseudo_step(&tool) {
+                    if !wave.is_empty() {
+                        let pending = std::mem::take(&mut wave);
+                        for (done_idx, done_tool, blocks) in
+                            Box::pin(run_parallel_batch_wave(pending, session, broker_state))
+                                .await?
+                        {
+                            combined.push(text_block(format!(
+                                "--- step {} ({done_tool}) ---",
+                                done_idx + 1
+                            )));
+                            combined.extend(blocks);
+                        }
+                    }
+                    let ms = step_delay_ms.unwrap_or(0);
+                    if ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
+                    combined.push(text_block(format!("slept {ms}ms")));
+                    continue;
+                }
+
+                if let Some(lane) = classify_parallel_batch_lane(idx, &tool, &step_args) {
+                    wave.entry(lane)
+                        .or_default()
+                        .push((idx, tool, step_args, step_delay_ms));
+                } else {
+                    if !wave.is_empty() {
+                        let pending = std::mem::take(&mut wave);
+                        for (done_idx, done_tool, blocks) in
+                            Box::pin(run_parallel_batch_wave(pending, session, broker_state))
+                                .await?
+                        {
+                            combined.push(text_block(format!(
+                                "--- step {} ({done_tool}) ---",
+                                done_idx + 1
+                            )));
+                            combined.extend(blocks);
+                        }
+                    }
+                    let res = Box::pin(dispatch_single_tool(
+                        &tool,
+                        &step_args,
+                        session,
+                        broker_state,
+                    ))
+                    .await?;
+                    combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
+                    combined.extend(res);
+                    if let Some(ms) = step_delay_ms.filter(|&m| m > 0) {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                }
+            }
+            if !wave.is_empty() {
+                for (done_idx, done_tool, blocks) in
+                    Box::pin(run_parallel_batch_wave(wave, session, broker_state)).await?
+                {
+                    combined.push(text_block(format!(
+                        "--- step {} ({done_tool}) ---",
+                        done_idx + 1
+                    )));
+                    combined.extend(blocks);
+                }
             }
         }
-        if !wave.is_empty() {
-            for (done_idx, done_tool, blocks) in
-                Box::pin(run_parallel_batch_wave(wave, session, broker_state)).await?
+
+        // 3. Optional trailing snapshot (preserves all completed step results even if snapshot fails).
+        if return_snapshot_at_end {
+            let mut snap_args = serde_json::Map::new();
+            if let Some(serial) = snapshot_serial.or(inferred_serial) {
+                snap_args.insert("serial".to_string(), Value::String(serial));
+            }
+            if let Some(tab) = snapshot_tab {
+                snap_args.insert("tab".to_string(), Value::String(tab));
+            }
+            if snapshot_diff {
+                snap_args.insert("diff".to_string(), Value::Bool(true));
+            }
+            if let Some(max_chars) = snapshot_max_chars {
+                snap_args.insert("max_chars".to_string(), json!(max_chars));
+            }
+            let snap_args_val = Value::Object(snap_args);
+            combined.push(text_block("--- end snapshot (mobile_snapshot) ---"));
+            match Box::pin(dispatch_single_tool(
+                "mobile_snapshot",
+                &snap_args_val,
+                session,
+                broker_state,
+            ))
+            .await
             {
-                combined.push(text_block(format!(
-                    "--- step {} ({done_tool}) ---",
-                    done_idx + 1
-                )));
-                combined.extend(blocks);
+                Ok(snap_blocks) => combined.extend(snap_blocks),
+                Err(err) => combined.push(text_block(format!(
+                    "Warning: return_snapshot_at_end failed: {err}"
+                ))),
             }
         }
+
         return Ok(combined);
     }
 
@@ -2768,16 +3087,7 @@ async fn dispatch_single_tool_inner(
     broker_state: &Arc<Mutex<McpBrokerState>>,
 ) -> Result<Vec<Value>> {
     if name == "mobile_api_search" {
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let matched: Vec<Value> = tool_defs_for_caps(McpCapabilities::all())
-            .into_iter()
-            .filter(|t| query.is_empty() || t.to_string().to_ascii_lowercase().contains(&query))
-            .collect();
-        return Ok(vec![text_block(serde_json::to_string_pretty(&matched)?)]);
+        return search_api_catalog(args);
     }
 
     if name == "mobile_clearinghouse" {
@@ -2992,7 +3302,15 @@ async fn dispatch_device_tool(
     match name {
         "mobile_devices" => {
             let devs = sess.list_all_devices().await?;
-            Ok(vec![text_block(serde_json::to_string_pretty(&devs)?)])
+            if devs.is_empty() {
+                Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                    "devices": devs,
+                    "hint": empty_devices_hint(),
+                    "next_steps": empty_devices_hints(),
+                }))?)])
+            } else {
+                Ok(vec![text_block(serde_json::to_string_pretty(&devs)?)])
+            }
         }
         "mobile_connect" => {
             let addr = args
@@ -4439,20 +4757,38 @@ async fn dispatch_ios_control(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("missing required argument 'action'"))?;
     let udid = args.get("udid").and_then(Value::as_str);
-    let runner_addr = args
+    let explicit_runner_addr = args
         .get("runner_addr")
         .and_then(Value::as_str)
-        .unwrap_or("127.0.0.1:8468");
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let (read_only, max_snapshot_chars) = {
+    let (read_only, max_snapshot_chars, prefer_coredevice_native, effective_runner_addr) = {
         let sess = session.lock().await;
-        (sess.policy.read_only, sess.config.capture.max_snapshot_chars)
+        let addr = explicit_runner_addr
+            .or_else(|| sess.ios_runner_override())
+            .unwrap_or("127.0.0.1:8468")
+            .to_string();
+        (
+            sess.policy.read_only,
+            sess.config.capture.max_snapshot_chars,
+            sess.config.ios.prefer_coredevice_native,
+            addr,
+        )
     };
 
     match action {
         "devices" => {
             let devs = discover_ios_devices().await;
-            Ok(vec![text_block(serde_json::to_string_pretty(&devs)?)])
+            if devs.is_empty() {
+                Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                    "devices": devs,
+                    "hint": empty_devices_hint(),
+                    "next_steps": empty_devices_hints(),
+                }))?)])
+            } else {
+                Ok(vec![text_block(serde_json::to_string_pretty(&devs)?)])
+            }
         }
         "ddi_status" => {
             let report = inspect_ios_ddi_status();
@@ -4502,12 +4838,38 @@ async fn dispatch_ios_control(
             }))?)])
         }
         "runner_health" => {
-            let client = parse_ios_runner_client(runner_addr)?;
+            let client = {
+                let sess = session.lock().await;
+                sess.build_ios_runner_client_for_addr(&effective_runner_addr)?
+            };
             let health = client.health().await?;
-            Ok(vec![text_block(serde_json::to_string_pretty(&health)?)])
+            let (memory_constrained, memory_warning, negotiated, capability_summary) =
+                summarize_ios_runner_health(&health, prefer_coredevice_native);
+            let mut val = serde_json::to_value(&health)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "memory_constrained".to_string(),
+                    Value::Bool(memory_constrained),
+                );
+                if let Some(warn) = memory_warning {
+                    obj.insert("memory_warning".to_string(), Value::String(warn));
+                }
+                obj.insert(
+                    "capability_summary".to_string(),
+                    Value::String(capability_summary),
+                );
+                obj.insert(
+                    "negotiated_capabilities".to_string(),
+                    serde_json::to_value(&negotiated)?,
+                );
+            }
+            Ok(vec![text_block(serde_json::to_string_pretty(&val)?)])
         }
         "runner_snap" => {
-            let client = parse_ios_runner_client(runner_addr)?;
+            let client = {
+                let sess = session.lock().await;
+                sess.build_ios_runner_client_for_addr(&effective_runner_addr)?
+            };
             let scale = args
                 .get("scale_factor")
                 .and_then(Value::as_f64)
@@ -6088,5 +6450,453 @@ mod tests {
         mock_adb.abort();
         handle.shutdown().await.expect("shutdown temp broker");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_initialize_instructions_and_tool_annotations_cover_all_tools() {
+        let sess = Arc::new(Mutex::new(
+            MobileSession::new(MobileConfig::default(), None).unwrap(),
+        ));
+
+        // 1. Verify MCP `initialize` emits concise server `instructions`.
+        let init = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":401,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("init reply")
+        .result
+        .expect("init result");
+        let instructions = init["instructions"]
+            .as_str()
+            .expect("initialize must include server instructions");
+        assert!(instructions.contains("mobile_devices"));
+        assert!(instructions.contains("mobile_snapshot"));
+        assert!(instructions.contains("mobile_run_batch"));
+        assert!(instructions.contains("delay_ms"));
+        assert!(instructions.contains("return_snapshot_at_end"));
+        assert!(instructions.contains("--ios-runner"));
+        assert!(instructions.contains("PAPZ_USBMUXD_ADDR"));
+
+        // 2. Verify EVERY tool in both `all` standard mode and `code` mode emits MCP 2025-03-26 annotations.
+        for (mode, caps, expected_count) in [
+            (McpMode::Standard, McpCapabilities::all(), 47usize),
+            (McpMode::Code, McpCapabilities::default(), 2usize),
+        ] {
+            let list = handle_raw_frame(
+                r#"{"jsonrpc":"2.0","id":402,"method":"tools/list"}"#,
+                &sess,
+                mode,
+                caps,
+            )
+            .await
+            .expect("tools/list reply")
+            .result
+            .expect("tools/list result");
+            let tools = list["tools"].as_array().expect("tools array");
+            assert_eq!(tools.len(), expected_count);
+            for tool in tools {
+                let name = tool["name"].as_str().expect("tool name");
+                let ann = tool
+                    .get("annotations")
+                    .and_then(Value::as_object)
+                    .unwrap_or_else(|| panic!("tool {name} missing annotations"));
+                for key in [
+                    "readOnlyHint",
+                    "destructiveHint",
+                    "idempotentHint",
+                    "openWorldHint",
+                ] {
+                    assert!(
+                        ann.get(key).and_then(Value::as_bool).is_some(),
+                        "tool {name} missing boolean annotation {key}"
+                    );
+                }
+            }
+        }
+
+        // Spot-check specific annotations for read-only vs mutating/destructive tools.
+        let code_list = list_tools(McpMode::Code, McpCapabilities::default());
+        let search_tool = code_list
+            .iter()
+            .find(|t| t["name"] == "mobile_api_search")
+            .unwrap();
+        assert_eq!(search_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(search_tool["annotations"]["destructiveHint"], false);
+        assert_eq!(search_tool["annotations"]["idempotentHint"], true);
+
+        let batch_tool = code_list
+            .iter()
+            .find(|t| t["name"] == "mobile_run_batch")
+            .unwrap();
+        assert_eq!(batch_tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(batch_tool["annotations"]["destructiveHint"], true);
+
+        let core_list = list_tools(McpMode::Standard, McpCapabilities::default());
+        let snap_tool = core_list
+            .iter()
+            .find(|t| t["name"] == "mobile_snapshot")
+            .unwrap();
+        assert_eq!(snap_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(snap_tool["annotations"]["destructiveHint"], false);
+
+        let stop_tool = core_list
+            .iter()
+            .find(|t| t["name"] == "mobile_stop")
+            .unwrap();
+        assert_eq!(stop_tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(stop_tool["annotations"]["destructiveHint"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_api_search_exposes_mobile_run_batch_delay_and_snapshot_options() {
+        let sess = Arc::new(Mutex::new(
+            MobileSession::new(MobileConfig::default(), None).unwrap(),
+        ));
+        let reply = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":403,"method":"tools/call","params":{"name":"mobile_api_search","arguments":{"query":"return_snapshot_at_end"}}}"#,
+            &sess,
+            McpMode::Code,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("api search reply")
+        .result
+        .expect("api search result");
+        assert_eq!(reply["isError"], false);
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("mobile_run_batch"));
+        assert!(text.contains("delay_ms"));
+        assert!(text.contains("return_snapshot_at_end"));
+    }
+
+    #[tokio::test]
+    async fn mcp_empty_devices_returns_actionable_hints() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Start a mock ADB server returning 0 devices so list_all_devices succeeds with an empty list.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock empty adb");
+        let adb_addr = listener.local_addr().unwrap();
+        let mock_adb = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if sock.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = usize::from_str_radix(
+                        std::str::from_utf8(&len_buf).unwrap_or("0"),
+                        16,
+                    )
+                    .unwrap_or(0);
+                    let mut cmd = vec![0u8; len];
+                    if sock.read_exact(&mut cmd).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.write_all(b"OKAY0000").await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let mut cfg = MobileConfig::default();
+        cfg.adb.host = adb_addr.ip().to_string();
+        cfg.adb.port = adb_addr.port();
+        cfg.clearinghouse.enabled = false;
+        let sess = Arc::new(Mutex::new(MobileSession::new(cfg, None).unwrap()));
+
+        let reply = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":404,"method":"tools/call","params":{"name":"mobile_devices","arguments":{}}}"#,
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("mobile_devices reply")
+        .result
+        .expect("mobile_devices result");
+        assert_eq!(reply["isError"], false);
+        let parsed: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        // If no physical iOS device or macOS simulator is attached on this test host, hints MUST be emitted.
+        if parsed.is_object() {
+            assert_eq!(parsed["devices"].as_array().unwrap().len(), 0);
+            let hint = parsed["hint"].as_str().expect("empty devices hint");
+            assert!(hint.contains("USB Debugging"));
+            assert!(hint.contains("PAPZ_USBMUXD_ADDR=127.0.0.1:27015"));
+            assert!(hint.contains("--ios-runner"));
+            assert!(hint.contains("xcrun simctl boot"));
+            assert_eq!(parsed["next_steps"].as_array().unwrap().len(), 4);
+        }
+
+        mock_adb.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_run_batch_delay_ms_and_return_snapshot_at_end_on_mock_ios_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ios runner for batch test");
+        let addr = listener.local_addr().unwrap();
+        let tap_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tap_count_srv = Arc::clone(&tap_count);
+        let typed_text = Arc::new(std::sync::Mutex::new(String::new()));
+        let typed_text_srv = Arc::clone(&typed_text);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let tap_c = Arc::clone(&tap_count_srv);
+                let typed = Arc::clone(&typed_text_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let first_line = header_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let target = parts.next().unwrap_or("/").to_string();
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + 4 + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_bytes =
+                        &buf[header_end + 4..buf.len().min(header_end + 4 + content_len)];
+                    let body_str = String::from_utf8_lossy(body_bytes);
+                    let path = target.split('?').next().unwrap_or(&target);
+
+                    let resp_body = match (method.as_str(), path) {
+                        ("GET", "/health") => json!({
+                            "ok": true,
+                            "service": "papz-ios-runner",
+                            "version": "0.2.0",
+                            "bundle_id": "com.apple.mobilesafari",
+                            "os_version": "17.7.11",
+                            "device_model": "iPad7,5",
+                            "screen_width": 768,
+                            "screen_height": 1024,
+                            "scale_factor": 2.0
+                        })
+                        .to_string(),
+                        ("GET", "/snapshot") => {
+                            let taps = tap_c.load(std::sync::atomic::Ordering::SeqCst);
+                            let cur_text = typed.lock().unwrap().clone();
+                            json!({
+                                "bundle_id": "com.apple.mobilesafari",
+                                "screen_width": 768,
+                                "screen_height": 1024,
+                                "scale_factor": 2.0,
+                                "root": {
+                                    "element_type": "XCUIElementTypeApplication",
+                                    "frame": { "x": 0, "y": 0, "width": 768, "height": 1024 },
+                                    "children": [
+                                        {
+                                            "element_type": "XCUIElementTypeButton",
+                                            "identifier": "go_btn",
+                                            "label": format!("Go (taps={taps})"),
+                                            "enabled": true,
+                                            "hittable": true,
+                                            "frame": { "x": 20, "y": 40, "width": 100, "height": 44 },
+                                            "children": []
+                                        },
+                                        {
+                                            "element_type": "XCUIElementTypeTextField",
+                                            "identifier": "search_box",
+                                            "label": if cur_text.is_empty() { "Search".to_string() } else { cur_text },
+                                            "enabled": true,
+                                            "hittable": true,
+                                            "frame": { "x": 20, "y": 100, "width": 300, "height": 44 },
+                                            "children": []
+                                        }
+                                    ]
+                                }
+                            })
+                            .to_string()
+                        }
+                        ("POST", "/tap") => {
+                            tap_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            r#"{"ok":true}"#.to_string()
+                        }
+                        ("POST", "/type") => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&body_str) {
+                                if let Some(t) = v.get("text").and_then(Value::as_str) {
+                                    *typed.lock().unwrap() = t.to_string();
+                                }
+                            }
+                            r#"{"ok":true}"#.to_string()
+                        }
+                        _ => r#"{"ok":true}"#.to_string(),
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let mut cfg = MobileConfig::default();
+        cfg.ios.runner_addr = Some(addr.to_string());
+        cfg.clearinghouse.enabled = false;
+        let mut raw_sess = MobileSession::new(cfg, None).expect("session");
+        raw_sess.set_broker_managed(true);
+        let sess = Arc::new(Mutex::new(raw_sess));
+
+        let batch_req = json!({
+            "jsonrpc": "2.0",
+            "id": 405,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_run_batch",
+                "arguments": {
+                    "delay_ms": 15,
+                    "return_snapshot_at_end": true,
+                    "steps": [
+                        { "tool": "mobile_snapshot", "args": {} },
+                        { "tool": "mobile_tap", "args": { "ref": "e1" }, "delay_ms": 20 },
+                        { "tool": "delay", "delay_ms": 15 },
+                        { "tool": "mobile_type", "args": { "ref": "e2", "text": "hello ios batch" } }
+                    ]
+                }
+            }
+        });
+
+        let t0 = std::time::Instant::now();
+        let reply = handle_raw_frame(
+            &batch_req.to_string(),
+            &sess,
+            McpMode::Code,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("batch reply")
+        .result
+        .expect("batch result");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(reply["isError"], false, "batch failed: {reply}");
+        assert!(
+            elapsed >= Duration::from_millis(30),
+            "expected batch delays to elapse >= 30ms, got {elapsed:?}"
+        );
+
+        let all_text: String = reply["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("--- step 1 (mobile_snapshot) ---"));
+        assert!(all_text.contains("--- step 2 (mobile_tap) ---"));
+        assert!(all_text.contains("--- step 3 (delay) ---"));
+        assert!(all_text.contains("slept 15ms"));
+        assert!(all_text.contains("--- step 4 (mobile_type) ---"));
+        assert!(all_text.contains("--- end snapshot (mobile_snapshot) ---"));
+        // Step 2 taps e1 (1) and step 4 taps e2 to focus before typing (2).
+        assert!(
+            all_text.contains("Go (taps=2)"),
+            "expected end snapshot to reflect 2 taps, got:\n{all_text}"
+        );
+        assert!(all_text.contains("hello ios batch"));
+
+        // Excessive delay_ms (> 30000ms) must be rejected upfront.
+        let bad_delay = json!({
+            "jsonrpc": "2.0",
+            "id": 406,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_run_batch",
+                "arguments": {
+                    "delay_ms": 60000,
+                    "steps": [{ "tool": "delay", "delay_ms": 10 }]
+                }
+            }
+        });
+        let bad_reply = handle_raw_frame(
+            &bad_delay.to_string(),
+            &sess,
+            McpMode::Code,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("bad delay reply")
+        .result
+        .expect("bad delay result");
+        assert_eq!(bad_reply["isError"], true);
+
+        server.abort();
+
+        // When return_snapshot_at_end fails (runner stopped), completed step outputs must be preserved.
+        let partial_req = json!({
+            "jsonrpc": "2.0",
+            "id": 407,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_run_batch",
+                "arguments": {
+                    "return_snapshot_at_end": true,
+                    "steps": [{ "tool": "delay", "delay_ms": 5 }]
+                }
+            }
+        });
+        let partial_reply = handle_raw_frame(
+            &partial_req.to_string(),
+            &sess,
+            McpMode::Code,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("partial reply")
+        .result
+        .expect("partial result");
+        assert_eq!(partial_reply["isError"], false);
+        let partial_text: String = partial_reply["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(partial_text.contains("slept 5ms"));
+        assert!(partial_text.contains("Warning: return_snapshot_at_end failed:"));
     }
 }

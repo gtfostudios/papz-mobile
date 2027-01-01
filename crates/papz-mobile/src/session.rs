@@ -25,11 +25,13 @@ use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
 };
 use papz_mobile_ios::{
-    detect_ddi_train, discover_ios_devices, inspect_local_ddi_cache, negotiate_ios_capabilities,
-    scale_rect_pt_to_px, simctl as ios_simctl, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain,
-    IosCapabilities, IosDevice, IosDeviceDetails, IosSimulator, LockdownClient,
-    PapzIosRunnerClient, DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD,
-    DEFAULT_RUNNER_PORT, PAPZ_IOS_DDI_DIR_ENV,
+    detect_ddi_train, discover_ios_devices, inspect_local_ddi_cache, is_memory_constrained_product,
+    negotiate_ios_capabilities, product_type_default_scale, scale_rect_pt_to_px,
+    simctl as ios_simctl, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain, IosCapabilities,
+    IosDevice, IosDeviceDetails, IosDisplayBackend, IosInputBackend, IosSimulator,
+    IosVoiceSttBackend, LockdownClient, PapzIosRunnerClient, RunnerHealth, UsbmuxEndpoint,
+    DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT,
+    PAPZ_IOS_DDI_DIR_ENV, USBMUXD_ADDR_ENV,
 };
 use papz_mobile_media::watch::{
     default_takeover_state_path, read_takeover_state, request_takeover_file, resolve_takeover_file,
@@ -538,7 +540,9 @@ impl MobileSession {
                 if !ios_infos.is_empty() {
                     Ok(ios_infos)
                 } else {
-                    Err(adb_err).context("failed to query ADB device list")
+                    Err(adb_err).with_context(|| {
+                        format!("failed to query ADB device list; {}", empty_devices_hint())
+                    })
                 }
             }
         }
@@ -636,7 +640,8 @@ impl MobileSession {
                 .collect();
             match online.len() {
                 0 => bail!(
-                    "no online Android or iOS devices connected (connect USB, run `papz-mobile connect <lan-ip>:<port>`, or pass `--ios-runner <host:port>`)"
+                    "no online Android or iOS devices connected. {}",
+                    empty_devices_hint()
                 ),
                 1 => online.into_iter().next().expect("checked len == 1"),
                 n => {
@@ -669,6 +674,273 @@ impl MobileSession {
         };
 
         Ok((chosen, ios_dev))
+    }
+
+    pub fn build_ios_runner_client_for_addr(&self, addr: &str) -> Result<PapzIosRunnerClient> {
+        Ok(self.build_direct_ios_device("ios-runner", addr)?.runner_client())
+    }
+
+    /// Runs the 4-layer iOS health diagnostic used by `papz-mobile doctor`:
+    /// 1. `usbmuxd` endpoint reachability (`[ios].usbmuxd_addr` / `PAPZ_USBMUXD_ADDR` / `USBMUXD_SOCKET_ADDRESS`)
+    /// 2. Paired/connected physical USB iOS devices & macOS Simulators
+    /// 3. Runner transport & port-forward resolution (`--ios-runner` / `[ios].runner_addr` / `[ios].runner_url`)
+    /// 4. Live `PapzIosRunner` `/health` probe (OS version, product type, scale, memory warning, capabilities)
+    pub fn diagnose_ios<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IosDoctorReport> + Send + 'a>> {
+        Box::pin(async move {
+            let mut next_steps: Vec<String> = Vec::new();
+
+            // 1. Layer 1: `usbmuxd` reachability.
+            let (usbmux_ep, usbmux_label, usbmux_source) =
+                resolve_usbmuxd_endpoint(self.config.ios.usbmuxd_addr.as_deref());
+            let usbmux_client = ios_usbmux::UsbmuxClient::with_endpoint(usbmux_ep.clone())
+                .with_timeout(Duration::from_millis(600));
+            let (usbmux_reachable, usbmux_err, usb_devices_raw) =
+                match usbmux_client.list_usb_devices().await {
+                    Ok(devs) => (true, None, devs),
+                    Err(e) => (false, Some(e.to_string()), Vec::new()),
+                };
+            let usbmux_hint = if usbmux_reachable {
+                None
+            } else {
+                let h = "Start usbmuxd on Linux, or set PAPZ_USBMUXD_ADDR=127.0.0.1:27015 (or USBMUXD_SOCKET_ADDRESS) for Windows/WSL2 iTunes/Apple Devices".to_string();
+                next_steps.push(h.clone());
+                Some(h)
+            };
+
+            // 2. Layer 2: Paired/connected physical iOS devices & macOS simulators.
+            let mut physical_devices = Vec::with_capacity(usb_devices_raw.len());
+            let mut paired_usb_count = 0usize;
+            for dev in &usb_devices_raw {
+                let paired = usbmux_client.read_pair_record(&dev.serial).await.is_ok();
+                if paired {
+                    paired_usb_count += 1;
+                }
+                physical_devices.push(IosDoctorUsbDevice {
+                    device_id: dev.device_id,
+                    udid: dev.serial.clone(),
+                    connection_type: dev.connection_type.clone(),
+                    paired,
+                });
+            }
+
+            let sims_raw = ios_simctl::list_simulators().await.unwrap_or_default();
+            let booted_simulator_count = sims_raw.iter().filter(|s| s.is_booted()).count();
+            let first_booted_sim_udid = sims_raw
+                .iter()
+                .find(|s| s.is_booted())
+                .map(|s| s.udid.clone());
+            let simulators: Vec<IosDoctorSimulator> = sims_raw
+                .into_iter()
+                .map(|s| IosDoctorSimulator {
+                    runtime: s.runtime_version(),
+                    udid: s.udid,
+                    name: s.name,
+                    state: s.state,
+                })
+                .collect();
+
+            let devices_hint = if physical_devices.is_empty() && simulators.is_empty() {
+                let h = "No physical USB iOS devices or macOS Simulators found (trust computer on device, or boot a simulator with `xcrun simctl boot <udid>`)".to_string();
+                if self.ios_runner_override.is_none() {
+                    next_steps.push(h.clone());
+                }
+                Some(h)
+            } else if !physical_devices.is_empty() && paired_usb_count < physical_devices.len() {
+                let h = "Unlock the USB-connected iOS device and tap 'Trust This Computer' (enable Developer Mode + UI Automation in Settings)".to_string();
+                next_steps.push(h.clone());
+                Some(h)
+            } else {
+                None
+            };
+
+            // 3. Layer 3: Runner transport / port-forward resolution.
+            let runner_port = self.config.ios.runner_port;
+            let configured_runner = self.ios_runner_override.clone();
+            let (transport_kind, selected_target, transport_hint, runner_client_res) =
+                if let Some(addr) = configured_runner.as_deref() {
+                    let kind = if addr.trim().starts_with("usb:") {
+                        "usbmux_forward"
+                    } else {
+                        "direct_tcp"
+                    };
+                    let hint = format!(
+                        "Using configured runner '{addr}' (--ios-runner / [ios].runner_addr / [ios].runner_url)"
+                    );
+                    let client_res = self.build_ios_runner_client_for_addr(addr);
+                    (kind, Some(addr.to_string()), hint, Some(client_res))
+                } else if let Some(first_usb) = physical_devices.first() {
+                    let target = format!("usb:{}:{runner_port}", first_usb.device_id);
+                    let hint = format!(
+                        "Forwarding over usbmuxd via '{target}' (or pass `--ios-runner <host:port>` / set `[ios].runner_url`)"
+                    );
+                    let client = PapzIosRunnerClient::new_usb(first_usb.device_id, runner_port);
+                    ("usbmux_forward", Some(target), hint, Some(Ok(client)))
+                } else if let Some(sim_udid) = first_booted_sim_udid {
+                    let target = format!("127.0.0.1:{runner_port}");
+                    let hint = format!(
+                        "Probing booted simulator {sim_udid} on loopback '{target}' (override with `--ios-runner <host:port>` or `[ios].runner_url`)"
+                    );
+                    let client = PapzIosRunnerClient::new_local(runner_port);
+                    ("simulator_loopback", Some(target), hint, Some(Ok(client)))
+                } else {
+                    let hint = format!(
+                        "No active iOS runner target; pass `--ios-runner 127.0.0.1:{runner_port}` (or set `[ios].runner_addr` / `[ios].runner_url`) or connect a USB device / booted simulator"
+                    );
+                    ("unconfigured", None, hint, None)
+                };
+
+            // 4. Layer 4: Live `PapzIosRunner` `/health` probe.
+            let layer4_runner_health = match runner_client_res {
+                None => IosRunnerHealthLayer {
+                    probed: false,
+                    target: None,
+                    reachable: false,
+                    ok: false,
+                    service: None,
+                    version: None,
+                    bundle_id: None,
+                    os_version: None,
+                    product_type: None,
+                    scale_factor: None,
+                    screen_width: None,
+                    screen_height: None,
+                    memory_constrained: false,
+                    memory_warning: None,
+                    capabilities: None,
+                    capability_summary: None,
+                    runner_capabilities: Vec::new(),
+                    error: None,
+                    hint: Some(format!(
+                        "Pass `--ios-runner 127.0.0.1:{runner_port}` or start PapzIosRunner on a connected device/simulator to probe /health"
+                    )),
+                },
+                Some(Err(cfg_err)) => {
+                    let err_str = cfg_err.to_string();
+                    let h = format!(
+                        "Fix --ios-runner / [ios].runner_url format (expected host:port or usb:<device_id>[:<port>]): {err_str}"
+                    );
+                    next_steps.push(h.clone());
+                    IosRunnerHealthLayer {
+                        probed: false,
+                        target: selected_target.clone(),
+                        reachable: false,
+                        ok: false,
+                        service: None,
+                        version: None,
+                        bundle_id: None,
+                        os_version: None,
+                        product_type: None,
+                        scale_factor: None,
+                        screen_width: None,
+                        screen_height: None,
+                        memory_constrained: false,
+                        memory_warning: None,
+                        capabilities: None,
+                        capability_summary: None,
+                        runner_capabilities: Vec::new(),
+                        error: Some(err_str),
+                        hint: Some(h),
+                    }
+                }
+                Some(Ok(client)) => match client
+                    .with_timeout(Duration::from_millis(900))
+                    .health()
+                    .await
+                {
+                    Ok(health) => {
+                        let (
+                            memory_constrained,
+                            memory_warning,
+                            caps,
+                            capability_summary,
+                        ) = summarize_ios_runner_health(
+                            &health,
+                            self.config.ios.prefer_coredevice_native,
+                        );
+                        IosRunnerHealthLayer {
+                            probed: true,
+                            target: selected_target.clone(),
+                            reachable: true,
+                            ok: health.ok,
+                            service: (!health.service.is_empty()).then_some(health.service),
+                            version: (!health.version.is_empty()).then_some(health.version),
+                            bundle_id: health.bundle_id,
+                            os_version: health.os_version,
+                            product_type: health.device_model,
+                            scale_factor: Some(caps.scale_factor),
+                            screen_width: health.screen_width,
+                            screen_height: health.screen_height,
+                            memory_constrained,
+                            memory_warning,
+                            capabilities: Some(caps),
+                            capability_summary: Some(capability_summary),
+                            runner_capabilities: health.capabilities,
+                            error: None,
+                            hint: None,
+                        }
+                    }
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        let h = format!(
+                            "PapzIosRunner /health unreachable at {}: start PapzIosRunner XCTest on device/simulator, verify port forward / --ios-runner, and enable Settings -> Developer -> Enable UI Automation",
+                            selected_target.as_deref().unwrap_or("target")
+                        );
+                        next_steps.push(h.clone());
+                        IosRunnerHealthLayer {
+                            probed: true,
+                            target: selected_target.clone(),
+                            reachable: false,
+                            ok: false,
+                            service: None,
+                            version: None,
+                            bundle_id: None,
+                            os_version: None,
+                            product_type: None,
+                            scale_factor: None,
+                            screen_width: None,
+                            screen_height: None,
+                            memory_constrained: false,
+                            memory_warning: None,
+                            capabilities: None,
+                            capability_summary: None,
+                            runner_capabilities: Vec::new(),
+                            error: Some(err_str),
+                            hint: Some(h),
+                        }
+                    }
+                },
+            };
+
+            IosDoctorReport {
+                layer1_usbmuxd: IosUsbmuxdLayer {
+                    endpoint: usbmux_label,
+                    source: usbmux_source.to_string(),
+                    reachable: usbmux_reachable,
+                    error: usbmux_err,
+                    hint: usbmux_hint,
+                },
+                layer2_devices: IosDevicesLayer {
+                    physical_usb_count: physical_devices.len(),
+                    paired_usb_count,
+                    simulator_count: simulators.len(),
+                    booted_simulator_count,
+                    physical_devices,
+                    simulators,
+                    hint: devices_hint,
+                },
+                layer3_runner_transport: IosRunnerTransportLayer {
+                    configured_runner,
+                    runner_port,
+                    selected_target,
+                    transport_kind,
+                    hint: transport_hint,
+                },
+                layer4_runner_health,
+                next_steps,
+            }
+        })
     }
 
     fn build_direct_ios_device(&self, id: &str, addr: &str) -> Result<IosDevice> {
@@ -5299,6 +5571,255 @@ pub struct IosDdiTrainRef {
     pub supports_pasteboard_pull: bool,
 }
 
+/// Actionable next-step hints surfaced whenever Android + iOS device discovery returns zero targets.
+#[must_use]
+pub fn empty_devices_hints() -> Vec<&'static str> {
+    vec![
+        "Android USB/Wireless: enable USB Debugging (approve RSA prompt) or run `papz-mobile connect <lan-ip>:<port>`",
+        "iOS physical USB (Windows/WSL2): set `PAPZ_USBMUXD_ADDR=127.0.0.1:27015` (or `USBMUXD_SOCKET_ADDRESS`) for Windows iTunes/Apple Devices, or start `usbmuxd` on Linux",
+        "iOS direct runner: pass `--ios-runner <host:port>` (or configure `[ios].runner_addr` / `[ios].runner_url`) to connect directly to `PapzIosRunner`",
+        "macOS Simulator: boot a simulator with `xcrun simctl boot <udid>` or `papz-mobile ios sim-boot <udid>`",
+    ]
+}
+
+/// Single concise string summarizing next-step hints when no Android or iOS devices are found.
+#[must_use]
+pub fn empty_devices_hint() -> String {
+    format!("Next steps: {}", empty_devices_hints().join(" | "))
+}
+
+/// Standard `libusbmuxd` / `pymobiledevice3` / `go-ios` socket address environment variable.
+pub const USBMUXD_SOCKET_ADDRESS_ENV: &str = "USBMUXD_SOCKET_ADDRESS";
+
+fn parse_usbmuxd_spec(raw: &str) -> UsbmuxEndpoint {
+    let trimmed = raw.trim();
+    if let Some(p) = trimmed.strip_prefix("unix://") {
+        UsbmuxEndpoint::Unix(PathBuf::from(p))
+    } else if let Some(p) = trimmed
+        .strip_prefix("UNIX:")
+        .or_else(|| trimmed.strip_prefix("unix:"))
+    {
+        UsbmuxEndpoint::Unix(PathBuf::from(p.trim()))
+    } else if let Some(addr) = trimmed
+        .strip_prefix("TCP:")
+        .or_else(|| trimmed.strip_prefix("tcp:"))
+    {
+        UsbmuxEndpoint::Tcp(addr.trim().to_string())
+    } else if trimmed.starts_with('/') {
+        UsbmuxEndpoint::Unix(PathBuf::from(trimmed))
+    } else {
+        UsbmuxEndpoint::Tcp(trimmed.to_string())
+    }
+}
+
+/// Resolves the effective `usbmuxd` endpoint with precedence:
+/// `[ios].usbmuxd_addr` config > `PAPZ_USBMUXD_ADDR` > `USBMUXD_SOCKET_ADDRESS` > `Auto`.
+///
+/// Returns `(endpoint, human_label, source_name)`.
+#[must_use]
+pub fn resolve_usbmuxd_endpoint(config_addr: Option<&str>) -> (UsbmuxEndpoint, String, &'static str) {
+    let (ep, source) = if let Some(addr) = config_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        (parse_usbmuxd_spec(addr), "config")
+    } else if let Ok(raw) = std::env::var(USBMUXD_ADDR_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            (parse_usbmuxd_spec(trimmed), USBMUXD_ADDR_ENV)
+        } else {
+            resolve_usbmuxd_from_socket_env()
+        }
+    } else {
+        resolve_usbmuxd_from_socket_env()
+    };
+
+    let label = match &ep {
+        UsbmuxEndpoint::Auto => "auto (/var/run/usbmuxd | 127.0.0.1:27015)".to_string(),
+        UsbmuxEndpoint::Unix(p) => p.display().to_string(),
+        UsbmuxEndpoint::Tcp(addr) => addr.clone(),
+    };
+    (ep, label, source)
+}
+
+fn resolve_usbmuxd_from_socket_env() -> (UsbmuxEndpoint, &'static str) {
+    if let Ok(raw) = std::env::var(USBMUXD_SOCKET_ADDRESS_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return (parse_usbmuxd_spec(trimmed), USBMUXD_SOCKET_ADDRESS_ENV);
+        }
+    }
+    (UsbmuxEndpoint::Auto, "auto")
+}
+
+/// Layer 1 of `doctor` iOS diagnostics: `usbmuxd` socket/TCP reachability.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosUsbmuxdLayer {
+    pub endpoint: String,
+    pub source: String,
+    pub reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Physical USB iOS device entry reported in Layer 2 of `doctor`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosDoctorUsbDevice {
+    pub device_id: u32,
+    pub udid: String,
+    pub connection_type: String,
+    pub paired: bool,
+}
+
+/// macOS iOS Simulator entry reported in Layer 2 of `doctor`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosDoctorSimulator {
+    pub udid: String,
+    pub name: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+}
+
+/// Layer 2 of `doctor` iOS diagnostics: paired/connected physical devices & macOS simulators.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosDevicesLayer {
+    pub physical_usb_count: usize,
+    pub paired_usb_count: usize,
+    pub simulator_count: usize,
+    pub booted_simulator_count: usize,
+    pub physical_devices: Vec<IosDoctorUsbDevice>,
+    pub simulators: Vec<IosDoctorSimulator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Layer 3 of `doctor` iOS diagnostics: runner transport & port-forward resolution.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosRunnerTransportLayer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configured_runner: Option<String>,
+    pub runner_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_target: Option<String>,
+    pub transport_kind: &'static str,
+    pub hint: String,
+}
+
+/// Layer 4 of `doctor` iOS diagnostics: live `PapzIosRunner` `/health` probe & capability summary.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosRunnerHealthLayer {
+    pub probed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub reachable: bool,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_factor: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_height: Option<u32>,
+    pub memory_constrained: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<IosCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_summary: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runner_capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Complete 4-layer iOS diagnostic report for `papz-mobile doctor`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosDoctorReport {
+    pub layer1_usbmuxd: IosUsbmuxdLayer,
+    pub layer2_devices: IosDevicesLayer,
+    pub layer3_runner_transport: IosRunnerTransportLayer,
+    pub layer4_runner_health: IosRunnerHealthLayer,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+}
+
+/// Computes memory-constraint warning, negotiated [`IosCapabilities`], and concise summary
+/// from a live `PapzIosRunner` [`RunnerHealth`] response.
+#[must_use]
+pub fn summarize_ios_runner_health(
+    health: &RunnerHealth,
+    prefer_coredevice_native: bool,
+) -> (bool, Option<String>, IosCapabilities, String) {
+    let train = health
+        .os_version
+        .as_deref()
+        .map(detect_ddi_train)
+        .unwrap_or(DdiTrain::Unknown);
+    let product = health.device_model.as_deref();
+    let effective_scale = health
+        .scale_factor
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .or_else(|| product.map(product_type_default_scale));
+    let caps = negotiate_ios_capabilities(
+        train,
+        product,
+        effective_scale,
+        None,
+        prefer_coredevice_native,
+    );
+    let memory_constrained = caps.memory_constrained
+        || product.is_some_and(is_memory_constrained_product);
+    let memory_warning = if memory_constrained {
+        Some(format!(
+            "Memory-constrained iOS device ({}, <=2-3 GiB RAM): snapshot depth capped at {} and nodes capped at {} to avoid XCTest Jetsam stalls",
+            product.unwrap_or("unknown"),
+            caps.recommended_max_depth,
+            caps.recommended_max_nodes
+        ))
+    } else {
+        None
+    };
+
+    let train_label = match caps.ddi_train {
+        DdiTrain::Ios17To18 => "ios17_18",
+        DdiTrain::Ios26Plus => "ios26_plus",
+        DdiTrain::Unknown => "unknown",
+    };
+    let input_label = match caps.input_backend {
+        IosInputBackend::XctestRunner => "xctest",
+        IosInputBackend::CoreDeviceNativeHid => "coredevice_hid",
+    };
+    let display_label = match caps.display_backend {
+        IosDisplayBackend::XctestScreenshot => "xctest_png",
+        IosDisplayBackend::CoreDeviceDisplayService => "coredevice_display",
+    };
+    let stt_label = match caps.voice_stt_backend {
+        IosVoiceSttBackend::SfSpeechRecognizerOnDevice => "sfspeech",
+        IosVoiceSttBackend::SpeechAnalyzer => "speechanalyzer",
+    };
+    let mut summary = format!(
+        "train={train_label} input={input_label} display={display_label} stt={stt_label} scale={:.1}x max_depth={} max_nodes={}",
+        caps.scale_factor, caps.recommended_max_depth, caps.recommended_max_nodes
+    );
+    if !health.capabilities.is_empty() {
+        summary.push_str(&format!(" runner_caps={}", health.capabilities.join(",")));
+    }
+
+    (memory_constrained, memory_warning, caps, summary)
+}
+
 /// Structured report returned by `ios ddi-status` and `mobile_ios_control action=ddi_status`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct IosDdiStatusReport {
@@ -6635,5 +7156,119 @@ mod tests {
         assert!(seen.iter().any(|(req, _)| req == "POST /app/terminate"));
 
         server_task.abort();
+    }
+
+    #[test]
+    fn empty_devices_hint_covers_adb_usbmuxd_runner_and_simulator() {
+        let hint = empty_devices_hint();
+        assert!(hint.contains("USB Debugging"));
+        assert!(hint.contains("PAPZ_USBMUXD_ADDR=127.0.0.1:27015"));
+        assert!(hint.contains("USBMUXD_SOCKET_ADDRESS"));
+        assert!(hint.contains("--ios-runner"));
+        assert!(hint.contains("xcrun simctl boot"));
+    }
+
+    #[test]
+    fn resolve_usbmuxd_endpoint_parses_config_unix_and_tcp_specs() {
+        let (ep_tcp, label_tcp, src_tcp) = resolve_usbmuxd_endpoint(Some("127.0.0.1:27015"));
+        assert_eq!(ep_tcp, UsbmuxEndpoint::Tcp("127.0.0.1:27015".to_string()));
+        assert_eq!(label_tcp, "127.0.0.1:27015");
+        assert_eq!(src_tcp, "config");
+
+        let (ep_unix, label_unix, src_unix) =
+            resolve_usbmuxd_endpoint(Some("UNIX:/tmp/usbmuxd-test.sock"));
+        assert_eq!(
+            ep_unix,
+            UsbmuxEndpoint::Unix(PathBuf::from("/tmp/usbmuxd-test.sock"))
+        );
+        assert_eq!(label_unix, "/tmp/usbmuxd-test.sock");
+        assert_eq!(src_unix, "config");
+    }
+
+    #[tokio::test]
+    async fn diagnose_ios_reports_all_four_layers_and_ipad7_5_memory_warning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ios doctor runner");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "ok": true,
+                    "service": "papz-ios-runner",
+                    "version": "0.2.0",
+                    "bundle_id": "com.apple.mobilesafari",
+                    "os_version": "17.7.11",
+                    "device_model": "iPad7,5",
+                    "orientation": "portrait",
+                    "screen_width": 768,
+                    "screen_height": 1024,
+                    "scale_factor": 2.0,
+                    "capabilities": ["snapshot", "tap", "type", "screenshot"]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let mut cfg = MobileConfig::default();
+        cfg.ios.usbmuxd_addr = Some("127.0.0.1:1".to_string()); // closed port -> deterministic Layer 1 failure
+        cfg.ios.runner_addr = Some(addr.to_string());
+        let sess = MobileSession::new(cfg, None).expect("session");
+
+        let report = sess.diagnose_ios().await;
+        assert_eq!(report.layer1_usbmuxd.endpoint, "127.0.0.1:1");
+        assert_eq!(report.layer1_usbmuxd.source, "config");
+        assert!(!report.layer1_usbmuxd.reachable);
+        assert!(report.layer1_usbmuxd.hint.is_some());
+
+        assert_eq!(report.layer3_runner_transport.transport_kind, "direct_tcp");
+        assert_eq!(
+            report.layer3_runner_transport.selected_target.as_deref(),
+            Some(addr.to_string().as_str())
+        );
+
+        assert!(report.layer4_runner_health.probed);
+        assert!(report.layer4_runner_health.reachable);
+        assert!(report.layer4_runner_health.ok);
+        assert_eq!(
+            report.layer4_runner_health.os_version.as_deref(),
+            Some("17.7.11")
+        );
+        assert_eq!(
+            report.layer4_runner_health.product_type.as_deref(),
+            Some("iPad7,5")
+        );
+        assert_eq!(report.layer4_runner_health.scale_factor, Some(2.0));
+        assert!(report.layer4_runner_health.memory_constrained);
+        let warn = report
+            .layer4_runner_health
+            .memory_warning
+            .as_deref()
+            .expect("iPad7,5 memory warning");
+        assert!(warn.contains("iPad7,5"));
+        assert!(warn.contains("24"));
+        assert!(warn.contains("350"));
+        let summary = report
+            .layer4_runner_health
+            .capability_summary
+            .as_deref()
+            .expect("capability summary");
+        assert!(summary.contains("train=ios17_18"));
+        assert!(summary.contains("scale=2.0x"));
+        assert!(summary.contains("runner_caps=snapshot,tap,type,screenshot"));
+
+        server.abort();
     }
 }

@@ -686,6 +686,11 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 /// Formats a single `UiNode` as a compact single-line semantic entry for LLM consumption.
+///
+/// Only non-default element state flags (`checked`, `focused`, `selected`, `disabled`) are
+/// emitted in the compact text line so default states (`enabled=true`, `focused=false`,
+/// `selected=false`, `checked=false`) do not add prompt noise; full JSON `UiNode` fields
+/// remain intact for structured callers.
 #[must_use]
 pub fn format_node_line(node: &UiNode) -> String {
     let mut line = format!("[{}] {}", node.ref_id, node.role);
@@ -709,8 +714,8 @@ pub fn format_node_line(node: &UiNode) -> String {
     if node.scrollable {
         flags.push("scroll");
     }
-    if node.checkable {
-        flags.push(if node.checked { "checked" } else { "unchecked" });
+    if node.checked {
+        flags.push("checked");
     }
     if node.focused {
         flags.push("focused");
@@ -2347,5 +2352,46 @@ mod tests {
         assert!(legacy.test_tag.is_none());
         let rendered = format!("{legacy:?}");
         assert!(rendered.contains("Save"));
+    }
+
+    #[test]
+    fn format_node_line_emits_only_non_default_states() {
+        let default_checkbox = UiNode {
+            ref_id: "e1".to_string(),
+            role: "checkbox".to_string(),
+            label: "Auto-sync".to_string(),
+            content_desc: String::new(),
+            resource_id: "cb_sync".to_string(),
+            class_name: "android.widget.CheckBox".to_string(),
+            package: "com.example.app".to_string(),
+            bounds: Rect::new(10, 20, 110, 70),
+            depth: 2,
+            clickable: true,
+            editable: false,
+            scrollable: false,
+            checkable: true,
+            checked: false,
+            enabled: true,
+            focused: false,
+            selected: false,
+            password: false,
+        };
+        let default_line = format_node_line(&default_checkbox);
+        assert!(default_line.contains("[click]"));
+        assert!(!default_line.contains("unchecked"));
+        assert!(!default_line.contains("enabled"));
+        assert!(!default_line.contains("focused"));
+        assert!(!default_line.contains("selected"));
+        assert!(!default_line.contains("disabled"));
+
+        let active_checkbox = UiNode {
+            checked: true,
+            enabled: false,
+            focused: true,
+            selected: true,
+            ..default_checkbox
+        };
+        let active_line = format_node_line(&active_checkbox);
+        assert!(active_line.contains("[click,checked,focused,selected,disabled]"));
     }
 }

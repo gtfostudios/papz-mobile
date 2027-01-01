@@ -27,8 +27,8 @@ use papz_mobile_core::{
 };
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_ios::{
-    discover_ios_devices, simctl as ios_simctl, usbmux as ios_usbmux, DdiTrain, IosTarget,
-    IosVoiceSttRequest, IosVoiceTtsRequest, PrivacyAction, SimAppearance, UsbmuxEndpoint,
+    discover_ios_devices, simctl as ios_simctl, DdiTrain, IosTarget, IosVoiceSttRequest,
+    IosVoiceTtsRequest, PrivacyAction, SimAppearance,
 };
 use papz_mobile_media::{
     inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchHandle,
@@ -44,10 +44,10 @@ use papz_mobile_proto::{
 use papz_mobile_ui::{format_snapshot, UiSelector};
 use serde_json::json;
 use session::{
-    inspect_ios_ddi_status, inspect_ios_device_info, parse_ios_runner_client,
-    parse_virtual_display_spec, run_fleet_suites, save_output_bytes, AudioCaptureRequest,
-    AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions, MobileSession,
-    VoiceSpeakRequest,
+    empty_devices_hint, empty_devices_hints, inspect_ios_ddi_status, inspect_ios_device_info,
+    parse_ios_runner_client, parse_virtual_display_spec, run_fleet_suites, save_output_bytes,
+    AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions,
+    IosDoctorReport, MobileSession, VoiceSpeakRequest,
 };
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -1907,108 +1907,45 @@ async fn run_cli_command(
     match command {
         Commands::Doctor => {
             let ver = sess.adb.server_version().await.ok();
-            let usbmux_ep = match sess.config.ios.usbmuxd_addr.as_deref() {
-                Some(addr) if !addr.trim().is_empty() => {
-                    let trimmed = addr.trim();
-                    if let Some(p) = trimmed.strip_prefix("unix://") {
-                        UsbmuxEndpoint::Unix(PathBuf::from(p))
-                    } else if trimmed.starts_with('/') {
-                        UsbmuxEndpoint::Unix(PathBuf::from(trimmed))
-                    } else {
-                        UsbmuxEndpoint::Tcp(trimmed.to_string())
-                    }
-                }
-                _ => UsbmuxEndpoint::from_env(),
-            };
-            let usbmux_label = match &usbmux_ep {
-                UsbmuxEndpoint::Auto => "auto (/var/run/usbmuxd | 127.0.0.1:27015)".to_string(),
-                UsbmuxEndpoint::Unix(p) => p.display().to_string(),
-                UsbmuxEndpoint::Tcp(addr) => addr.clone(),
-            };
-            let usbmux_ok = ios_usbmux::UsbmuxClient::with_endpoint(usbmux_ep)
-                .with_timeout(std::time::Duration::from_millis(500))
-                .list_usb_devices()
-                .await
-                .is_ok();
+            let ios_report = sess.diagnose_ios().await;
             let devices = sess.list_all_devices().await.unwrap_or_default();
-            let online = devices
-                .iter()
-                .filter(|d| d.state == papz_mobile_core::DeviceState::Online)
-                .count();
             let cfg_src = config_source_path
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "defaults".to_string());
+            let adb_addr = sess.adb.addr();
             match mode {
                 OutputMode::Json => println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "adb_addr": sess.adb.addr(),
-                        "adb_protocol_version": ver,
-                        "ios_usbmuxd": usbmux_label,
-                        "ios_usbmuxd_reachable": usbmux_ok,
-                        "ios_runner_override": sess.ios_runner_override(),
-                        "config_source": cfg_src,
-                        "read_only": sess.policy.read_only,
-                        "devices_total": devices.len(),
-                        "devices_online": online,
-                        "devices": devices
-                    }))?
+                    serde_json::to_string_pretty(&build_doctor_json(
+                        &adb_addr,
+                        ver,
+                        &ios_report,
+                        &cfg_src,
+                        sess.policy.read_only,
+                        &devices,
+                    ))?
                 ),
-                OutputMode::Ai => {
-                    println!(
-                        "@papz-mobile cmd=doctor ver={} adb={} adb_proto={} usbmuxd={} ios_runner={} devices={} online={} ro={}",
-                        env!("CARGO_PKG_VERSION"),
-                        sess.adb.addr(),
-                        ver.map(|v| v.to_string()).unwrap_or_else(|| "down".to_string()),
-                        if usbmux_ok { "up" } else { "down" },
-                        sanitize_field(sess.ios_runner_override().unwrap_or("-")),
-                        devices.len(),
-                        online,
-                        sess.policy.read_only
-                    );
-                    println!("#devices[{}/{}]\tserial\tplatform\ttransport\tstate\tmodel", devices.len(), devices.len());
-                    for d in &devices {
-                        println!(
-                            "{}\t{}\t{}\t{}\t{}",
-                            sanitize_field(&d.serial),
-                            d.platform,
-                            d.transport,
-                            d.state,
-                            sanitize_field(d.model.as_deref().unwrap_or("-"))
-                        );
-                    }
-                }
-                OutputMode::Human => {
-                    println!("papz-mobile v{}", env!("CARGO_PKG_VERSION"));
-                    println!("  config:  {}", cfg_src);
-                    println!(
-                        "  adb:     {} (protocol: {})",
-                        sess.adb.addr(),
-                        ver.map(|v| v.to_string())
-                            .unwrap_or_else(|| "unreachable".to_string())
-                    );
-                    println!(
-                        "  usbmuxd: {} ({})",
-                        usbmux_label,
-                        if usbmux_ok { "reachable" } else { "unreachable" }
-                    );
-                    if let Some(runner) = sess.ios_runner_override() {
-                        println!("  ios_runner: {runner}");
-                    }
-                    println!("  policy:  read_only={}", sess.policy.read_only);
-                    println!("  devices: {} total ({} online)", devices.len(), online);
-                    for d in &devices {
-                        println!(
-                            "    - {} [{} / {} / {}] model={}",
-                            d.serial,
-                            d.platform,
-                            d.transport,
-                            d.state,
-                            d.model.as_deref().unwrap_or("-")
-                        );
-                    }
-                }
+                OutputMode::Ai => print!(
+                    "{}",
+                    format_doctor_ai(
+                        &adb_addr,
+                        ver,
+                        &ios_report,
+                        sess.policy.read_only,
+                        &devices,
+                    )
+                ),
+                OutputMode::Human => print!(
+                    "{}",
+                    format_doctor_human(
+                        &adb_addr,
+                        ver,
+                        &ios_report,
+                        &cfg_src,
+                        sess.policy.read_only,
+                        &devices,
+                    )
+                ),
             }
         }
         Commands::Devices => {
@@ -2022,7 +1959,20 @@ async fn run_cli_command(
                 .filter(|d| d.platform == Platform::Ios)
                 .count();
             match mode {
-                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&devices)?),
+                OutputMode::Json => {
+                    if devices.is_empty() {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "devices": devices,
+                                "hint": empty_devices_hint(),
+                                "next_steps": empty_devices_hints(),
+                            }))?
+                        );
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&devices)?);
+                    }
+                }
                 OutputMode::Ai => {
                     println!(
                         "@papz-mobile cmd=devices total={} android={} ios={} adb={}",
@@ -2046,10 +1996,16 @@ async fn run_cli_command(
                             sanitize_field(d.model.as_deref().unwrap_or("-"))
                         );
                     }
+                    if devices.is_empty() {
+                        println!("> hint={:?}", empty_devices_hint());
+                    }
                 }
                 OutputMode::Human => {
                     if devices.is_empty() {
                         println!("No connected Android or iOS devices.");
+                        for step in empty_devices_hints() {
+                            println!("  - {step}");
+                        }
                     } else {
                         for d in &devices {
                             println!(
@@ -7745,6 +7701,340 @@ fn sanitize_field(raw: &str) -> String {
         .to_string()
 }
 
+fn build_doctor_json(
+    adb_addr: &str,
+    adb_proto: Option<u32>,
+    ios: &IosDoctorReport,
+    cfg_src: &str,
+    read_only: bool,
+    devices: &[papz_mobile_core::DeviceInfo],
+) -> serde_json::Value {
+    let online = devices
+        .iter()
+        .filter(|d| d.state == DeviceState::Online)
+        .count();
+    let mut obj = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "adb_addr": adb_addr,
+        "adb_protocol_version": adb_proto,
+        "ios_usbmuxd": ios.layer1_usbmuxd.endpoint,
+        "ios_usbmuxd_reachable": ios.layer1_usbmuxd.reachable,
+        "ios_runner_override": ios.layer3_runner_transport.configured_runner,
+        "ios": ios,
+        "config_source": cfg_src,
+        "read_only": read_only,
+        "devices_total": devices.len(),
+        "devices_online": online,
+        "devices": devices
+    });
+    if devices.is_empty() {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("empty_devices_hint".to_string(), json!(empty_devices_hint()));
+            map.insert(
+                "empty_devices_next_steps".to_string(),
+                json!(empty_devices_hints()),
+            );
+        }
+    }
+    obj
+}
+
+fn format_doctor_ai(
+    adb_addr: &str,
+    adb_proto: Option<u32>,
+    ios: &IosDoctorReport,
+    read_only: bool,
+    devices: &[papz_mobile_core::DeviceInfo],
+) -> String {
+    use std::fmt::Write as _;
+
+    let online = devices
+        .iter()
+        .filter(|d| d.state == DeviceState::Online)
+        .count();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "@papz-mobile cmd=doctor ver={} adb={} adb_proto={} usbmuxd={} ios_runner={} ios_health={} devices={} online={} ro={}",
+        env!("CARGO_PKG_VERSION"),
+        adb_addr,
+        adb_proto
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "down".to_string()),
+        if ios.layer1_usbmuxd.reachable {
+            "up"
+        } else {
+            "down"
+        },
+        sanitize_field(
+            ios.layer3_runner_transport
+                .configured_runner
+                .as_deref()
+                .unwrap_or("-")
+        ),
+        if ios.layer4_runner_health.ok {
+            "ok"
+        } else if ios.layer4_runner_health.probed {
+            "down"
+        } else {
+            "skipped"
+        },
+        devices.len(),
+        online,
+        read_only
+    );
+    let _ = writeln!(
+        out,
+        "#devices[{}/{}]\tserial\tplatform\ttransport\tstate\tmodel",
+        devices.len(),
+        devices.len()
+    );
+    for d in devices {
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}",
+            sanitize_field(&d.serial),
+            d.platform,
+            d.transport,
+            d.state,
+            sanitize_field(d.model.as_deref().unwrap_or("-"))
+        );
+    }
+
+    let _ = writeln!(out, "#ios_doctor[4/4]\tlayer\tstatus\tdetail");
+    let _ = writeln!(
+        out,
+        "1_usbmuxd\t{}\tendpoint={} source={}",
+        if ios.layer1_usbmuxd.reachable {
+            "ok"
+        } else {
+            "down"
+        },
+        sanitize_field(&ios.layer1_usbmuxd.endpoint),
+        sanitize_field(&ios.layer1_usbmuxd.source)
+    );
+    let _ = writeln!(
+        out,
+        "2_devices\t{}\tusb={} paired={} sims={} booted={}",
+        if ios.layer2_devices.physical_usb_count > 0 || ios.layer2_devices.booted_simulator_count > 0
+        {
+            "ok"
+        } else {
+            "none"
+        },
+        ios.layer2_devices.physical_usb_count,
+        ios.layer2_devices.paired_usb_count,
+        ios.layer2_devices.simulator_count,
+        ios.layer2_devices.booted_simulator_count
+    );
+    let _ = writeln!(
+        out,
+        "3_transport\t{}\tkind={} target={}",
+        if ios.layer3_runner_transport.selected_target.is_some() {
+            "ok"
+        } else {
+            "unconfigured"
+        },
+        ios.layer3_runner_transport.transport_kind,
+        sanitize_field(
+            ios.layer3_runner_transport
+                .selected_target
+                .as_deref()
+                .unwrap_or("-")
+        )
+    );
+    let runner_detail = if ios.layer4_runner_health.reachable {
+        format!(
+            "os={} model={} scale={}x caps={}",
+            sanitize_field(
+                ios.layer4_runner_health
+                    .os_version
+                    .as_deref()
+                    .unwrap_or("-")
+            ),
+            sanitize_field(
+                ios.layer4_runner_health
+                    .product_type
+                    .as_deref()
+                    .unwrap_or("-")
+            ),
+            ios.layer4_runner_health
+                .scale_factor
+                .map(|s| format!("{s:.1}"))
+                .unwrap_or_else(|| "-".to_string()),
+            sanitize_field(
+                ios.layer4_runner_health
+                    .capability_summary
+                    .as_deref()
+                    .unwrap_or("-")
+            )
+        )
+    } else if let Some(err) = ios.layer4_runner_health.error.as_deref() {
+        format!("error={}", sanitize_field(err))
+    } else {
+        "no_target".to_string()
+    };
+    let _ = writeln!(
+        out,
+        "4_runner\t{}\t{}",
+        if ios.layer4_runner_health.ok {
+            "ok"
+        } else if ios.layer4_runner_health.probed {
+            "down"
+        } else {
+            "skipped"
+        },
+        runner_detail
+    );
+
+    if let Some(warn) = ios.layer4_runner_health.memory_warning.as_deref() {
+        let _ = writeln!(out, "> warning={:?}", warn);
+    }
+    if devices.is_empty() {
+        let _ = writeln!(out, "> hint={:?}", empty_devices_hint());
+    }
+    out
+}
+
+fn format_doctor_human(
+    adb_addr: &str,
+    adb_proto: Option<u32>,
+    ios: &IosDoctorReport,
+    cfg_src: &str,
+    read_only: bool,
+    devices: &[papz_mobile_core::DeviceInfo],
+) -> String {
+    use std::fmt::Write as _;
+
+    let online = devices
+        .iter()
+        .filter(|d| d.state == DeviceState::Online)
+        .count();
+    let mut out = String::new();
+    let _ = writeln!(out, "papz-mobile v{}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "  config:  {}", cfg_src);
+    let _ = writeln!(
+        out,
+        "  adb:     {} (protocol: {})",
+        adb_addr,
+        adb_proto
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unreachable".to_string())
+    );
+    let _ = writeln!(out, "  policy:  read_only={read_only}");
+    let _ = writeln!(out, "  devices: {} total ({} online)", devices.len(), online);
+    for d in devices {
+        let _ = writeln!(
+            out,
+            "    - {} [{} / {} / {}] model={}",
+            d.serial,
+            d.platform,
+            d.transport,
+            d.state,
+            d.model.as_deref().unwrap_or("-")
+        );
+    }
+    if devices.is_empty() {
+        let _ = writeln!(out, "  next steps (no devices detected):");
+        for step in empty_devices_hints() {
+            let _ = writeln!(out, "    - {step}");
+        }
+    }
+
+    let _ = writeln!(out, "  ios diagnostics:");
+    let _ = writeln!(
+        out,
+        "    [1/4] usbmuxd:   {} (source={}) -> {}",
+        ios.layer1_usbmuxd.endpoint,
+        ios.layer1_usbmuxd.source,
+        if ios.layer1_usbmuxd.reachable {
+            "reachable"
+        } else {
+            "unreachable"
+        }
+    );
+    if let Some(hint) = ios.layer1_usbmuxd.hint.as_deref() {
+        let _ = writeln!(out, "                     hint: {hint}");
+    }
+    let _ = writeln!(
+        out,
+        "    [2/4] devices:   {} physical USB ({} paired), {} simulator(s) ({} booted)",
+        ios.layer2_devices.physical_usb_count,
+        ios.layer2_devices.paired_usb_count,
+        ios.layer2_devices.simulator_count,
+        ios.layer2_devices.booted_simulator_count
+    );
+    if let Some(hint) = ios.layer2_devices.hint.as_deref() {
+        let _ = writeln!(out, "                     hint: {hint}");
+    }
+    let _ = writeln!(
+        out,
+        "    [3/4] transport: kind={} target={}",
+        ios.layer3_runner_transport.transport_kind,
+        ios.layer3_runner_transport
+            .selected_target
+            .as_deref()
+            .unwrap_or("-")
+    );
+    let _ = writeln!(
+        out,
+        "                     hint: {}",
+        ios.layer3_runner_transport.hint
+    );
+    if ios.layer4_runner_health.reachable {
+        let _ = writeln!(
+            out,
+            "    [4/4] runner:    {} target={} os={} model={} scale={:.1}x",
+            if ios.layer4_runner_health.ok {
+                "healthy"
+            } else {
+                "degraded"
+            },
+            ios.layer4_runner_health
+                .target
+                .as_deref()
+                .unwrap_or("-"),
+            ios.layer4_runner_health
+                .os_version
+                .as_deref()
+                .unwrap_or("-"),
+            ios.layer4_runner_health
+                .product_type
+                .as_deref()
+                .unwrap_or("-"),
+            ios.layer4_runner_health.scale_factor.unwrap_or(2.0)
+        );
+        if let Some(summary) = ios.layer4_runner_health.capability_summary.as_deref() {
+            let _ = writeln!(out, "                     caps: {summary}");
+        }
+        if let Some(warn) = ios.layer4_runner_health.memory_warning.as_deref() {
+            let _ = writeln!(out, "                     WARNING: {warn}");
+        }
+    } else if ios.layer4_runner_health.probed {
+        let _ = writeln!(
+            out,
+            "    [4/4] runner:    unreachable at {} ({})",
+            ios.layer4_runner_health
+                .target
+                .as_deref()
+                .unwrap_or("-"),
+            ios.layer4_runner_health
+                .error
+                .as_deref()
+                .unwrap_or("probe failed")
+        );
+        if let Some(hint) = ios.layer4_runner_health.hint.as_deref() {
+            let _ = writeln!(out, "                     hint: {hint}");
+        }
+    } else {
+        let _ = writeln!(out, "    [4/4] runner:    skipped (no active iOS runner target)");
+        if let Some(hint) = ios.layer4_runner_health.hint.as_deref() {
+            let _ = writeln!(out, "                     hint: {hint}");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8786,5 +9076,97 @@ mod tests {
             .expect("spawn parser thread")
             .join()
             .expect("parser thread panicked");
+    }
+
+    #[tokio::test]
+    async fn doctor_formats_layered_ios_diagnostics_and_memory_warning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock runner for doctor formatting");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = json!({
+                    "ok": true,
+                    "service": "papz-ios-runner",
+                    "version": "0.2.0",
+                    "bundle_id": "com.apple.mobilesafari",
+                    "os_version": "17.7.11",
+                    "device_model": "iPad7,5",
+                    "screen_width": 768,
+                    "screen_height": 1024,
+                    "scale_factor": 2.0,
+                    "capabilities": ["snapshot", "tap", "type"]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let mut cfg = MobileConfig::default();
+        cfg.ios.usbmuxd_addr = Some("127.0.0.1:1".to_string());
+        cfg.ios.runner_addr = Some(addr.to_string());
+        let sess = MobileSession::new(cfg, None).expect("session");
+        let ios_report = sess.diagnose_ios().await;
+
+        // 1. Human mode includes all 4 layers, iPad7,5 memory warning, and empty-device hints.
+        let human = format_doctor_human(
+            "127.0.0.1:5037",
+            None,
+            &ios_report,
+            "defaults",
+            false,
+            &[],
+        );
+        assert!(human.contains("[1/4] usbmuxd:"));
+        assert!(human.contains("[2/4] devices:"));
+        assert!(human.contains("[3/4] transport:"));
+        assert!(human.contains("[4/4] runner:"));
+        assert!(human.contains("17.7.11"));
+        assert!(human.contains("iPad7,5"));
+        assert!(human.contains("WARNING:"));
+        assert!(human.contains("PAPZ_USBMUXD_ADDR=127.0.0.1:27015"));
+
+        // 2. AI mode includes structured #ios_doctor layers + warning + empty-device hint.
+        let ai = format_doctor_ai("127.0.0.1:5037", None, &ios_report, false, &[]);
+        assert!(ai.contains("@papz-mobile cmd=doctor"));
+        assert!(ai.contains("#ios_doctor[4/4]"));
+        assert!(ai.contains("1_usbmuxd\t"));
+        assert!(ai.contains("2_devices\t"));
+        assert!(ai.contains("3_transport\t"));
+        assert!(ai.contains("4_runner\t"));
+        assert!(ai.contains("iPad7,5"));
+        assert!(ai.contains("> warning="));
+        assert!(ai.contains("> hint="));
+
+        // 3. JSON mode preserves legacy top-level keys and adds structured 4-layer `ios` object.
+        let doc_json = build_doctor_json(
+            "127.0.0.1:5037",
+            None,
+            &ios_report,
+            "defaults",
+            false,
+            &[],
+        );
+        assert_eq!(doc_json["ios_usbmuxd"], "127.0.0.1:1");
+        assert_eq!(doc_json["ios_usbmuxd_reachable"], false);
+        assert_eq!(doc_json["ios"]["layer4_runner_health"]["ok"], true);
+        assert_eq!(doc_json["ios"]["layer4_runner_health"]["os_version"], "17.7.11");
+        assert_eq!(doc_json["ios"]["layer4_runner_health"]["product_type"], "iPad7,5");
+        assert_eq!(doc_json["ios"]["layer4_runner_health"]["memory_constrained"], true);
+        assert!(doc_json["empty_devices_hint"].as_str().unwrap().contains("--ios-runner"));
+
+        server.abort();
     }
 }

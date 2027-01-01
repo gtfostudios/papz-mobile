@@ -26,7 +26,9 @@ pub struct MobileConfig {
 pub struct IosConfig {
     /// Optional `usbmuxd` override (`unix:///var/run/usbmuxd` or `host:port`, e.g. Windows Desktop `127.0.0.1:27015`).
     pub usbmuxd_addr: Option<String>,
-    /// Optional direct `PapzIosRunner` endpoint (`127.0.0.1:8468`, `<desktop-ip>:8468`, or `usb:<id>[:<port>]`).
+    /// Optional direct `PapzIosRunner` endpoint (`127.0.0.1:8468`, `<lan-ip>:8468`, or `usb:<id>[:<port>]`).
+    /// Accepts TOML alias `runner_url` alongside `runner_addr`.
+    #[serde(alias = "runner_url")]
     pub runner_addr: Option<String>,
     /// Default on-device/loopback TCP port for `PapzIosRunner` (default `8468`).
     pub runner_port: u16,
@@ -437,6 +439,10 @@ impl MobileConfig {
             cfg.ios.usbmuxd_addr = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
         if let Some(runner) = env.get_string("ios_runner_addr") {
+            let trimmed = runner.trim();
+            cfg.ios.runner_addr = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(runner) = env.get_string("ios_runner_url") {
             let trimmed = runner.trim();
             cfg.ios.runner_addr = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
@@ -897,5 +903,19 @@ mod tests {
         // Secret token must never appear in redacted config dumps.
         let dumped = loaded.config.dump_redacted_toml();
         assert!(!dumped.contains("ephemeral-secret-token"));
+    }
+
+    #[test]
+    fn ios_config_accepts_runner_url_alias() {
+        let parsed: MobileConfig = toml::from_str(
+            r#"
+[ios]
+runner_url = "127.0.0.1:8468"
+usbmuxd_addr = "127.0.0.1:27015"
+"#,
+        )
+        .expect("parse ios.runner_url alias");
+        assert_eq!(parsed.ios.runner_addr.as_deref(), Some("127.0.0.1:8468"));
+        assert_eq!(parsed.ios.usbmuxd_addr.as_deref(), Some("127.0.0.1:27015"));
     }
 }
