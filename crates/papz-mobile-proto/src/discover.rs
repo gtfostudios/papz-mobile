@@ -128,6 +128,23 @@ pub async fn discover_devices(
     let mut by_key: BTreeMap<(String, u16), DiscoveredEndpoint> = BTreeMap::new();
     let mut stickybeak_used = false;
 
+    // 0. Tier 0: Fast parallel fixed-port probe of known paired / inventory seed IPs (<30 ms even across WSL2 NAT).
+    let mut seed_ips: BTreeSet<Ipv4Addr> = BTreeSet::new();
+    for raw in &opts.known_ips {
+        if let Ok(ip) = raw.trim().parse::<Ipv4Addr>() {
+            if ip.is_loopback() || allowed_cidrs.contains(IpAddr::V4(ip)) {
+                seed_ips.insert(ip);
+            }
+        }
+    }
+    if !seed_ips.is_empty() {
+        let seed_vec: Vec<Ipv4Addr> = seed_ips.iter().copied().collect();
+        tiers_run.push(format!("seed({})", seed_vec.len()));
+        for ep in sweep_fixed_ports(&seed_vec, opts.companion_port).await {
+            by_key.entry((ep.ip.clone(), ep.port)).or_insert(ep);
+        }
+    }
+
     // 1. Tier 1: Pure-Rust mDNS browse (fast, zero noise on bare-metal LANs).
     if !opts.skip_mdns {
         tiers_run.push("mdns".to_string());
@@ -141,7 +158,8 @@ pub async fn discover_devices(
     }
 
     // 2. Tier 2: Companion App fixed port (8466) + ADB 5555 across target /24 (+ optional stickybeak).
-    let candidate_ips = collect_tier2_ips(opts, allowed_cidrs, &mut stickybeak_used).await?;
+    let mut candidate_ips = collect_tier2_ips(opts, allowed_cidrs, &mut stickybeak_used).await?;
+    candidate_ips.retain(|ip| !seed_ips.contains(ip));
     if !candidate_ips.is_empty() {
         tiers_run.push(format!("subnet_sweep({})", candidate_ips.len()));
         let found = sweep_fixed_ports(&candidate_ips, opts.companion_port).await;

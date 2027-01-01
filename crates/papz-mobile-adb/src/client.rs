@@ -471,6 +471,41 @@ impl AndroidDevice {
         Ok(())
     }
 
+    /// Returns `true` if the physical Android display is currently awake and interactive.
+    ///
+    /// Uses fast `dumpsys deviceidle get screen` (`true`/`false`, Android 7+) with a fallback to
+    /// `dumpsys power` (`mWakefulness=Awake`) for older/minimal builds.
+    pub async fn is_screen_awake(&self) -> Result<bool, AdbError> {
+        if let Ok(raw) = self.exec_text("dumpsys deviceidle get screen").await {
+            if let Some(awake) = parse_screen_awake_output(&raw) {
+                return Ok(awake);
+            }
+        }
+        let raw = self
+            .exec_text("dumpsys power | grep -E 'mWakefulness=|Display Power: state='")
+            .await?;
+        Ok(parse_screen_awake_output(&raw).unwrap_or(true))
+    }
+
+    /// Wakes the physical Android display via `KEYCODE_WAKEUP` if currently asleep or dozing.
+    ///
+    /// Returns `Ok(true)` if a wake event was issued, or `Ok(false)` if the screen was already awake.
+    pub async fn ensure_screen_awake(&self) -> Result<bool, AdbError> {
+        if self.is_screen_awake().await.unwrap_or(true) {
+            return Ok(false);
+        }
+        self.key_event(MobileKey::Wakeup).await?;
+        // Wait briefly for SurfaceFlinger/WindowManager to transition out of Dozing/Asleep
+        // so an immediate screenshot or hierarchy dump does not capture a black frame.
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            if self.is_screen_awake().await.unwrap_or(true) {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     /// Types UTF-8 text into the focused field (uses fast `papz-helper` Unicode path with `input text` fallback).
     pub async fn input_text(&self, text: &str) -> Result<(), AdbError> {
         self.type_text_ex(text, false).await
@@ -2127,6 +2162,43 @@ pub fn escape_android_input_text(text: &str) -> String {
     out
 }
 
+/// Parses screen wake state from `dumpsys deviceidle get screen` (`true`/`false`) or
+/// `dumpsys power` (`mWakefulness=...` / `Display Power: state=...`).
+fn parse_screen_awake_output(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        return Some(true);
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return Some(false);
+    }
+    let mut fallback_display: Option<bool> = None;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if let Some(val) = l.strip_prefix("mWakefulness=") {
+            let v = val.trim();
+            if v.eq_ignore_ascii_case("awake") {
+                return Some(true);
+            }
+            if v.eq_ignore_ascii_case("asleep")
+                || v.eq_ignore_ascii_case("dozing")
+                || v.eq_ignore_ascii_case("dreaming")
+            {
+                return Some(false);
+            }
+        }
+        if let Some(idx) = l.find("Display Power: state=") {
+            let state = l[idx + "Display Power: state=".len()..].trim();
+            if state.eq_ignore_ascii_case("on") {
+                fallback_display = Some(true);
+            } else if state.eq_ignore_ascii_case("off") || state.eq_ignore_ascii_case("doze") {
+                fallback_display = Some(false);
+            }
+        }
+    }
+    fallback_display
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2342,5 +2414,28 @@ Packages:
         assert!(validate_recording_remote_path("/data/local/tmp/papz-rec-123-abcd1234.mp4").is_ok());
         assert!(validate_recording_remote_path("/data/local/tmp/other.mp4").is_err());
         assert!(validate_recording_remote_path("/data/local/tmp/papz-rec-1;id.mp4").is_err());
+    }
+
+    #[test]
+    fn parses_screen_awake_states() {
+        assert_eq!(parse_screen_awake_output("true\n"), Some(true));
+        assert_eq!(parse_screen_awake_output("false\n"), Some(false));
+        assert_eq!(
+            parse_screen_awake_output("  mWakefulness=Dozing\nmWakefulness=3\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_screen_awake_output("  mWakefulness=Asleep\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_screen_awake_output("  mWakefulness=Awake\nDisplay Power: state=ON\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_screen_awake_output("Display Power: state=OFF\n"),
+            Some(false)
+        );
+        assert_eq!(parse_screen_awake_output(""), None);
     }
 }

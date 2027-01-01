@@ -8,6 +8,7 @@ pub mod clearinghouse;
 pub mod config;
 pub mod driver;
 pub mod fleet;
+pub mod inventory;
 pub mod lease;
 pub mod net;
 pub mod os;
@@ -29,8 +30,10 @@ pub use clearinghouse::{
 pub use config::{
     default_farm_dir, default_farm_tls_cert_path, default_farm_tls_key_path,
     default_farm_token_path, AdbConfig, CaptureConfig, ClearingHouseConfig, ConfigError,
-    FarmConfig, IosConfig, LoadedConfig, McpConfig, MobileConfig, NetworkConfig, PolicyConfig,
+    FarmConfig, InventoryConfig, IosConfig, LoadedConfig, McpConfig, MobileConfig, NetworkConfig,
+    PolicyConfig,
 };
+pub use inventory::{default_inventory_path, slugify, DeviceInventory, InventoryDevice};
 pub use driver::{
     CrashEntry, CrashKind, DeviceDriver, DeviceOrientation, DriverCapabilities, FileTransferExt,
     GfxStats, LaunchState, MemInfoMetrics, RemoteFileEntry, StartupMetrics, SystemHealth,

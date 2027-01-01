@@ -12,14 +12,15 @@ use papz_mobile_adb::{
 use papz_mobile_core::{
     assign_broadcast, assign_shards_round_robin, atomic_write_file, default_fleet_lock_dir,
     default_lease_store_path, default_local_approver_key_path, ensure_confined_output_path,
-    is_pid_alive, now_unix_secs, redact_secrets, scrub_untrusted_text, try_acquire_device_lock,
-    CidrSet, CoordScaleHint, CoordUnit, CropRegion, DeviceDetails, DeviceDriver, DeviceFleetLock,
-    DeviceInfo, DeviceLease, DeviceOrientation, DeviceState, FleetDeviceOutcome, FleetDeviceTarget,
-    FleetRunReport, FleetShardAssignment, GfxStats, LaunchState, LeaseScope, LocalApproverKey,
-    MemInfoMetrics, MobileConfig, MobileKey, Platform, PolicyGuard, RecordingState, Rect,
-    SessionLeaseStore, StartupMetrics, SwipeDirection, SystemHealth, SystemStateExt, TelemetryExt,
-    TelemetrySummary, Transport, TrustedApprover, UiNode, UiSnapshot, VideoStreamConfig,
-    VirtualDisplaySpec, DEFAULT_LOCK_TTL_SECS,
+    is_pid_alive, now_unix_secs, redact_secrets, scrub_untrusted_text, slugify,
+    try_acquire_device_lock, CidrSet, CoordScaleHint, CoordUnit, CropRegion, DeviceDetails,
+    DeviceDriver, DeviceFleetLock, DeviceInfo, DeviceInventory, DeviceLease, DeviceOrientation,
+    DeviceState, FleetDeviceOutcome, FleetDeviceTarget, FleetRunReport, FleetShardAssignment,
+    GfxStats, InventoryDevice, LaunchState, LeaseScope, LocalApproverKey, MemInfoMetrics,
+    MobileConfig, MobileKey, Platform, PolicyGuard, RecordingState, Rect, SessionLeaseStore,
+    StartupMetrics, SwipeDirection, SystemHealth, SystemStateExt, TelemetryExt, TelemetrySummary,
+    Transport, TrustedApprover, UiNode, UiSnapshot, VideoStreamConfig, VirtualDisplaySpec,
+    DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::{v4l2_camera_hint, EmulatorClient, EmulatorSensor};
 use papz_mobile_flutter::{
@@ -64,8 +65,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use papz_mobile_proto::{
-    default_paired_store_path, fetch_companion_status, FarmEndpoint, PairedDeviceStore,
-    RemoteDevice, RemoteFarmClient,
+    default_paired_store_path, fetch_companion_status, FarmEndpoint, PairedDeviceRecord,
+    PairedDeviceStore, RemoteDevice, RemoteFarmClient,
 };
 use papz_mobile_ui::{
     annotate_set_of_mark_for_snapshot, audit_mobile_ui_with_options, build_contact_sheet,
@@ -169,6 +170,8 @@ pub struct MobileSession {
     remote_client: Option<Arc<RemoteFarmClient>>,
     active_remote: Option<RemoteDevice>,
     last_density_dpi: Option<u32>,
+    auto_wake: bool,
+    last_awake_check: HashMap<String, Instant>,
     tabs: HashMap<String, TabState>,
     active_tab: String,
 }
@@ -179,6 +182,7 @@ impl MobileSession {
             .context("invalid security/network policy")?;
         let adb = AdbClient::from_config(&config.adb);
         let ios_runner_override = config.ios.runner_addr.clone();
+        let auto_wake = config.adb.auto_wake;
         let mut tabs = HashMap::new();
         tabs.insert(DEFAULT_TAB_NAME.to_string(), TabState::default());
         Ok(Self {
@@ -198,9 +202,62 @@ impl MobileSession {
             remote_client: None,
             active_remote: None,
             last_density_dpi: None,
+            auto_wake,
+            last_awake_check: HashMap::new(),
             tabs,
             active_tab: DEFAULT_TAB_NAME.to_string(),
         })
+    }
+
+    /// Enables or disables automatic waking of sleeping Android displays before visual/interactive
+    /// operations (`--no-auto-wake` / `PAPZ_MOBILE_NO_AUTO_WAKE` / `[adb].auto_wake`).
+    pub fn set_auto_wake(&mut self, enabled: bool) {
+        self.auto_wake = enabled;
+    }
+
+    /// Loads the optional local TOML device inventory (`[inventory].path` / `PAPZ_MOBILE_INVENTORY`
+    /// / `~/.config/papz-mobile/devices.toml`) for alias resolution and discovery seeding.
+    #[must_use]
+    pub fn load_inventory(&self) -> DeviceInventory {
+        DeviceInventory::load(self.config.inventory.path.as_deref())
+    }
+
+    /// Returns deduplicated known LAN IPs seeded from paired Companion devices and local inventory.
+    #[must_use]
+    pub fn seed_known_ips(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        let store = PairedDeviceStore::open(default_paired_store_path());
+        if let Ok(records) = store.list() {
+            for rec in records {
+                let ip = rec.last_ip.trim();
+                if !ip.is_empty() {
+                    set.insert(ip.to_string());
+                }
+            }
+        }
+        for ip in self.load_inventory().known_ips() {
+            set.insert(ip);
+        }
+        set.into_iter().collect()
+    }
+
+    /// Ensures the physical Android display is awake before visual or interactive commands.
+    ///
+    /// Skips when `auto_wake` is disabled, when targeting a headless virtual display (`display_id > 0`),
+    /// or when the same device was confirmed awake within the last 10 seconds.
+    pub async fn ensure_android_screen_awake(&mut self, dev: &AndroidDevice) {
+        if !self.auto_wake || self.active_display_id().is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(&checked_at) = self.last_awake_check.get(dev.serial()) {
+            if now.duration_since(checked_at) < Duration::from_secs(10) {
+                return;
+            }
+        }
+        let _ = dev.ensure_screen_awake().await;
+        self.last_awake_check
+            .insert(dev.serial().to_string(), Instant::now());
     }
 
     /// Configures or clears a remote LAN Device Farm endpoint (`--remote` / `[farm].remote_url`).
@@ -402,6 +459,8 @@ impl MobileSession {
             remote_client: self.remote_client.clone(),
             active_remote: self.active_remote.clone(),
             last_density_dpi: self.last_density_dpi,
+            auto_wake: self.auto_wake,
+            last_awake_check: self.last_awake_check.clone(),
             tabs,
             active_tab: DEFAULT_TAB_NAME.to_string(),
         })
@@ -438,6 +497,8 @@ impl MobileSession {
             remote_client: self.remote_client.clone(),
             active_remote: self.active_remote.clone(),
             last_density_dpi: self.last_density_dpi,
+            auto_wake: self.auto_wake,
+            last_awake_check: self.last_awake_check.clone(),
             tabs,
             active_tab: normalized,
         })
@@ -782,13 +843,103 @@ impl MobileSession {
     }
 
     /// Resolves a target device serial (or auto-selects when exactly one online Android or iOS
-    /// device is attached, or when an explicit `--ios-runner` override is configured) without
-    /// acquiring any advisory lock.
+    /// Resolves a target device serial and platform (including friendly inventory/paired aliases
+    /// and Companion `:8466` auto-reconnect) without acquiring any local advisory lock.
+    pub async fn resolve_broker_target_online(
+        &self,
+        serial: Option<&str>,
+    ) -> Option<(String, Option<Platform>)> {
+        self.resolve_online_device(serial)
+            .await
+            .ok()
+            .map(|(info, _)| (info.serial, Some(info.platform)))
+    }
+
+    /// Queries paired Companion App endpoints (`:8466/api/status`) and runs `adb connect` when
+    /// Android devices are missing or their Wireless ADB port rotated. Returns `true` if at least
+    /// one Wireless ADB endpoint was connected.
+    async fn try_auto_reconnect_via_companion(
+        &self,
+        requested: Option<&str>,
+        existing_devices: &[DeviceInfo],
+        inventory: &DeviceInventory,
+        paired: &[PairedDeviceRecord],
+    ) -> bool {
+        if !self.config.adb.auto_reconnect {
+            return false;
+        }
+        // Never waste time querying Android Companion endpoints when the requested alias is iOS.
+        let matched_inv: Option<&InventoryDevice> =
+            requested.and_then(|target| inventory.find(target));
+        if matched_inv.is_some_and(InventoryDevice::is_ios) {
+            return false;
+        }
+        let Ok(allowed) = CidrSet::from_entries(&self.config.network.allowed_wireless_cidrs) else {
+            return false;
+        };
+        let store = PairedDeviceStore::open(default_paired_store_path());
+
+        let candidates: Vec<&PairedDeviceRecord> = paired
+            .iter()
+            .filter(|rec| rec.client_token.is_some() && !rec.last_ip.trim().is_empty())
+            .filter(|rec| match requested {
+                None => true,
+                Some(q) => {
+                    paired_record_matches_query(rec, q)
+                        || matched_inv
+                            .and_then(|inv| inv.ip.as_deref())
+                            .is_some_and(|ip| ip == rec.last_ip)
+                }
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return false;
+        }
+
+        let mut reconnected = false;
+        for rec in candidates {
+            let Ok(st) = fetch_companion_status(rec, &allowed, &store).await else {
+                continue;
+            };
+            if st.paused {
+                continue;
+            }
+            let Some(adb_port) = st.adb_connect_port else {
+                continue;
+            };
+            let target_addr = format!("{}:{}", rec.last_ip, adb_port);
+            let Ok(verified) = self.policy.validate_wireless_target(&target_addr) else {
+                continue;
+            };
+            // Prune stale offline `ip:<old_port>` ADB entries before connecting the rotated port.
+            for dev in existing_devices {
+                if dev.platform == Platform::Android
+                    && dev.state != DeviceState::Online
+                    && dev.serial != verified
+                    && serial_matches_ip(&dev.serial, &rec.last_ip)
+                {
+                    let _ = self.adb.disconnect_wireless(&dev.serial).await;
+                }
+            }
+            if self.adb.connect_wireless(&verified).await.is_ok() {
+                reconnected = true;
+            }
+        }
+        reconnected
+    }
+
+    /// Resolves a target device (including friendly aliases from inventory / paired records, and
+    /// transparent Companion `:8466` auto-reconnect when Wireless ADB rotated or disconnected)
+    /// without acquiring any advisory lock.
     async fn resolve_online_device(
         &self,
         serial: Option<&str>,
     ) -> Result<(DeviceInfo, Option<IosDevice>)> {
-        let requested = serial.or(self.active_serial.as_deref());
+        let requested = serial
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.active_serial.as_deref().map(str::trim).filter(|s| !s.is_empty()));
 
         // 1. Direct `--ios-runner` / `[ios].runner_addr` override (e.g., loopback or Desktop <-> WSL2).
         if let Some(runner_addr) = self.ios_runner_override.as_deref() {
@@ -826,10 +977,34 @@ impl MobileSession {
             all_devices.push(d.info.clone());
         }
 
+        let inventory = self.load_inventory();
+        let paired = PairedDeviceStore::open(default_paired_store_path())
+            .list()
+            .unwrap_or_default();
+
+        // 3. Zero-touch Companion `:8466` auto-reconnect when the target is missing/offline or
+        //    no online devices are attached at all.
+        let needs_reconnect = match requested {
+            Some(target) => find_device_by_target_or_alias(&all_devices, target, &inventory, &paired)
+                .is_none_or(|d| d.state != DeviceState::Online),
+            None => !all_devices.iter().any(|d| d.state == DeviceState::Online),
+        };
+        if needs_reconnect
+            && self
+                .try_auto_reconnect_via_companion(requested, &all_devices, &inventory, &paired)
+                .await
+        {
+            if let Ok(refreshed_android) = self.adb.list_devices().await {
+                all_devices = refreshed_android;
+                for d in &ios_discovered {
+                    all_devices.push(d.info.clone());
+                }
+            }
+        }
+
         let chosen = if let Some(target) = requested {
-            all_devices
-                .into_iter()
-                .find(|d| d.serial == target)
+            find_device_by_target_or_alias(&all_devices, target, &inventory, &paired)
+                .cloned()
                 .ok_or_else(|| anyhow!("device '{target}' not found in Android/iOS device list"))?
         } else {
             let online: Vec<DeviceInfo> = all_devices
@@ -1976,6 +2151,9 @@ impl MobileSession {
     ) -> Result<(UiSnapshot, String)> {
         let driver = self.active_driver(serial_override).await?;
         self.enforce_read_policy_driver("snapshot", &driver).await?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
         let active_did = self.active_display_id();
         let serial = driver.serial().to_string();
 
@@ -2039,6 +2217,9 @@ impl MobileSession {
     ) -> Result<CompactDelta> {
         let driver = self.active_driver(serial_override).await?;
         self.enforce_read_policy_driver("snapshot", &driver).await?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
         let active_did = self.active_display_id();
         let serial = driver.serial().to_string();
 
@@ -2397,6 +2578,9 @@ impl MobileSession {
         let driver = self.active_driver(serial_override).await?;
         self.enforce_read_policy_driver("screenshot", &driver)
             .await?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
         let display_id = self.active_display_id();
         if !wait_settle {
             return grab_driver_raw_png(&driver, display_id).await;
@@ -2443,6 +2627,9 @@ impl MobileSession {
         let driver = self.active_driver(serial_override).await?;
         self.enforce_read_policy_driver("screenshot", &driver)
             .await?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
 
         // Fast path for WebP on Android: virtual displays use push ImageReader smart-diff,
         // physical Display 0 uses on-device `SCREENCAP_WEBP`. iOS encodes via `piccy`.
@@ -2648,6 +2835,9 @@ impl MobileSession {
         let action_name = if double_tap { "double_tap" } else { "tap" };
         self.enforce_mutation_policy_driver(action_name, &driver)
             .await?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
         let serial = driver.serial().to_string();
 
         let (x, y) = self
@@ -2892,6 +3082,9 @@ impl MobileSession {
     ) -> Result<()> {
         let driver = self.active_driver(serial_override).await?;
         self.enforce_mutation_policy_driver("type", &driver).await?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
         let serial = driver.serial().to_string();
 
         match &driver {
@@ -3074,6 +3267,9 @@ impl MobileSession {
         let driver = self.active_driver(serial_override).await?;
         self.enforce_mutation_policy_driver("swipe", &driver)
             .await?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
 
         let (x1, y1, x2, y2) = if let Some(c) = coords {
             c
@@ -3159,6 +3355,9 @@ impl MobileSession {
         self.policy
             .check_scoped_action("launch", LeaseScope::Control, package)
             .map_err(|e| anyhow!("{e}"))?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
         match &driver {
             ActiveDriver::Android(dev) => {
                 if let Some(pkg) = package {
@@ -9125,6 +9324,105 @@ pub async fn run_fleet_suites(
     ))
 }
 
+/// Returns `true` if `serial` equals `ip` or is a Wireless ADB endpoint `ip:<port>`.
+fn serial_matches_ip(serial: &str, ip: &str) -> bool {
+    let s = serial.trim();
+    let ip = ip.trim();
+    !ip.is_empty()
+        && (s == ip || s.strip_prefix(ip).is_some_and(|rest| rest.starts_with(':')))
+}
+
+/// Returns `true` if a paired Companion App record matches a user target query (device ID,
+/// IP / `IP:port`, exact name, slugified name, or trailing slug segment like `"pixel-8a"`).
+fn paired_record_matches_query(rec: &PairedDeviceRecord, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    if rec.device_id.eq_ignore_ascii_case(q) || serial_matches_ip(q, &rec.last_ip) {
+        return true;
+    }
+    if rec.device_name.eq_ignore_ascii_case(q) {
+        return true;
+    }
+    let name_slug = slugify(&rec.device_name);
+    let q_slug = slugify(q);
+    !q_slug.is_empty()
+        && (name_slug == q_slug
+            || name_slug
+                .strip_suffix(&format!("-{q_slug}"))
+                .is_some())
+}
+
+/// Resolves a user-supplied target (`-s <serial|alias|ip|device_id>`) against discovered
+/// Android/iOS devices, preferring `Online` entries when an old rotated Wireless ADB port is
+/// still listed as `Offline`.
+fn find_device_by_target_or_alias<'a>(
+    devices: &'a [DeviceInfo],
+    target: &str,
+    inventory: &DeviceInventory,
+    paired: &[PairedDeviceRecord],
+) -> Option<&'a DeviceInfo> {
+    let q = target.trim();
+    if q.is_empty() {
+        return None;
+    }
+
+    // 1. Exact online serial match wins immediately.
+    if let Some(exact_online) = devices
+        .iter()
+        .find(|d| d.serial == q && d.state == DeviceState::Online)
+    {
+        return Some(exact_online);
+    }
+
+    // 2. Inventory alias / name / IP / hardware serial / UDID match (prefer Online).
+    if let Some(inv_dev) = inventory.find(q) {
+        if let Some(online) = devices
+            .iter()
+            .find(|d| d.state == DeviceState::Online && inv_dev.matches_live_serial(&d.serial))
+        {
+            return Some(online);
+        }
+        if let Some(any) = devices
+            .iter()
+            .find(|d| inv_dev.matches_live_serial(&d.serial))
+        {
+            return Some(any);
+        }
+    }
+
+    // 3. Paired Companion device match (`device_id`, `device_name`, slug, `last_ip`).
+    if let Some(rec) = paired.iter().find(|r| paired_record_matches_query(r, q)) {
+        if let Some(online) = devices
+            .iter()
+            .find(|d| d.state == DeviceState::Online && serial_matches_ip(&d.serial, &rec.last_ip))
+        {
+            return Some(online);
+        }
+        if let Some(any) = devices
+            .iter()
+            .find(|d| serial_matches_ip(&d.serial, &rec.last_ip))
+        {
+            return Some(any);
+        }
+    }
+
+    // 4. Bare IP or rotated `ip:<old_port>` fallback to any online Wireless ADB port on that IP.
+    let target_ip = q.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(q);
+    if target_ip.parse::<std::net::IpAddr>().is_ok() {
+        if let Some(online) = devices
+            .iter()
+            .find(|d| d.state == DeviceState::Online && serial_matches_ip(&d.serial, target_ip))
+        {
+            return Some(online);
+        }
+    }
+
+    // 5. Fallback to exact non-online serial so callers receive the real state error (e.g. unauthorized).
+    devices.iter().find(|d| d.serial == q)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11270,5 +11568,105 @@ mod tests {
 
         mock_adb.abort();
         mock_vm.abort();
+    }
+
+    #[test]
+    fn alias_resolution_matches_inventory_paired_and_rotated_ports() {
+        let inv = DeviceInventory::parse_toml(
+            r#"
+[test_hardware.pixel-8a]
+name = "Google Pixel 8a"
+ip = "192.0.2.6"
+platform = "android"
+serial = "44271JEKB12629"
+
+[test_hardware.ipad]
+name = "Test iPad"
+platform = "ios"
+udid = "00008020-0011223344556677"
+"#,
+        )
+        .expect("parse");
+
+        let paired = vec![PairedDeviceRecord {
+            device_id: "mob-112233445566".to_string(),
+            device_name: "Google Pixel 8a".to_string(),
+            platform: "android".to_string(),
+            token_sha256: "0".repeat(64),
+            client_token: Some("tok".to_string()),
+            companion_port: 8466,
+            pinned_cert_sha256: "a".repeat(64),
+            last_ip: "192.0.2.6".to_string(),
+            allowed_cidrs: vec!["192.0.2.0/24".to_string()],
+            adb_connect_port: Some(41999),
+            adb_pair_port: None,
+            require_lease: false,
+            trusted_approvers: Vec::new(),
+            paired_at_unix: 0,
+            last_seen_unix: 0,
+        }];
+
+        let devices = vec![
+            DeviceInfo {
+                serial: "192.0.2.6:38888".to_string(),
+                platform: Platform::Android,
+                transport: Transport::WirelessTcp,
+                state: DeviceState::Offline,
+                model: Some("Pixel_8a".to_string()),
+                product: None,
+                device_name: None,
+                transport_id: None,
+            },
+            DeviceInfo {
+                serial: "192.0.2.6:41999".to_string(),
+                platform: Platform::Android,
+                transport: Transport::WirelessTcp,
+                state: DeviceState::Online,
+                model: Some("Pixel_8a".to_string()),
+                product: None,
+                device_name: None,
+                transport_id: None,
+            },
+            DeviceInfo {
+                serial: "00008020-0011223344556677".to_string(),
+                platform: Platform::Ios,
+                transport: Transport::Usb,
+                state: DeviceState::Online,
+                model: Some("iPad7,6".to_string()),
+                product: None,
+                device_name: Some("Test iPad".to_string()),
+                transport_id: Some("1".to_string()),
+            },
+        ];
+
+        // Friendly inventory alias prefers Online over stale Offline entry on the same IP.
+        assert_eq!(
+            find_device_by_target_or_alias(&devices, "pixel-8a", &inv, &paired)
+                .map(|d| d.serial.as_str()),
+            Some("192.0.2.6:41999")
+        );
+        // iOS inventory alias resolves to the full UDID.
+        assert_eq!(
+            find_device_by_target_or_alias(&devices, "ipad", &inv, &paired)
+                .map(|d| d.serial.as_str()),
+            Some("00008020-0011223344556677")
+        );
+        // Paired Companion device_id and bare IP resolve to the online Wireless ADB port.
+        assert_eq!(
+            find_device_by_target_or_alias(&devices, "mob-112233445566", &inv, &paired)
+                .map(|d| d.serial.as_str()),
+            Some("192.0.2.6:41999")
+        );
+        assert_eq!(
+            find_device_by_target_or_alias(&devices, "192.0.2.6", &inv, &paired)
+                .map(|d| d.serial.as_str()),
+            Some("192.0.2.6:41999")
+        );
+        // Stale rotated port transparently resolves to the new online port on the same IP.
+        assert_eq!(
+            find_device_by_target_or_alias(&devices, "192.0.2.6:38888", &inv, &paired)
+                .map(|d| d.serial.as_str()),
+            Some("192.0.2.6:41999")
+        );
     }
 }

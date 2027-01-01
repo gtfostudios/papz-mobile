@@ -20,6 +20,18 @@ pub struct MobileConfig {
     pub clearinghouse: ClearingHouseConfig,
     #[serde(default)]
     pub farm: FarmConfig,
+    #[serde(default)]
+    pub inventory: InventoryConfig,
+}
+
+/// `[inventory]` optional local TOML device inventory file (`[test_hardware.*]` / `[devices.*]`)
+/// used for friendly `-s <alias>` resolution and fast Tier-0 LAN discovery seeding.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InventoryConfig {
+    /// Optional explicit path to a TOML inventory file (falls back to `~/.config/papz-mobile/devices.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// `[ios]` physical USB (`usbmuxd`), runner endpoint, and CoreDevice capability preferences.
@@ -60,6 +72,12 @@ pub struct AdbConfig {
     pub connect_timeout_ms: u64,
     pub command_timeout_ms: u64,
     pub auto_start_server: bool,
+    /// Automatically query paired Companion App (`:8466/api/status`) and run `adb connect` when
+    /// 0 online Android devices are present or a requested Android target is offline/missing.
+    pub auto_reconnect: bool,
+    /// Automatically wake sleeping Android physical displays (`KEYCODE_WAKEUP`) before visual or
+    /// interactive commands (`snap`, `shot`, `tap`, `swipe`, `type`, `launch`, `watch`).
+    pub auto_wake: bool,
 }
 
 impl Default for AdbConfig {
@@ -70,6 +88,8 @@ impl Default for AdbConfig {
             connect_timeout_ms: 3_000,
             command_timeout_ms: 15_000,
             auto_start_server: true,
+            auto_reconnect: true,
+            auto_wake: true,
         }
     }
 }
@@ -601,6 +621,19 @@ impl MobileConfig {
         }
         if let Some(mdns) = env.get_bool("farm_mdns").map_err(ConfigError::Env)? {
             cfg.farm.advertise_mdns = mdns;
+        }
+        if let Some(auto_reconnect) = env.get_bool("auto_reconnect").map_err(ConfigError::Env)? {
+            cfg.adb.auto_reconnect = auto_reconnect;
+        }
+        if let Some(auto_wake) = env.get_bool("auto_wake").map_err(ConfigError::Env)? {
+            cfg.adb.auto_wake = auto_wake;
+        }
+        if let Some(true) = env.get_bool("no_auto_wake").map_err(ConfigError::Env)? {
+            cfg.adb.auto_wake = false;
+        }
+        if let Some(inv_path) = env.get_string("inventory") {
+            let trimmed = inv_path.trim();
+            cfg.inventory.path = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
         // Consumed by CLI/MCP at runtime; never persisted into MobileConfig (keeps `--dump-config` secret-safe).
         let _ = env.get_string("lease");

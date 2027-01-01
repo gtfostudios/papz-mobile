@@ -113,6 +113,10 @@ struct Cli {
     #[arg(long, global = true)]
     read_only: bool,
 
+    /// Disable automatic display wakeup (`KEYCODE_WAKEUP`) before visual/interactive commands
+    #[arg(long, global = true, env = "PAPZ_MOBILE_NO_AUTO_WAKE")]
+    no_auto_wake: bool,
+
     /// Require a cryptographically signed Approver Session Lease before mutating actions
     #[arg(long, global = true)]
     require_lease: bool,
@@ -1921,6 +1925,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         let mcp_mode = McpMode::from_str_lossy(effective);
         let parsed_caps = McpCapabilities::parse(&caps)?;
         let mut raw_sess = MobileSession::new(loaded.config, cli.serial)?;
+        if cli.no_auto_wake {
+            raw_sess.set_auto_wake(false);
+        }
         if let Some(ep) = remote_farm_ep {
             raw_sess.set_remote_farm(Some(ep));
         }
@@ -1949,6 +1956,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
     let serial_hint = cli.serial.clone();
     let skip_local_broker = remote_farm_ep.is_some();
     let mut sess = MobileSession::new(loaded.config, cli.serial)?;
+    if cli.no_auto_wake {
+        sess.set_auto_wake(false);
+    }
     if let Some(ep) = remote_farm_ep {
         sess.set_remote_farm(Some(ep));
     }
@@ -1991,6 +2001,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             if let Some((target_serial, platform)) =
                 resolve_broker_target(&sess, serial_hint.as_deref()).await
             {
+                sess.set_preferred_serial(target_serial.clone());
                 ch_target_platform = platform;
                 ch_lease = broker::CliBrokerLease::acquire(
                     &sess.config.clearinghouse,
@@ -4509,6 +4520,7 @@ async fn run_cli_command(
                     serve_watch_backend(Arc::new(backend), config).await?;
                 }
                 ActiveDriver::Android(dev) => {
+                    sess.ensure_android_screen_awake(&dev).await;
                     let config = WatchServerConfig {
                         options: opts,
                         prefer_h264,
@@ -4744,11 +4756,7 @@ async fn run_cli_command(
                 .map_err(|e| anyhow::anyhow!("invalid allowed_wireless_cidrs: {e}"))?;
             let store = PairedDeviceStore::open(default_paired_store_path());
             let paired_records = store.list().unwrap_or_default();
-            let known_ips: Vec<String> = paired_records
-                .iter()
-                .filter(|d| !d.last_ip.is_empty())
-                .map(|d| d.last_ip.clone())
-                .collect();
+            let known_ips = sess.seed_known_ips();
             let opts = DiscoverOptions {
                 subnet,
                 probe_adb_host: probe_adb,
@@ -4913,12 +4921,7 @@ async fn run_cli_command(
                     skip_mdns: false,
                     skip_stickybeak: false,
                     companion_port: port,
-                    known_ips: store
-                        .list()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|d| d.last_ip)
-                        .collect(),
+                    known_ips: sess.seed_known_ips(),
                     ..DiscoverOptions::default()
                 };
                 let report = discover_devices(&opts, &sess.policy, &allowed)
@@ -5664,21 +5667,16 @@ async fn resolve_broker_target(
     sess: &MobileSession,
     preferred: Option<&str>,
 ) -> Option<(String, Option<Platform>)> {
+    if let Some(resolved) = sess.resolve_broker_target_online(preferred).await {
+        return Some(resolved);
+    }
     if let Some(serial) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         return Some((serial.to_string(), None));
     }
     if let Some(runner) = sess.ios_runner_override() {
         return Some((format!("ios-runner:{runner}"), Some(Platform::Ios)));
     }
-    let devices = sess.list_local_devices().await.ok()?;
-    let mut online = devices
-        .into_iter()
-        .filter(|d| d.state == DeviceState::Online);
-    let first = online.next()?;
-    if online.next().is_some() {
-        return None;
-    }
-    Some((first.serial, Some(first.platform)))
+    None
 }
 
 /// Resolves a target device serial for Clearing House check-in without acquiring any local

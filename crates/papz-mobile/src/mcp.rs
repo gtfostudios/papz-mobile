@@ -4571,6 +4571,7 @@ async fn dispatch_ext_tool(
                     .and_then(Value::as_str)
                     .map(String::from),
                 companion_port: COMPANION_DEFAULT_PORT,
+                known_ips: sess.seed_known_ips(),
                 ..DiscoverOptions::default()
             };
             let report = discover_devices(&opts, &sess.policy, &allowed)
