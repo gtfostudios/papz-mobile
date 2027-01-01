@@ -4,13 +4,16 @@
 
 use crate::error::IosError;
 use crate::lockdown::LockdownClient;
-use crate::rsd::{detect_ddi_train, DdiTrain};
+use crate::rsd::{
+    detect_ddi_train, negotiate_ios_capabilities, product_type_default_scale, DdiTrain,
+    IosCapabilities,
+};
 use crate::simctl;
 use crate::usbmux;
-use crate::xctest::{PapzIosRunnerClient, DEFAULT_RUNNER_PORT};
+use crate::xctest::{PapzIosRunnerClient, SnapshotRequestOptions, DEFAULT_RUNNER_PORT};
 use papz_mobile_core::{
     DeviceDetails, DeviceDriver, DeviceInfo, DeviceOrientation, DeviceState, DriverCapabilities,
-    MobileKey, Platform, SystemStateExt, TelemetryExt, TelemetrySummary, Transport,
+    MobileKey, Platform, SystemStateExt, TelemetryExt, TelemetrySummary, Transport, UiSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -23,6 +26,8 @@ pub enum IosTarget {
     Simulator { udid: String },
     /// Physical iPhone/iPad reachable over `usbmuxd` (Linux, macOS, or Windows).
     PhysicalUsb { udid: String, device_id: u32 },
+    /// Direct TCP `PapzIosRunner` endpoint (loopback tunnel, Desktop <-> WSL2 forward, or mock).
+    DirectRunner { id: String, host: String, port: u16 },
 }
 
 impl IosTarget {
@@ -31,6 +36,7 @@ impl IosTarget {
     pub fn udid(&self) -> &str {
         match self {
             Self::Simulator { udid } | Self::PhysicalUsb { udid, .. } => udid.as_str(),
+            Self::DirectRunner { id, .. } => id.as_str(),
         }
     }
 
@@ -40,12 +46,13 @@ impl IosTarget {
         match self {
             Self::Simulator { .. } => Transport::Emulator,
             Self::PhysicalUsb { .. } => Transport::Usb,
+            Self::DirectRunner { .. } => Transport::WirelessTcp,
         }
     }
 }
 
 /// Discovered iOS Simulator or USB-attached physical iOS device.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IosDiscoveredDevice {
     pub target: IosTarget,
     pub info: DeviceInfo,
@@ -55,14 +62,19 @@ pub struct IosDiscoveredDevice {
     pub os_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ddi_train: Option<DdiTrain>,
+    pub capabilities: IosCapabilities,
 }
 
-/// Unified iOS driver wrapping either a macOS Simulator or a USB-attached physical device.
+/// Unified iOS driver wrapping a macOS Simulator, a USB-attached physical device, or a direct
+/// forwarded `PapzIosRunner` TCP endpoint.
 #[derive(Debug, Clone)]
 pub struct IosDevice {
     target: IosTarget,
     runner_port: u16,
-    scale_factor: f32,
+    scale_factor: Option<f32>,
+    product_type: Option<String>,
+    ddi_train: DdiTrain,
+    prefer_coredevice_native: bool,
 }
 
 impl IosDevice {
@@ -72,7 +84,10 @@ impl IosDevice {
         Self {
             target: IosTarget::Simulator { udid: udid.into() },
             runner_port: DEFAULT_RUNNER_PORT,
-            scale_factor: 3.0,
+            scale_factor: None,
+            product_type: None,
+            ddi_train: DdiTrain::Unknown,
+            prefer_coredevice_native: true,
         }
     }
 
@@ -85,17 +100,49 @@ impl IosDevice {
                 device_id,
             },
             runner_port: DEFAULT_RUNNER_PORT,
-            scale_factor: 3.0,
+            scale_factor: None,
+            product_type: None,
+            ddi_train: DdiTrain::Unknown,
+            prefer_coredevice_native: true,
+        }
+    }
+
+    /// Creates a driver targeting a direct TCP `PapzIosRunner` endpoint (e.g., `127.0.0.1:8468`
+    /// or a Desktop <-> WSL2 forwarded runner).
+    #[must_use]
+    pub fn direct_runner(
+        id: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+    ) -> Self {
+        Self {
+            target: IosTarget::DirectRunner {
+                id: id.into(),
+                host: host.into(),
+                port,
+            },
+            runner_port: port,
+            scale_factor: None,
+            product_type: None,
+            ddi_train: DdiTrain::Unknown,
+            prefer_coredevice_native: true,
         }
     }
 
     /// Creates a driver from an explicit [`IosTarget`].
     #[must_use]
     pub fn from_target(target: IosTarget) -> Self {
+        let runner_port = match &target {
+            IosTarget::DirectRunner { port, .. } => *port,
+            _ => DEFAULT_RUNNER_PORT,
+        };
         Self {
             target,
-            runner_port: DEFAULT_RUNNER_PORT,
-            scale_factor: 3.0,
+            runner_port,
+            scale_factor: None,
+            product_type: None,
+            ddi_train: DdiTrain::Unknown,
+            prefer_coredevice_native: true,
         }
     }
 
@@ -106,10 +153,34 @@ impl IosDevice {
         self
     }
 
-    /// Overrides the logical-point to pixel scale factor (e.g. `2.0` or `3.0`).
+    /// Overrides the logical-point to pixel scale factor (e.g. `2.0` on Retina iPads or `3.0` on Pro iPhones).
     #[must_use]
     pub const fn with_scale_factor(mut self, scale_factor: f32) -> Self {
-        self.scale_factor = scale_factor;
+        self.scale_factor = Some(scale_factor);
+        self
+    }
+
+    /// Sets the Apple `ProductType` hint (e.g. `iPad7,5`) used for default scale and memory bounds.
+    #[must_use]
+    pub fn with_product_type(mut self, product_type: impl Into<String>) -> Self {
+        let pt = product_type.into();
+        if !pt.trim().is_empty() {
+            self.product_type = Some(pt);
+        }
+        self
+    }
+
+    /// Sets the detected [`DdiTrain`] hint for capability negotiation.
+    #[must_use]
+    pub const fn with_ddi_train(mut self, ddi_train: DdiTrain) -> Self {
+        self.ddi_train = ddi_train;
+        self
+    }
+
+    /// Controls whether iOS/iPadOS 26+ targets prefer native CoreDevice services over XCTest.
+    #[must_use]
+    pub const fn with_prefer_coredevice_native(mut self, prefer: bool) -> Self {
+        self.prefer_coredevice_native = prefer;
         self
     }
 
@@ -119,10 +190,28 @@ impl IosDevice {
         &self.target
     }
 
-    /// Returns the configured logical-point scale factor.
+    /// Returns the effective logical-point scale factor (explicit override -> product default -> `2.0`).
     #[must_use]
-    pub const fn scale_factor(&self) -> f32 {
+    pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or_else(|| {
+                self.product_type
+                    .as_deref()
+                    .map_or(2.0, product_type_default_scale)
+            })
+    }
+
+    /// Computes negotiated [`IosCapabilities`] from known device metadata and optional runtime scale.
+    #[must_use]
+    pub fn ios_capabilities(&self, runtime_scale: Option<f32>) -> IosCapabilities {
+        negotiate_ios_capabilities(
+            self.ddi_train,
+            self.product_type.as_deref(),
+            runtime_scale.or(self.scale_factor),
+            None,
+            self.prefer_coredevice_native,
+        )
     }
 
     /// Builds a [`PapzIosRunnerClient`] configured for this target's transport and port.
@@ -132,6 +221,120 @@ impl IosDevice {
             IosTarget::Simulator { .. } => PapzIosRunnerClient::new_local(self.runner_port),
             IosTarget::PhysicalUsb { device_id, .. } => {
                 PapzIosRunnerClient::new_usb(*device_id, self.runner_port)
+            }
+            IosTarget::DirectRunner { host, port, .. } => {
+                PapzIosRunnerClient::new_tcp(host.clone(), *port)
+            }
+        }
+    }
+
+    /// Captures a normalized [`UiSnapshot`] with automatic memory-bounded depth/node limits on
+    /// constrained devices (e.g., 6th-gen A10 iPad) and explicit optional target `bundle_id`.
+    pub async fn snapshot_with_options(
+        &self,
+        bundle_id: Option<&str>,
+    ) -> Result<UiSnapshot, IosError> {
+        let caps = self.ios_capabilities(None);
+        let opts = SnapshotRequestOptions {
+            bundle_id: bundle_id.map(ToString::to_string),
+            max_depth: Some(caps.recommended_max_depth),
+            max_nodes: Some(caps.recommended_max_nodes),
+        };
+        self.runner_client()
+            .snapshot_with_options(caps.scale_factor, &opts)
+            .await
+    }
+
+    /// Double-taps at logical point `(x, y)`.
+    pub async fn double_tap(&self, x: i32, y: i32) -> Result<(), IosError> {
+        self.runner_client().double_tap(x as f32, y as f32).await
+    }
+
+    /// Long-presses at logical point `(x, y)` for `duration_ms`.
+    pub async fn long_press(&self, x: i32, y: i32, duration_ms: u32) -> Result<(), IosError> {
+        self.runner_client()
+            .long_press(x as f32, y as f32, duration_ms)
+            .await
+    }
+
+    /// Press-and-drag between two logical points.
+    pub async fn drag(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+    ) -> Result<(), IosError> {
+        self.runner_client()
+            .drag(x1 as f32, y1 as f32, x2 as f32, y2 as f32, duration_ms)
+            .await
+    }
+
+    /// Two-finger pinch/zoom centered on logical point `(cx, cy)`.
+    pub async fn pinch(
+        &self,
+        cx: i32,
+        cy: i32,
+        start_dist: u32,
+        end_dist: u32,
+        duration_ms: u32,
+    ) -> Result<(), IosError> {
+        let start = start_dist.max(1) as f32;
+        let scale = (end_dist.max(1) as f32 / start).clamp(0.1, 10.0);
+        let secs = (duration_ms as f32 / 1000.0).max(0.1);
+        let velocity = ((scale - 1.0).abs() / secs).max(0.25);
+        let signed_velocity = if scale < 1.0 { -velocity } else { velocity };
+        self.runner_client()
+            .pinch(cx as f32, cy as f32, scale, signed_velocity)
+            .await
+    }
+
+    /// Types UTF-8 text with optional clear-first flag.
+    pub async fn type_text_ex(&self, text: &str, clear: bool) -> Result<(), IosError> {
+        self.runner_client().type_text_ex(text, clear).await
+    }
+
+    /// Dismisses the on-screen software keyboard if visible.
+    pub async fn hide_keyboard(&self) -> Result<(), IosError> {
+        self.runner_client().hide_keyboard().await
+    }
+
+    /// Launches or activates an iOS app by bundle identifier.
+    pub async fn launch_app(&self, bundle_id: &str) -> Result<(), IosError> {
+        match &self.target {
+            IosTarget::Simulator { udid } => match simctl::launch_app(udid, bundle_id, &[]).await {
+                Ok(_) => Ok(()),
+                Err(_) => self.runner_client().launch_app(bundle_id).await,
+            },
+            IosTarget::PhysicalUsb { .. } | IosTarget::DirectRunner { .. } => {
+                self.runner_client().launch_app(bundle_id).await
+            }
+        }
+    }
+
+    /// Terminates an iOS app by bundle identifier.
+    pub async fn terminate_app(&self, bundle_id: &str) -> Result<(), IosError> {
+        match &self.target {
+            IosTarget::Simulator { udid } => match simctl::terminate_app(udid, bundle_id).await {
+                Ok(()) => Ok(()),
+                Err(_) => self.runner_client().terminate_app(bundle_id).await,
+            },
+            IosTarget::PhysicalUsb { .. } | IosTarget::DirectRunner { .. } => {
+                self.runner_client().terminate_app(bundle_id).await
+            }
+        }
+    }
+
+    /// Opens a URL / deep link on the iOS target.
+    pub async fn open_url(&self, url: &str) -> Result<(), IosError> {
+        match &self.target {
+            IosTarget::Simulator { udid } => match simctl::open_url(udid, url).await {
+                Ok(()) => Ok(()),
+                Err(_) => self.runner_client().open_url(url).await,
+            },
+            IosTarget::PhysicalUsb { .. } | IosTarget::DirectRunner { .. } => {
+                self.runner_client().open_url(url).await
             }
         }
     }
@@ -251,6 +454,31 @@ impl DeviceDriver for IosDevice {
                     )
                 }
             }
+            IosTarget::DirectRunner { id, host, port } => {
+                let state = if runner_health.is_some() {
+                    DeviceState::Online
+                } else {
+                    DeviceState::Offline
+                };
+                let model = runner_health
+                    .as_ref()
+                    .and_then(|h| h.device_model.clone())
+                    .or_else(|| self.product_type.clone());
+                let os_ver = runner_health.as_ref().and_then(|h| h.os_version.clone());
+                (
+                    DeviceInfo {
+                        serial: id.clone(),
+                        platform: Platform::Ios,
+                        transport: Transport::WirelessTcp,
+                        state,
+                        model,
+                        product: Some("iOS Runner".to_string()),
+                        device_name: Some(format!("{host}:{port}")),
+                        transport_id: Some(format!("{host}:{port}")),
+                    },
+                    os_ver,
+                )
+            }
         };
 
         let (screen_width, screen_height, density_dpi, foreground_package) =
@@ -283,7 +511,9 @@ impl DeviceDriver for IosDevice {
                 Ok(png) => Ok(png),
                 Err(_) => self.runner_client().screenshot_png().await,
             },
-            IosTarget::PhysicalUsb { .. } => self.runner_client().screenshot_png().await,
+            IosTarget::PhysicalUsb { .. } | IosTarget::DirectRunner { .. } => {
+                self.runner_client().screenshot_png().await
+            }
         }
     }
 
@@ -329,7 +559,9 @@ impl SystemStateExt for IosDevice {
                 Ok(text) => Ok(text),
                 Err(_) => self.runner_client().get_clipboard().await,
             },
-            IosTarget::PhysicalUsb { .. } => self.runner_client().get_clipboard().await,
+            IosTarget::PhysicalUsb { .. } | IosTarget::DirectRunner { .. } => {
+                self.runner_client().get_clipboard().await
+            }
         }
     }
 
@@ -339,7 +571,9 @@ impl SystemStateExt for IosDevice {
                 Ok(()) => Ok(()),
                 Err(_) => self.runner_client().set_clipboard(text).await,
             },
-            IosTarget::PhysicalUsb { .. } => self.runner_client().set_clipboard(text).await,
+            IosTarget::PhysicalUsb { .. } | IosTarget::DirectRunner { .. } => {
+                self.runner_client().set_clipboard(text).await
+            }
         }
     }
 
@@ -356,10 +590,12 @@ impl SystemStateExt for IosDevice {
                     simctl::clear_status_bar(udid).await
                 }
             }
-            IosTarget::PhysicalUsb { .. } => Err(IosError::Unsupported(
-                "status-bar demo mode is only supported on macOS iOS Simulators via simctl"
-                    .to_string(),
-            )),
+            IosTarget::PhysicalUsb { .. } | IosTarget::DirectRunner { .. } => {
+                Err(IosError::Unsupported(
+                    "status-bar demo mode is only supported on macOS iOS Simulators via simctl"
+                        .to_string(),
+                ))
+            }
         }
     }
 }
@@ -407,6 +643,13 @@ pub async fn discover_ios_devices() -> Vec<IosDiscoveredDevice> {
             let target = IosTarget::Simulator {
                 udid: sim.udid.clone(),
             };
+            let capabilities = negotiate_ios_capabilities(
+                ddi_train.unwrap_or(DdiTrain::Unknown),
+                Some(&sim.name),
+                None,
+                None,
+                true,
+            );
             let info = DeviceInfo {
                 serial: sim.udid,
                 platform: Platform::Ios,
@@ -423,6 +666,7 @@ pub async fn discover_ios_devices() -> Vec<IosDiscoveredDevice> {
                 runtime: Some(sim.runtime),
                 os_version,
                 ddi_train,
+                capabilities,
             });
         }
     }
@@ -461,6 +705,13 @@ pub async fn discover_ios_devices() -> Vec<IosDiscoveredDevice> {
                     (None, None, None, None, None)
                 };
 
+            let capabilities = negotiate_ios_capabilities(
+                ddi_train.unwrap_or(DdiTrain::Unknown),
+                model.as_deref(),
+                None,
+                None,
+                true,
+            );
             let target = IosTarget::PhysicalUsb {
                 udid: dev.serial.clone(),
                 device_id: dev.device_id,
@@ -481,6 +732,7 @@ pub async fn discover_ios_devices() -> Vec<IosDiscoveredDevice> {
                 runtime: None,
                 os_version,
                 ddi_train,
+                capabilities,
             });
         }
     }

@@ -27,8 +27,8 @@ use papz_mobile_core::{
 };
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_ios::{
-    discover_ios_devices, simctl as ios_simctl, DdiTrain, IosTarget, IosVoiceSttRequest,
-    IosVoiceTtsRequest, PrivacyAction, SimAppearance,
+    discover_ios_devices, simctl as ios_simctl, usbmux as ios_usbmux, DdiTrain, IosTarget,
+    IosVoiceSttRequest, IosVoiceTtsRequest, PrivacyAction, SimAppearance, UsbmuxEndpoint,
 };
 use papz_mobile_media::{
     inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchHandle,
@@ -72,9 +72,13 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Target device serial (USB serial, Wireless IP:port, or emulator-5554)
+    /// Target device serial (USB serial, Wireless IP:port, iOS UDID, or emulator-5554)
     #[arg(long, short = 's', global = true)]
     serial: Option<String>,
+
+    /// Explicit `PapzIosRunner` endpoint (`127.0.0.1:8468`, `<desktop-ip>:8468`, or `usb:<id>[:<port>]`)
+    #[arg(long, global = true, env = "PAPZ_IOS_RUNNER_ADDR")]
+    ios_runner: Option<String>,
 
     /// Target an existing Android display ID (e.g. a virtual display ID created via `vdisplay create`)
     #[arg(long, alias = "display", global = true)]
@@ -1691,6 +1695,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         let mcp_mode = McpMode::from_str_lossy(effective);
         let parsed_caps = McpCapabilities::parse(&caps)?;
         let mut raw_sess = MobileSession::new(loaded.config, cli.serial)?;
+        if cli.ios_runner.is_some() {
+            raw_sess.set_ios_runner_override(cli.ios_runner.clone());
+        }
         if let Some(did) = cli.display_id {
             raw_sess.set_active_display(Some(did));
         }
@@ -1711,6 +1718,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
 
     let serial_hint = cli.serial.clone();
     let mut sess = MobileSession::new(loaded.config, cli.serial)?;
+    if cli.ios_runner.is_some() {
+        sess.set_ios_runner_override(cli.ios_runner.clone());
+    }
     if let Some(did) = cli.display_id {
         sess.set_active_display(Some(did));
     }
@@ -1897,6 +1907,29 @@ async fn run_cli_command(
     match command {
         Commands::Doctor => {
             let ver = sess.adb.server_version().await.ok();
+            let usbmux_ep = match sess.config.ios.usbmuxd_addr.as_deref() {
+                Some(addr) if !addr.trim().is_empty() => {
+                    let trimmed = addr.trim();
+                    if let Some(p) = trimmed.strip_prefix("unix://") {
+                        UsbmuxEndpoint::Unix(PathBuf::from(p))
+                    } else if trimmed.starts_with('/') {
+                        UsbmuxEndpoint::Unix(PathBuf::from(trimmed))
+                    } else {
+                        UsbmuxEndpoint::Tcp(trimmed.to_string())
+                    }
+                }
+                _ => UsbmuxEndpoint::from_env(),
+            };
+            let usbmux_label = match &usbmux_ep {
+                UsbmuxEndpoint::Auto => "auto (/var/run/usbmuxd | 127.0.0.1:27015)".to_string(),
+                UsbmuxEndpoint::Unix(p) => p.display().to_string(),
+                UsbmuxEndpoint::Tcp(addr) => addr.clone(),
+            };
+            let usbmux_ok = ios_usbmux::UsbmuxClient::with_endpoint(usbmux_ep)
+                .with_timeout(std::time::Duration::from_millis(500))
+                .list_usb_devices()
+                .await
+                .is_ok();
             let devices = sess.list_all_devices().await.unwrap_or_default();
             let online = devices
                 .iter()
@@ -1912,6 +1945,9 @@ async fn run_cli_command(
                         "version": env!("CARGO_PKG_VERSION"),
                         "adb_addr": sess.adb.addr(),
                         "adb_protocol_version": ver,
+                        "ios_usbmuxd": usbmux_label,
+                        "ios_usbmuxd_reachable": usbmux_ok,
+                        "ios_runner_override": sess.ios_runner_override(),
                         "config_source": cfg_src,
                         "read_only": sess.policy.read_only,
                         "devices_total": devices.len(),
@@ -1921,10 +1957,12 @@ async fn run_cli_command(
                 ),
                 OutputMode::Ai => {
                     println!(
-                        "@papz-mobile cmd=doctor ver={} adb={} adb_proto={} devices={} online={} ro={}",
+                        "@papz-mobile cmd=doctor ver={} adb={} adb_proto={} usbmuxd={} ios_runner={} devices={} online={} ro={}",
                         env!("CARGO_PKG_VERSION"),
                         sess.adb.addr(),
                         ver.map(|v| v.to_string()).unwrap_or_else(|| "down".to_string()),
+                        if usbmux_ok { "up" } else { "down" },
+                        sanitize_field(sess.ios_runner_override().unwrap_or("-")),
                         devices.len(),
                         online,
                         sess.policy.read_only
@@ -1943,14 +1981,22 @@ async fn run_cli_command(
                 }
                 OutputMode::Human => {
                     println!("papz-mobile v{}", env!("CARGO_PKG_VERSION"));
-                    println!("  config: {}", cfg_src);
+                    println!("  config:  {}", cfg_src);
                     println!(
-                        "  adb:    {} (protocol: {})",
+                        "  adb:     {} (protocol: {})",
                         sess.adb.addr(),
                         ver.map(|v| v.to_string())
                             .unwrap_or_else(|| "unreachable".to_string())
                     );
-                    println!("  policy: read_only={}", sess.policy.read_only);
+                    println!(
+                        "  usbmuxd: {} ({})",
+                        usbmux_label,
+                        if usbmux_ok { "reachable" } else { "unreachable" }
+                    );
+                    if let Some(runner) = sess.ios_runner_override() {
+                        println!("  ios_runner: {runner}");
+                    }
+                    println!("  policy:  read_only={}", sess.policy.read_only);
                     println!("  devices: {} total ({} online)", devices.len(), online);
                     for d in &devices {
                         println!(
@@ -6598,7 +6644,7 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
                 OutputMode::Ai => {
                     println!("@papz-mobile cmd=ios-devices total={}", devs.len());
                     println!(
-                        "#ios_devices[{}/{}]\tudid\tkind\tstate\tmodel\tos\tddi_train",
+                        "#ios_devices[{}/{}]\tudid\tkind\tstate\tmodel\tos\tddi_train\tscale\tbackend\tmem_constrained",
                         devs.len(),
                         devs.len()
                     );
@@ -6606,19 +6652,27 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
                         let kind = match d.target {
                             IosTarget::Simulator { .. } => "simulator",
                             IosTarget::PhysicalUsb { .. } => "usb",
+                            IosTarget::DirectRunner { .. } => "runner",
                         };
                         let train = d
                             .ddi_train
                             .map(ddi_train_label)
                             .unwrap_or("-");
+                        let backend = match d.capabilities.input_backend {
+                            papz_mobile_ios::IosInputBackend::CoreDeviceNativeHid => "coredevice",
+                            papz_mobile_ios::IosInputBackend::XctestRunner => "xctest",
+                        };
                         println!(
-                            "{}\t{}\t{}\t{}\t{}\t{}",
+                            "{}\t{}\t{}\t{}\t{}\t{}\t{:.1}x\t{}\t{}",
                             sanitize_field(&d.info.serial),
                             kind,
                             d.info.state,
                             sanitize_field(d.info.model.as_deref().unwrap_or("-")),
                             sanitize_field(d.os_version.as_deref().unwrap_or("-")),
-                            train
+                            train,
+                            d.capabilities.scale_factor,
+                            backend,
+                            d.capabilities.memory_constrained
                         );
                     }
                 }
@@ -6630,16 +6684,23 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
                             let kind = match d.target {
                                 IosTarget::Simulator { .. } => "simulator",
                                 IosTarget::PhysicalUsb { .. } => "usb",
+                                IosTarget::DirectRunner { .. } => "runner",
                             };
                             let train = d.ddi_train.map(ddi_train_label).unwrap_or("-");
+                            let backend = match d.capabilities.input_backend {
+                                papz_mobile_ios::IosInputBackend::CoreDeviceNativeHid => "coredevice",
+                                papz_mobile_ios::IosInputBackend::XctestRunner => "xctest",
+                            };
                             println!(
-                                "{:<38} platform=ios kind={:<9} {:<8} {:<20} os={:<6} ddi={}",
+                                "{:<38} platform=ios kind={:<9} {:<8} {:<16} os={:<7} ddi={:<9} scale={:.1}x backend={}",
                                 d.info.serial,
                                 kind,
                                 d.info.state,
                                 d.info.model.as_deref().unwrap_or("-"),
                                 d.os_version.as_deref().unwrap_or("-"),
-                                train
+                                train,
+                                d.capabilities.scale_factor,
+                                backend
                             );
                         }
                     }
@@ -6758,14 +6819,22 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
                         .or_else(|| report.simulator.as_ref().map(|s| s.runtime.as_str()))
                         .unwrap_or("-");
                     let train = report.ddi_train.map(ddi_train_label).unwrap_or("-");
+                    let backend = match report.capabilities.input_backend {
+                        papz_mobile_ios::IosInputBackend::CoreDeviceNativeHid => "coredevice",
+                        papz_mobile_ios::IosInputBackend::XctestRunner => "xctest",
+                    };
                     println!(
-                        "@papz-mobile cmd=ios-info udid={} kind={} name={} model={} os={} ddi_train={}",
+                        "@papz-mobile cmd=ios-info udid={} kind={} name={} model={} os={} ddi_train={} scale={:.1}x backend={} mem_constrained={} max_nodes={}",
                         sanitize_field(&report.udid),
                         report.kind,
                         sanitize_field(name),
                         sanitize_field(model),
                         sanitize_field(report.os_version.as_deref().unwrap_or("-")),
-                        train
+                        train,
+                        report.capabilities.scale_factor,
+                        backend,
+                        report.capabilities.memory_constrained,
+                        report.capabilities.recommended_max_nodes
                     );
                 }
                 OutputMode::Human => {
@@ -6779,6 +6848,13 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
                     if let Some(train) = report.ddi_train {
                         println!("  DDI Train:  {}", ddi_train_label(train));
                     }
+                    println!(
+                        "  Profile:    scale={:.1}x mem_constrained={} max_depth={} max_nodes={}",
+                        report.capabilities.scale_factor,
+                        report.capabilities.memory_constrained,
+                        report.capabilities.recommended_max_depth,
+                        report.capabilities.recommended_max_nodes
+                    );
                     if let Some(ld) = &report.lockdown {
                         println!("  Name:       {}", ld.name);
                         println!("  Model:      {} ({})", ld.product_type, ld.device_class);

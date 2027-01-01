@@ -12,11 +12,40 @@ use thiserror::Error;
 #[serde(default)]
 pub struct MobileConfig {
     pub adb: AdbConfig,
+    pub ios: IosConfig,
     pub network: NetworkConfig,
     pub policy: PolicyConfig,
     pub capture: CaptureConfig,
     pub mcp: McpConfig,
     pub clearinghouse: ClearingHouseConfig,
+}
+
+/// `[ios]` physical USB (`usbmuxd`), runner endpoint, and CoreDevice capability preferences.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IosConfig {
+    /// Optional `usbmuxd` override (`unix:///var/run/usbmuxd` or `host:port`, e.g. Windows Desktop `127.0.0.1:27015`).
+    pub usbmuxd_addr: Option<String>,
+    /// Optional direct `PapzIosRunner` endpoint (`127.0.0.1:8468`, `<desktop-ip>:8468`, or `usb:<id>[:<port>]`).
+    pub runner_addr: Option<String>,
+    /// Default on-device/loopback TCP port for `PapzIosRunner` (default `8468`).
+    pub runner_port: u16,
+    /// Optional Personalized Developer Disk Image (`DDI`) cache directory override.
+    pub ddi_dir: Option<String>,
+    /// Prefer native Apple CoreDevice services (`universalhidservice`/`displayservice`) on iOS/iPadOS 26+.
+    pub prefer_coredevice_native: bool,
+}
+
+impl Default for IosConfig {
+    fn default() -> Self {
+        Self {
+            usbmuxd_addr: None,
+            runner_addr: None,
+            runner_port: 8468,
+            ddi_dir: None,
+            prefer_coredevice_native: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -403,6 +432,27 @@ impl MobileConfig {
         if let Some(true) = env.get_bool("no_broker").map_err(ConfigError::Env)? {
             cfg.clearinghouse.enabled = false;
         }
+        if let Some(usbmux) = env.get_string("ios_usbmuxd_addr") {
+            let trimmed = usbmux.trim();
+            cfg.ios.usbmuxd_addr = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(runner) = env.get_string("ios_runner_addr") {
+            let trimmed = runner.trim();
+            cfg.ios.runner_addr = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(port) = env.get_u16("ios_runner_port").map_err(ConfigError::Env)? {
+            cfg.ios.runner_port = port;
+        }
+        if let Some(ddi) = env.get_string("ios_ddi_dir") {
+            let trimmed = ddi.trim();
+            cfg.ios.ddi_dir = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(prefer) = env
+            .get_bool("ios_prefer_coredevice_native")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.ios.prefer_coredevice_native = prefer;
+        }
         // Consumed by CLI/MCP at runtime; never persisted into MobileConfig (keeps `--dump-config` secret-safe).
         let _ = env.get_string("lease");
         let _ = env.get_string("tab");
@@ -425,6 +475,9 @@ impl MobileConfig {
         }
         if self.adb.port == 0 {
             errors.push("adb.port: must be in 1..=65535".to_string());
+        }
+        if self.ios.runner_port == 0 {
+            errors.push("ios.runner_port: must be in 1..=65535".to_string());
         }
         if !(100..=60_000).contains(&self.adb.connect_timeout_ms) {
             errors.push(format!(

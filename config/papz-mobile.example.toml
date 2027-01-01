@@ -9,6 +9,16 @@ connect_timeout_ms = 3000
 command_timeout_ms = 15000
 auto_start_server = true
 
+[ios]
+# Optional usbmuxd endpoint override (e.g., Windows AMDS "127.0.0.1:27015" or "<desktop-lan-ip>:27015" from WSL2)
+# usbmuxd_addr = "127.0.0.1:27015"
+# Optional direct PapzIosRunner address ("127.0.0.1:8468", "usb:1:8468", etc.)
+# runner_addr = "127.0.0.1:8468"
+runner_port = 8468
+# Prefer native CoreDevice services (universalhidservice/displayservice) on iOS/iPadOS 26+;
+# older devices such as iPad 6th gen (iPadOS 17.7.x) automatically use PapzIosRunner over XCTest.
+prefer_coredevice_native = true
+
 [network]
 # Wireless ADB connect/pair targets MUST fall inside these LAN/loopback CIDRs.
 allowed_wireless_cidrs = [

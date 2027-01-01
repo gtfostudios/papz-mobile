@@ -27,7 +27,7 @@ pub use clearinghouse::{
     DEFAULT_STARVATION_THRESHOLD_MS, DEFAULT_WAIT_TIMEOUT_SECS,
 };
 pub use config::{
-    AdbConfig, CaptureConfig, ClearingHouseConfig, ConfigError, LoadedConfig, McpConfig,
+    AdbConfig, CaptureConfig, ClearingHouseConfig, ConfigError, IosConfig, LoadedConfig, McpConfig,
     MobileConfig, NetworkConfig, PolicyConfig,
 };
 pub use driver::{

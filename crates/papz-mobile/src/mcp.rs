@@ -3030,7 +3030,8 @@ async fn dispatch_device_tool(
                 .get("max_chars")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            let (snap, mut text) = sess.snapshot(serial, diff, include_all, max_chars).await?;
+            let (snap, mut text) =
+                Box::pin(sess.snapshot(serial, diff, include_all, max_chars)).await?;
             let meta = json!({
                 "keyboard_visible": snap.keyboard_visible,
                 "blocking_dialog": snap.blocking_dialog,
@@ -3052,9 +3053,10 @@ async fn dispatch_device_tool(
                 .map(|v| v as u32);
             let settle = args.get("settle").and_then(Value::as_bool).unwrap_or(false);
             let path = args.get("path").and_then(Value::as_str).map(Path::new);
-            let (img, hint) = sess
-                .screenshot_cropped(serial, ref_id, clip, fmt, quality, max_dim, settle, path)
-                .await?;
+            let (img, hint) = Box::pin(sess.screenshot_cropped(
+                serial, ref_id, clip, fmt, quality, max_dim, settle, path,
+            ))
+            .await?;
             let meta = format!(
                 "Screenshot captured: {}x{} ({}, {} bytes, dhash={})\n{}",
                 img.width,
@@ -3077,9 +3079,8 @@ async fn dispatch_device_tool(
                 .and_then(Value::as_u64)
                 .unwrap_or(40) as usize;
             let path = args.get("path").and_then(Value::as_str).map(Path::new);
-            let (_, annotated) = sess
-                .annotate(serial, fmt, None, max_dim, max_marks, path)
-                .await?;
+            let (_, annotated) =
+                Box::pin(sess.annotate(serial, fmt, None, max_dim, max_marks, path)).await?;
             let mut legend = format!(
                 "Set-of-Mark screenshot ({}x{}, {} marks):\n",
                 annotated.image.width,
@@ -3129,9 +3130,15 @@ async fn dispatch_device_tool(
             } else {
                 None
             };
-            let (x, y) = sess
-                .tap_ex(serial, ref_id, selector.as_ref(), coords, double_tap, long_press)
-                .await?;
+            let (x, y) = Box::pin(sess.tap_ex(
+                serial,
+                ref_id,
+                selector.as_ref(),
+                coords,
+                double_tap,
+                long_press,
+            ))
+            .await?;
             let verb = if double_tap {
                 "Double-tapped"
             } else if long_press.is_some() {
@@ -3141,8 +3148,7 @@ async fn dispatch_device_tool(
             };
             let mut out = vec![text_block(format!("{verb} ({x}, {y})"))];
             if return_snapshot {
-                let delta = sess
-                    .capture_action_delta(serial, prev.as_ref(), max_chars)
+                let delta = Box::pin(sess.capture_action_delta(serial, prev.as_ref(), max_chars))
                     .await?;
                 out.push(text_block(format_delta_text(&delta)));
             }
@@ -3171,15 +3177,14 @@ async fn dispatch_device_tool(
             } else {
                 None
             };
-            sess.type_text_ex(serial, ref_id, selector.as_ref(), text, clear, submit)
+            Box::pin(sess.type_text_ex(serial, ref_id, selector.as_ref(), text, clear, submit))
                 .await?;
             let mut out = vec![text_block(format!(
                 "Typed {} chars (clear={clear}, submit={submit})",
                 text.chars().count()
             ))];
             if return_snapshot {
-                let delta = sess
-                    .capture_action_delta(serial, prev.as_ref(), max_chars)
+                let delta = Box::pin(sess.capture_action_delta(serial, prev.as_ref(), max_chars))
                     .await?;
                 out.push(text_block(format_delta_text(&delta)));
             }
@@ -3205,21 +3210,20 @@ async fn dispatch_device_tool(
             };
 
             let msg = if hide_kb {
-                sess.hide_keyboard(serial).await?;
+                Box::pin(sess.hide_keyboard(serial)).await?;
                 "Keyboard dismissed (if visible)".to_string()
             } else {
                 let key = args
                     .get("key")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("mobile_key requires 'key' or 'hide_keyboard: true'"))?;
-                let parsed = sess.press_key(serial, key).await?;
+                let parsed = Box::pin(sess.press_key(serial, key)).await?;
                 format!("Pressed key {parsed:?}")
             };
 
             let mut out = vec![text_block(msg)];
             if return_snapshot {
-                let delta = sess
-                    .capture_action_delta(serial, prev.as_ref(), max_chars)
+                let delta = Box::pin(sess.capture_action_delta(serial, prev.as_ref(), max_chars))
                     .await?;
                 out.push(text_block(format_delta_text(&delta)));
             }
@@ -3242,11 +3246,10 @@ async fn dispatch_device_tool(
             } else {
                 None
             };
-            let out_msg = sess.launch(serial, pkg, act, uri).await?;
+            let out_msg = Box::pin(sess.launch(serial, pkg, act, uri)).await?;
             let mut out = vec![text_block(out_msg)];
             if return_snapshot {
-                let delta = sess
-                    .capture_action_delta(serial, prev.as_ref(), max_chars)
+                let delta = Box::pin(sess.capture_action_delta(serial, prev.as_ref(), max_chars))
                     .await?;
                 out.push(text_block(format_delta_text(&delta)));
             }

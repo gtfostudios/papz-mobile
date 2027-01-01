@@ -44,11 +44,30 @@ pub struct RunnerHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+/// Optional query parameters for `GET /snapshot` on `PapzIosRunner`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotRequestOptions {
+    /// Explicit iOS bundle identifier to inspect (e.g. `com.apple.mobilesafari`).
+    pub bundle_id: Option<String>,
+    /// Maximum accessibility tree depth to serialize (recommended `24` on 2 GiB A10 iPads).
+    pub max_depth: Option<u16>,
+    /// Maximum accessibility nodes to serialize (recommended `350` on 2 GiB A10 iPads).
+    pub max_nodes: Option<usize>,
 }
 
 /// System alert action dispatched via `POST /alert`.
@@ -133,9 +152,16 @@ impl PapzIosRunnerClient {
     /// Connects to a runner listening on `127.0.0.1:<port>`.
     #[must_use]
     pub fn new_local(port: u16) -> Self {
+        Self::new_tcp("127.0.0.1", port)
+    }
+
+    /// Connects to a runner listening on an explicit TCP `host:port` (e.g., loopback or
+    /// Windows Desktop <-> WSL2 forwarded endpoint).
+    #[must_use]
+    pub fn new_tcp(host: impl Into<String>, port: u16) -> Self {
         Self {
             transport: RunnerTransport::Tcp {
-                host: "127.0.0.1".to_string(),
+                host: host.into(),
                 port,
             },
             io_timeout: Duration::from_secs(10),
@@ -178,14 +204,49 @@ impl PapzIosRunnerClient {
 
     /// Fetches the raw iOS accessibility tree JSON from `GET /snapshot`.
     pub async fn snapshot_raw(&self) -> Result<String, IosError> {
-        let body = self.request_ok_bytes("GET", "/snapshot", None).await?;
+        self.snapshot_raw_with_options(&SnapshotRequestOptions::default())
+            .await
+    }
+
+    /// Fetches the raw iOS accessibility tree JSON from `GET /snapshot` with optional target
+    /// bundle ID and depth/node bounds (useful for memory-constrained A10 iPads).
+    pub async fn snapshot_raw_with_options(
+        &self,
+        opts: &SnapshotRequestOptions,
+    ) -> Result<String, IosError> {
+        let mut params = Vec::new();
+        if let Some(bundle_id) = opts.bundle_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            params.push(format!("bundle_id={}", percent_encode_query(bundle_id.trim())));
+        }
+        if let Some(max_depth) = opts.max_depth {
+            params.push(format!("max_depth={max_depth}"));
+        }
+        if let Some(max_nodes) = opts.max_nodes {
+            params.push(format!("max_nodes={max_nodes}"));
+        }
+        let path = if params.is_empty() {
+            "/snapshot".to_string()
+        } else {
+            format!("/snapshot?{}", params.join("&"))
+        };
+        let body = self.request_ok_bytes("GET", &path, None).await?;
         String::from_utf8(body)
             .map_err(|e| IosError::Protocol(format!("runner /snapshot is not valid UTF-8: {e}")))
     }
 
     /// Fetches `GET /snapshot` and parses it into a normalized [`UiSnapshot`].
     pub async fn snapshot(&self, scale_factor: f32) -> Result<UiSnapshot, IosError> {
-        let raw = self.snapshot_raw().await?;
+        self.snapshot_with_options(scale_factor, &SnapshotRequestOptions::default())
+            .await
+    }
+
+    /// Fetches `GET /snapshot` with explicit options and parses it into a normalized [`UiSnapshot`].
+    pub async fn snapshot_with_options(
+        &self,
+        scale_factor: f32,
+        opts: &SnapshotRequestOptions,
+    ) -> Result<UiSnapshot, IosError> {
+        let raw = self.snapshot_raw_with_options(opts).await?;
         parse_ios_ax_tree_json(&raw, scale_factor)
     }
 
@@ -220,6 +281,79 @@ impl PapzIosRunnerClient {
         Ok(())
     }
 
+    /// Dispatches a double-tap at logical point `(x, y)` via `POST /double_tap`
+    /// (falling back to two quick `/tap` calls if an older runner returns HTTP 404).
+    pub async fn double_tap(&self, x: f32, y: f32) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "x": x, "y": y });
+        match self
+            .request_ok_bytes("POST", "/double_tap", Some(&payload))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(IosError::RunnerHttp { status: 404, .. }) => {
+                self.tap(x, y).await?;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                self.tap(x, y).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Dispatches a long-press at logical point `(x, y)` for `duration_ms` via `POST /long_press`
+    /// (falling back to an in-place `/swipe` if an older runner returns HTTP 404).
+    pub async fn long_press(&self, x: f32, y: f32, duration_ms: u32) -> Result<(), IosError> {
+        let hold = duration_ms.clamp(250, 5_000);
+        let payload = serde_json::json!({ "x": x, "y": y, "duration_ms": hold });
+        match self
+            .request_ok_bytes("POST", "/long_press", Some(&payload))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(IosError::RunnerHttp { status: 404, .. }) => self.swipe(x, y, x, y, hold).await,
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Dispatches a press-and-drag gesture between two logical points via `POST /drag`
+    /// (falling back to `/swipe` if an older runner returns HTTP 404).
+    pub async fn drag(
+        &self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        duration_ms: u32,
+    ) -> Result<(), IosError> {
+        let payload = serde_json::json!({
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "duration_ms": duration_ms,
+        });
+        match self.request_ok_bytes("POST", "/drag", Some(&payload)).await {
+            Ok(_) => Ok(()),
+            Err(IosError::RunnerHttp { status: 404, .. }) => {
+                self.swipe(x1, y1, x2, y2, duration_ms).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Dispatches a 2-finger pinch/zoom via `POST /pinch`.
+    pub async fn pinch(&self, cx: f32, cy: f32, scale: f32, velocity: f32) -> Result<(), IosError> {
+        let payload = serde_json::json!({
+            "x": cx,
+            "y": cy,
+            "scale": scale,
+            "velocity": velocity,
+        });
+        let _ = self
+            .request_ok_bytes("POST", "/pinch", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
     /// Dispatches a swipe between two logical points via `POST /swipe`.
     pub async fn swipe(
         &self,
@@ -244,9 +378,47 @@ impl PapzIosRunnerClient {
 
     /// Types UTF-8 text into the focused element via `POST /type`.
     pub async fn type_text(&self, text: &str) -> Result<(), IosError> {
-        let payload = serde_json::json!({ "text": text });
+        self.type_text_ex(text, false).await
+    }
+
+    /// Types UTF-8 text into the focused element via `POST /type`, optionally clearing existing text.
+    pub async fn type_text_ex(&self, text: &str, clear: bool) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "text": text, "clear": clear });
         let _ = self
             .request_ok_bytes("POST", "/type", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Dismisses the on-screen software keyboard via `POST /hide_keyboard`.
+    pub async fn hide_keyboard(&self) -> Result<(), IosError> {
+        let _ = self.request_ok_bytes("POST", "/hide_keyboard", None).await?;
+        Ok(())
+    }
+
+    /// Activates or launches an iOS app by `bundle_id` via `POST /app/launch`.
+    pub async fn launch_app(&self, bundle_id: &str) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "bundle_id": bundle_id });
+        let _ = self
+            .request_ok_bytes("POST", "/app/launch", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Terminates an iOS app by `bundle_id` via `POST /app/terminate`.
+    pub async fn terminate_app(&self, bundle_id: &str) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "bundle_id": bundle_id });
+        let _ = self
+            .request_ok_bytes("POST", "/app/terminate", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Opens a deep link or URL via `POST /app/open_url`.
+    pub async fn open_url(&self, url: &str) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "url": url });
+        let _ = self
+            .request_ok_bytes("POST", "/app/open_url", Some(&payload))
             .await?;
         Ok(())
     }
@@ -331,7 +503,9 @@ impl PapzIosRunnerClient {
     /// Queries optional runtime telemetry from `GET /telemetry`.
     pub async fn telemetry(&self, package: Option<&str>) -> Result<TelemetrySummary, IosError> {
         let path = match package {
-            Some(pkg) if !pkg.is_empty() => format!("/telemetry?bundle_id={pkg}"),
+            Some(pkg) if !pkg.is_empty() => {
+                format!("/telemetry?bundle_id={}", percent_encode_query(pkg))
+            }
             _ => "/telemetry".to_string(),
         };
         let body = self.request_ok_bytes("GET", &path, None).await?;
@@ -430,6 +604,19 @@ impl PapzIosRunnerClient {
     }
 }
 
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 async fn exchange_http11<S>(
     stream: &mut S,
     host: &str,
@@ -465,7 +652,8 @@ where
         .map_err(|_| IosError::Timeout("runner HTTP flush timed out".to_string()))??;
 
     let mut raw = Vec::with_capacity(4096);
-    let mut buf = [0u8; 8192];
+    // Heap-allocate the read buffer so `exchange_http11` stays tiny inside nested async state machines.
+    let mut buf = vec![0u8; 8192];
     loop {
         match timeout(io_timeout, stream.read(&mut buf)).await {
             Ok(Ok(0)) => break,

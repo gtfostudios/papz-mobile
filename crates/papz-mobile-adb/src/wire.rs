@@ -578,7 +578,8 @@ async fn read_length_prefixed_string(
 
 async fn read_to_end_capped(stream: &mut TcpStream, max_bytes: usize) -> Result<Vec<u8>, AdbError> {
     let mut out = Vec::with_capacity(4096);
-    let mut buf = [0u8; 16 * 1024];
+    // Heap-allocate the 16 KiB scratch buffer to keep nested async state machines off the stack.
+    let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = stream.read(&mut buf).await?;
         if n == 0 {

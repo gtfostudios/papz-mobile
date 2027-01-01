@@ -1,0 +1,63 @@
+name: PapzIosRunner
+options:
+  bundleIdPrefix: com.gtfostudios.papzmobile
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+
+packages:
+  PapzIosRunnerPkg:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: "NO"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+
+targets:
+  PapzRunnerHost:
+    type: application
+    platform: iOS
+    sources:
+      - path: AppHost
+        excludes:
+          - Info.plist
+    info:
+      path: AppHost/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gtfostudios.papzmobile.runnerhost
+        GENERATE_INFOPLIST_FILE: "NO"
+
+  PapzIosRunnerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+        excludes:
+          - Info.plist
+    info:
+      path: UITests/Info.plist
+    dependencies:
+      - target: PapzRunnerHost
+      - package: PapzIosRunnerPkg
+        product: PapzIosRunner
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gtfostudios.papzmobile.runneruitests
+        TEST_TARGET_NAME: PapzRunnerHost
+        GENERATE_INFOPLIST_FILE: "NO"
+
+schemes:
+  PapzIosRunnerUITests:
+    build:
+      targets:
+        PapzRunnerHost: all
+        PapzIosRunnerUITests: [test]
+    test:
+      targets:
+        - PapzIosRunnerUITests

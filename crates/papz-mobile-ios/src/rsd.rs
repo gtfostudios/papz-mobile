@@ -4,6 +4,7 @@
 
 use crate::error::IosError;
 use crate::plist::PlistValue;
+use papz_mobile_core::Rect;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -407,6 +408,193 @@ pub fn strip_displayservice_hevc_trailer(frame: &[u8]) -> &[u8] {
         .unwrap_or(frame)
 }
 
+/// Input dispatch backend negotiated for a physical or simulated iOS target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IosInputBackend {
+    /// XCTest companion runner (`ios/PapzIosRunner`) over `usbmuxd` or loopback HTTP/1.1.
+    XctestRunner,
+    /// Native Apple CoreDevice `com.apple.coredevice.universalhidservice` (iOS/iPadOS 26+).
+    CoreDeviceNativeHid,
+}
+
+/// Screen capture / streaming backend negotiated for an iOS target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IosDisplayBackend {
+    /// XCTest `XCUIScreen.main.screenshot()` PNG capture (universal iOS 15–26+).
+    XctestScreenshot,
+    /// Native Apple CoreDevice `displayservice` / `screencaptureservice` (iOS/iPadOS 26+).
+    CoreDeviceDisplayService,
+}
+
+/// Offline on-device speech-to-text backend available on the iOS target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IosVoiceSttBackend {
+    /// iOS 13–25 on-device `SFSpeechURLRecognitionRequest(requiresOnDeviceRecognition = true)`.
+    SfSpeechRecognizerOnDevice,
+    /// iOS/iPadOS 26+ `SpeechAnalyzer` + `SpeechTranscriber`.
+    SpeechAnalyzer,
+}
+
+/// Negotiated capability profile for an iOS/iPadOS device.
+///
+/// Allows `papz-mobile` to run reliably on older iPads (e.g., 6th-gen iPad A10 on iPadOS 17.7.x
+/// with 2.0x Retina scale and 2 GiB RAM) while automatically unlocking native CoreDevice
+/// services and higher tree budgets on newer iPadOS/iOS 26+ hardware.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IosCapabilities {
+    pub ddi_train: DdiTrain,
+    pub input_backend: IosInputBackend,
+    pub display_backend: IosDisplayBackend,
+    pub voice_stt_backend: IosVoiceSttBackend,
+    pub native_hid: bool,
+    pub display_service: bool,
+    pub pasteboard_pull: bool,
+    pub scale_factor: f32,
+    pub memory_constrained: bool,
+    pub recommended_max_depth: u16,
+    pub recommended_max_nodes: usize,
+}
+
+/// Returns the default Retina scale factor (`pt -> px`) for a known Apple `ProductType`
+/// (e.g. `iPad7,5` -> `2.0`, `iPhone16,2` -> `3.0`).
+#[must_use]
+pub fn product_type_default_scale(product_type: &str) -> f32 {
+    let pt = product_type.trim();
+    if pt.is_empty() {
+        return 2.0;
+    }
+    // All Retina iPads (6th-gen iPad7,5/7,6 through M4 iPad Pro iPad16,x) use 2.0x logical scale.
+    if pt.starts_with("iPad") {
+        return 2.0;
+    }
+    if let Some(rest) = pt.strip_prefix("iPhone") {
+        if let Some((major_s, minor_s)) = rest.split_once(',') {
+            if let (Ok(major), Ok(minor)) = (major_s.parse::<u32>(), minor_s.parse::<u32>()) {
+                // iPhone XR (11,8), iPhone 11 (12,1), SE 2/3 (12,8 / 14,6), and older non-Plus
+                // LCD iPhones (<= 10,5 except Plus/X) use 2.0x; OLED/Pro models use 3.0x.
+                let is_2x_lcd = (major == 11 && minor == 8)
+                    || (major == 12 && (minor == 1 || minor == 8))
+                    || (major == 14 && minor == 6)
+                    || (major <= 9 && minor % 2 == 1)
+                    || (major == 10 && (minor == 1 || minor == 4));
+                return if is_2x_lcd { 2.0 } else { 3.0 };
+            }
+        }
+        return 3.0;
+    }
+    2.0
+}
+
+/// Returns `true` for older <= 2–3 GiB RAM Apple devices (e.g. 6th-gen iPad `iPad7,5`/`iPad7,6`
+/// on A10 Fusion) where bounding AX snapshot depth/node count prevents XCTest Jetsam stalls.
+#[must_use]
+pub fn is_memory_constrained_product(product_type: &str) -> bool {
+    let pt = product_type.trim();
+    if let Some(rest) = pt.strip_prefix("iPad") {
+        if let Some((major_s, _)) = rest.split_once(',') {
+            if let Ok(major) = major_s.parse::<u32>() {
+                // iPad1..7 covers up through 6th/7th-gen A10 iPads (2-3 GiB RAM).
+                return major <= 7;
+            }
+        }
+    }
+    if let Some(rest) = pt.strip_prefix("iPhone") {
+        if let Some((major_s, _)) = rest.split_once(',') {
+            if let Ok(major) = major_s.parse::<u32>() {
+                // iPhone1..10 covers up through iPhone 8 / X (2-3 GiB RAM).
+                return major <= 10;
+            }
+        }
+    }
+    false
+}
+
+/// Computes the negotiated [`IosCapabilities`] for a target given its DDI train, optional
+/// `ProductType`, optional live runner scale factor, optional RSD handshake, and user preference
+/// for native CoreDevice services on iOS/iPadOS 26+.
+#[must_use]
+pub fn negotiate_ios_capabilities(
+    train: DdiTrain,
+    product_type: Option<&str>,
+    runtime_scale: Option<f32>,
+    rsd: Option<&RsdHandshake>,
+    prefer_coredevice_native: bool,
+) -> IosCapabilities {
+    let effective_train = rsd
+        .map(|h| h.ddi_train)
+        .filter(|t| *t != DdiTrain::Unknown)
+        .unwrap_or(train);
+
+    let native_hid = rsd
+        .map(|h| h.has_service("com.apple.coredevice.universalhidservice"))
+        .unwrap_or_else(|| effective_train.supports_native_hid());
+    let display_service = rsd
+        .map(|h| {
+            h.has_service("com.apple.coredevice.displayservice")
+                || h.has_service("com.apple.coredevice.screencaptureservice")
+        })
+        .unwrap_or_else(|| effective_train.supports_display_service());
+    let pasteboard_pull = rsd
+        .map(|h| h.has_service("com.apple.coredevice.pasteboardservice"))
+        .unwrap_or_else(|| effective_train.supports_pasteboard_pull());
+
+    let input_backend = if prefer_coredevice_native && native_hid {
+        IosInputBackend::CoreDeviceNativeHid
+    } else {
+        IosInputBackend::XctestRunner
+    };
+    let display_backend = if prefer_coredevice_native && display_service {
+        IosDisplayBackend::CoreDeviceDisplayService
+    } else {
+        IosDisplayBackend::XctestScreenshot
+    };
+    let voice_stt_backend = if effective_train == DdiTrain::Ios26Plus {
+        IosVoiceSttBackend::SpeechAnalyzer
+    } else {
+        IosVoiceSttBackend::SfSpeechRecognizerOnDevice
+    };
+
+    let scale_factor = runtime_scale
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| product_type.map_or(2.0, product_type_default_scale));
+
+    let memory_constrained = product_type.is_some_and(is_memory_constrained_product);
+    let (recommended_max_depth, recommended_max_nodes) = if memory_constrained {
+        (24, 350)
+    } else {
+        (64, 1500)
+    };
+
+    IosCapabilities {
+        ddi_train: effective_train,
+        input_backend,
+        display_backend,
+        voice_stt_backend,
+        native_hid,
+        display_service,
+        pasteboard_pull,
+        scale_factor,
+        memory_constrained,
+        recommended_max_depth,
+        recommended_max_nodes,
+    }
+}
+
+/// Converts a logical-point (`pt`) [`Rect`] into physical screenshot pixels (`px`).
+#[must_use]
+pub fn scale_rect_pt_to_px(rect: Rect, scale_factor: f32) -> Rect {
+    let scale = sanitize_scale(scale_factor);
+    Rect::new(
+        (rect.left as f32 * scale).round() as i32,
+        (rect.top as f32 * scale).round() as i32,
+        (rect.right as f32 * scale).round() as i32,
+        (rect.bottom as f32 * scale).round() as i32,
+    )
+}
+
 /// Converts iOS logical point (`pt`) coordinates into physical screenshot pixels (`px`).
 #[must_use]
 pub fn scale_pt_to_px(x_pt: f32, y_pt: f32, scale_factor: f32) -> (i32, i32) {
@@ -524,6 +712,55 @@ mod tests {
         let (x_pt, y_pt) = scale_px_to_pt(1179, 2556, 3.0);
         assert!((x_pt - 393.0).abs() < 1e-4);
         assert!((y_pt - 852.0).abs() < 1e-4);
+
+        let scaled = scale_rect_pt_to_px(Rect::new(10, 20, 110, 70), 2.0);
+        assert_eq!(scaled, Rect::new(20, 40, 220, 140));
+    }
+
+    #[test]
+    fn negotiates_capabilities_for_ipad_6th_gen_17_7_11_and_future_ipad_pro_26() {
+        // 6th-gen iPad (A10 Fusion, iPad7,5) on iPadOS 17.7.11: 2.0x Retina, 2 GiB RAM, XCTest runner.
+        let train_old = detect_ddi_train("17.7.11");
+        assert_eq!(train_old, DdiTrain::Ios17To18);
+        let old_caps = negotiate_ios_capabilities(train_old, Some("iPad7,5"), None, None, true);
+        assert_eq!(old_caps.input_backend, IosInputBackend::XctestRunner);
+        assert_eq!(old_caps.display_backend, IosDisplayBackend::XctestScreenshot);
+        assert_eq!(
+            old_caps.voice_stt_backend,
+            IosVoiceSttBackend::SfSpeechRecognizerOnDevice
+        );
+        assert!(!old_caps.native_hid);
+        assert_eq!(old_caps.scale_factor, 2.0);
+        assert!(old_caps.memory_constrained);
+        assert_eq!(old_caps.recommended_max_depth, 24);
+        assert_eq!(old_caps.recommended_max_nodes, 350);
+
+        // Future M-series iPad Pro (iPad16,6) on iPadOS 26.1: 2.0x Retina, native CoreDevice + SpeechAnalyzer.
+        let train_new = detect_ddi_train("26.1");
+        assert_eq!(train_new, DdiTrain::Ios26Plus);
+        let new_caps = negotiate_ios_capabilities(train_new, Some("iPad16,6"), None, None, true);
+        assert_eq!(new_caps.input_backend, IosInputBackend::CoreDeviceNativeHid);
+        assert_eq!(
+            new_caps.display_backend,
+            IosDisplayBackend::CoreDeviceDisplayService
+        );
+        assert_eq!(new_caps.voice_stt_backend, IosVoiceSttBackend::SpeechAnalyzer);
+        assert!(new_caps.native_hid);
+        assert!(new_caps.display_service);
+        assert!(new_caps.pasteboard_pull);
+        assert_eq!(new_caps.scale_factor, 2.0);
+        assert!(!new_caps.memory_constrained);
+        assert_eq!(new_caps.recommended_max_depth, 64);
+        assert_eq!(new_caps.recommended_max_nodes, 1500);
+
+        // When user explicitly disables native CoreDevice preference, iOS 26+ falls back to XCTest cleanly.
+        let fallback_caps =
+            negotiate_ios_capabilities(train_new, Some("iPad16,6"), None, None, false);
+        assert_eq!(fallback_caps.input_backend, IosInputBackend::XctestRunner);
+        assert_eq!(
+            fallback_caps.display_backend,
+            IosDisplayBackend::XctestScreenshot
+        );
     }
 
     #[test]

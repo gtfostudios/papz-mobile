@@ -28,11 +28,13 @@ pub use lockdown::{
 pub use plist::PlistValue;
 pub use rsd::{
     ddi_cache_dir, detect_ddi_train, inspect_ddi_cache_at, inspect_local_ddi_cache,
-    parse_rsd_handshake, scale_pt_to_px, scale_px_to_pt, strip_displayservice_hevc_trailer,
-    DdiCacheStatus, DdiTrain, RsdHandshake, RsdService, COREDEVICE_SERVICES_IOS17_18,
-    COREDEVICE_SERVICES_IOS26_ADDED, COREDEVICE_SERVICES_IOS26_PLUS, DDI_TRAIN_IOS17_18_BUILD,
-    DDI_TRAIN_IOS26_PLUS_BUILD, DISPLAYSERVICE_HEVC_TRAILER, DVT_DTX_CHANNELS,
-    PAPZ_IOS_DDI_DIR_ENV,
+    is_memory_constrained_product, negotiate_ios_capabilities, parse_rsd_handshake,
+    product_type_default_scale, scale_pt_to_px, scale_px_to_pt, scale_rect_pt_to_px,
+    strip_displayservice_hevc_trailer, DdiCacheStatus, DdiTrain, IosCapabilities,
+    IosDisplayBackend, IosInputBackend, IosVoiceSttBackend, RsdHandshake, RsdService,
+    COREDEVICE_SERVICES_IOS17_18, COREDEVICE_SERVICES_IOS26_ADDED, COREDEVICE_SERVICES_IOS26_PLUS,
+    DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD, DISPLAYSERVICE_HEVC_TRAILER,
+    DVT_DTX_CHANNELS, PAPZ_IOS_DDI_DIR_ENV,
 };
 pub use simctl::{
     add_media, boot, clear_status_bar, install_app, launch_app, list_simulators, open_url,
@@ -49,5 +51,5 @@ pub use usbmux::{
 pub use xctest::{
     parse_ios_ax_tree_json, AlertAction, AlertResponse, IosVoiceSttRequest, IosVoiceSttResponse,
     IosVoiceTtsRequest, IosVoiceTtsResponse, PapzIosRunnerClient, RunnerHealth, RunnerTransport,
-    DEFAULT_RUNNER_PORT,
+    SnapshotRequestOptions, DEFAULT_RUNNER_PORT,
 };

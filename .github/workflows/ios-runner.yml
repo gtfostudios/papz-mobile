@@ -1,0 +1,67 @@
+name: iOS Runner Build (Zero-Mac Artifact)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/PapzIosRunner/**"
+      - ".github/workflows/ios-runner.yml"
+  pull_request:
+    paths:
+      - "ios/PapzIosRunner/**"
+      - ".github/workflows/ios-runner.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ios-runner:
+    name: Build Unsigned PapzIosRunner (iOS 15+ Universal iPhone/iPad)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Verify Swift Package compiles
+        working-directory: ios/PapzIosRunner
+        run: swift build
+
+      - name: Generate Xcode project
+        working-directory: ios/PapzIosRunner
+        run: xcodegen generate
+
+      - name: Build unsigned iphoneos UI test runner (iPadOS/iOS 15-26+)
+        working-directory: ios/PapzIosRunner
+        run: |
+          xcodebuild build-for-testing \
+            -project PapzIosRunner.xcodeproj \
+            -scheme PapzIosRunnerUITests \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned runner bundle (.ipa + .xctestrun)
+        working-directory: ios/PapzIosRunner
+        run: |
+          mkdir -p dist/Payload
+          RUNNER_APP=$(find build/iphoneos/Build/Products/Debug-iphoneos -maxdepth 1 -name "*UITests-Runner.app" | head -n 1)
+          if [ -z "$RUNNER_APP" ]; then
+            echo "ERROR: Runner .app not found"
+            exit 1
+          fi
+          cp -R "$RUNNER_APP" dist/Payload/
+          (cd dist && zip -qr PapzIosRunnerUITests-Runner-unsigned.ipa Payload)
+          cp build/iphoneos/Build/Products/*.xctestrun dist/ || true
+          ls -lh dist/
+
+      - name: Upload unsigned iOS runner artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: papz-ios-runner-unsigned
+          path: |
+            ios/PapzIosRunner/dist/PapzIosRunnerUITests-Runner-unsigned.ipa
+            ios/PapzIosRunner/dist/*.xctestrun
+          retention-days: 30

@@ -13,21 +13,22 @@ use papz_mobile_core::{
     assign_broadcast, assign_shards_round_robin, atomic_write_file, default_fleet_lock_dir,
     default_lease_store_path, default_local_approver_key_path, ensure_confined_output_path,
     now_unix_secs, redact_secrets, scrub_untrusted_text, try_acquire_device_lock, CidrSet,
-    CoordScaleHint, CropRegion, DeviceDetails, DeviceDriver, DeviceFleetLock,
-    DeviceInfo, DeviceLease, DeviceState, FleetDeviceOutcome, FleetDeviceTarget, FleetRunReport,
-    FleetShardAssignment, GfxStats, LeaseScope, LocalApproverKey, MemInfoMetrics, MobileConfig,
-    MobileKey, Platform, PolicyGuard, RecordingState, Rect, SessionLeaseStore, StartupMetrics,
-    SwipeDirection, SystemHealth, TrustedApprover, UiNode, UiSnapshot, VideoStreamConfig,
-    VirtualDisplaySpec, DEFAULT_LOCK_TTL_SECS,
+    CoordScaleHint, CoordUnit, CropRegion, DeviceDetails, DeviceDriver, DeviceFleetLock,
+    DeviceInfo, DeviceLease, DeviceOrientation, DeviceState, FleetDeviceOutcome, FleetDeviceTarget,
+    FleetRunReport, FleetShardAssignment, GfxStats, LeaseScope, LocalApproverKey, MemInfoMetrics,
+    MobileConfig, MobileKey, Platform, PolicyGuard, RecordingState, Rect, SessionLeaseStore,
+    StartupMetrics, SwipeDirection, SystemHealth, SystemStateExt, Transport, TrustedApprover,
+    UiNode, UiSnapshot, VideoStreamConfig, VirtualDisplaySpec, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::{v4l2_camera_hint, EmulatorClient, EmulatorSensor};
 use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
 };
 use papz_mobile_ios::{
-    detect_ddi_train, discover_ios_devices, inspect_local_ddi_cache, simctl as ios_simctl,
-    usbmux as ios_usbmux, DdiCacheStatus, DdiTrain, IosDeviceDetails, IosSimulator,
-    LockdownClient, PapzIosRunnerClient, DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD,
+    detect_ddi_train, discover_ios_devices, inspect_local_ddi_cache, negotiate_ios_capabilities,
+    scale_rect_pt_to_px, simctl as ios_simctl, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain,
+    IosCapabilities, IosDevice, IosDeviceDetails, IosSimulator, LockdownClient,
+    PapzIosRunnerClient, DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD,
     DEFAULT_RUNNER_PORT, PAPZ_IOS_DDI_DIR_ENV,
 };
 use papz_mobile_media::watch::{
@@ -104,11 +105,38 @@ impl TabState {
     }
 }
 
+/// Active resolved mobile backend for cross-platform `MobileSession` dispatch.
+#[derive(Debug, Clone)]
+pub enum ActiveDriver {
+    Android(AndroidDevice),
+    Ios(IosDevice),
+}
+
+impl ActiveDriver {
+    #[must_use]
+    pub fn serial(&self) -> &str {
+        match self {
+            Self::Android(dev) => dev.serial(),
+            Self::Ios(dev) => dev.serial(),
+        }
+    }
+
+    #[must_use]
+    pub fn platform(&self) -> Platform {
+        match self {
+            Self::Android(_) => Platform::Android,
+            Self::Ios(_) => Platform::Ios,
+        }
+    }
+}
+
 pub struct MobileSession {
     pub config: MobileConfig,
     pub policy: PolicyGuard,
     pub adb: AdbClient,
     active_serial: Option<String>,
+    active_ios: Option<IosDevice>,
+    ios_runner_override: Option<String>,
     active_lease: Option<DeviceLease>,
     broker_managed: bool,
     last_density_dpi: Option<u32>,
@@ -121,6 +149,7 @@ impl MobileSession {
         let policy = PolicyGuard::new(&config.policy, &config.network)
             .context("invalid security/network policy")?;
         let adb = AdbClient::from_config(&config.adb);
+        let ios_runner_override = config.ios.runner_addr.clone();
         let mut tabs = HashMap::new();
         tabs.insert(DEFAULT_TAB_NAME.to_string(), TabState::default());
         Ok(Self {
@@ -128,12 +157,32 @@ impl MobileSession {
             policy,
             adb,
             active_serial: preferred_serial,
+            active_ios: None,
+            ios_runner_override,
             active_lease: None,
             broker_managed: false,
             last_density_dpi: None,
             tabs,
             active_tab: DEFAULT_TAB_NAME.to_string(),
         })
+    }
+
+    /// Configures an explicit `PapzIosRunner` endpoint (e.g., `127.0.0.1:8468`, `<desktop-ip>:8468`,
+    /// or `usb:<device_id>[:<port>]`) so commands can target a forwarded or local iOS runner directly.
+    pub fn set_ios_runner_override(&mut self, addr: Option<String>) {
+        self.ios_runner_override = addr.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        if self.ios_runner_override.is_some() {
+            self.active_ios = None;
+        }
+    }
+
+    /// Returns the active explicit `PapzIosRunner` override, if any.
+    #[must_use]
+    pub fn ios_runner_override(&self) -> Option<&str> {
+        self.ios_runner_override.as_deref()
     }
 
     /// Returns the name of the currently active tab (defaults to `"main"`).
@@ -236,6 +285,8 @@ impl MobileSession {
             policy: self.policy.clone(),
             adb: self.adb.clone(),
             active_serial: self.active_serial.clone(),
+            active_ios: self.active_ios.clone(),
+            ios_runner_override: self.ios_runner_override.clone(),
             active_lease: None,
             broker_managed: true,
             last_density_dpi: self.last_density_dpi,
@@ -263,6 +314,8 @@ impl MobileSession {
             policy: self.policy.clone(),
             adb: self.adb.clone(),
             active_serial: self.active_serial.clone(),
+            active_ios: self.active_ios.clone(),
+            ios_runner_override: self.ios_runner_override.clone(),
             active_lease: None,
             broker_managed: true,
             last_density_dpi: self.last_density_dpi,
@@ -491,29 +544,105 @@ impl MobileSession {
         }
     }
 
-    /// Resolves a target device serial (or auto-selects when exactly one online device is attached)
-    /// without acquiring any advisory lock.
-    async fn resolve_online_device(&self, serial: Option<&str>) -> Result<DeviceInfo> {
-        let devices = self.list_devices().await?;
-        let chosen = if let Some(target) = serial.or(self.active_serial.as_deref()) {
-            devices
+    /// Resolves `(width, height)` in the driver's native input coordinate space (Android physical
+    /// pixels; iOS logical points such as `768x1024` on iPad 6th gen).
+    async fn resolve_driver_geometry(&self, driver: &ActiveDriver) -> (u32, u32) {
+        match driver {
+            ActiveDriver::Android(dev) => {
+                let (w, h, _) = self.resolve_display_geometry(dev).await;
+                if w > 0 && h > 0 {
+                    (w, h)
+                } else {
+                    (1080, 2400)
+                }
+            }
+            ActiveDriver::Ios(ios) => {
+                if let Some(snap) = self.last_snapshot() {
+                    if snap.screen_width > 0 && snap.screen_height > 0 {
+                        return (snap.screen_width, snap.screen_height);
+                    }
+                }
+                if let Ok(h) = ios
+                    .runner_client()
+                    .with_timeout(Duration::from_secs(2))
+                    .health()
+                    .await
+                {
+                    if let (Some(w), Some(ht)) = (h.screen_width, h.screen_height) {
+                        if w > 0 && ht > 0 {
+                            return (w, ht);
+                        }
+                    }
+                }
+                (768, 1024)
+            }
+        }
+    }
+
+    /// Resolves a target device serial (or auto-selects when exactly one online Android or iOS
+    /// device is attached, or when an explicit `--ios-runner` override is configured) without
+    /// acquiring any advisory lock.
+    async fn resolve_online_device(
+        &self,
+        serial: Option<&str>,
+    ) -> Result<(DeviceInfo, Option<IosDevice>)> {
+        let requested = serial.or(self.active_serial.as_deref());
+
+        // 1. Direct `--ios-runner` / `[ios].runner_addr` override (e.g., loopback or Desktop <-> WSL2).
+        if let Some(runner_addr) = self.ios_runner_override.as_deref() {
+            let synthetic_id = format!("ios-runner:{runner_addr}");
+            if requested.is_none() || requested == Some(synthetic_id.as_str()) {
+                let ios_dev = self.build_direct_ios_device(&synthetic_id, runner_addr)?;
+                let info = DeviceInfo {
+                    serial: synthetic_id,
+                    platform: Platform::Ios,
+                    transport: ios_dev.target().transport(),
+                    state: DeviceState::Online,
+                    model: None,
+                    product: Some("PapzIosRunner".to_string()),
+                    device_name: Some(runner_addr.to_string()),
+                    transport_id: Some(runner_addr.to_string()),
+                };
+                return Ok((info, Some(ios_dev)));
+            }
+        }
+
+        // 2. Discover Android ADB devices and iOS (Simulator + USB usbmuxd) devices concurrently.
+        let (adb_res, ios_discovered) =
+            tokio::join!(self.adb.list_devices(), discover_ios_devices());
+        let mut all_devices: Vec<DeviceInfo> = match adb_res {
+            Ok(devs) => devs,
+            Err(adb_err) => {
+                if !ios_discovered.is_empty() {
+                    Vec::new()
+                } else {
+                    return Err(adb_err).context("failed to query ADB device list");
+                }
+            }
+        };
+        for d in &ios_discovered {
+            all_devices.push(d.info.clone());
+        }
+
+        let chosen = if let Some(target) = requested {
+            all_devices
                 .into_iter()
                 .find(|d| d.serial == target)
-                .ok_or_else(|| anyhow!("device '{target}' not found in ADB device list"))?
+                .ok_or_else(|| anyhow!("device '{target}' not found in Android/iOS device list"))?
         } else {
-            let online: Vec<DeviceInfo> = devices
+            let online: Vec<DeviceInfo> = all_devices
                 .into_iter()
                 .filter(|d| d.state == DeviceState::Online)
                 .collect();
             match online.len() {
                 0 => bail!(
-                    "no online Android devices connected (connect USB or run `papz-mobile connect <lan-ip>:<port>`)"
+                    "no online Android or iOS devices connected (connect USB, run `papz-mobile connect <lan-ip>:<port>`, or pass `--ios-runner <host:port>`)"
                 ),
                 1 => online.into_iter().next().expect("checked len == 1"),
                 n => {
                     let list = online
                         .iter()
-                        .map(|d| d.serial.as_str())
+                        .map(|d| format!("{}({})", d.serial, d.platform))
                         .collect::<Vec<_>>()
                         .join(", ");
                     bail!("{n} online devices connected ({list}); specify --serial / serial")
@@ -523,19 +652,131 @@ impl MobileSession {
 
         if chosen.state != DeviceState::Online {
             bail!(
-                "device '{}' is in state '{}' (unlock phone and approve USB/Wireless debugging)",
+                "device '{}' ({}) is in state '{}' (unlock device and approve USB/Developer trust)",
                 chosen.serial,
+                chosen.platform,
                 chosen.state
             );
         }
-        Ok(chosen)
+
+        let ios_dev = if chosen.platform == Platform::Ios {
+            let matched = ios_discovered
+                .into_iter()
+                .find(|d| d.info.serial == chosen.serial);
+            Some(self.build_ios_device_from_discovered(&chosen, matched))
+        } else {
+            None
+        };
+
+        Ok((chosen, ios_dev))
     }
 
-    /// Selects a device serial (or auto-selects when exactly one online device is attached)
-    /// and acquires its exclusive `"dev"` advisory `flock` lease unless coordinated by the
-    /// Clearing House broker (`self.broker_managed == true`).
+    fn build_direct_ios_device(&self, id: &str, addr: &str) -> Result<IosDevice> {
+        let trimmed = addr.trim();
+        if let Some(rest) = trimmed.strip_prefix("usb:") {
+            let mut parts = rest.split(':');
+            let dev_id: u32 = parts
+                .next()
+                .unwrap_or("")
+                .parse()
+                .with_context(|| format!("invalid usbmux device_id in '{trimmed}'"))?;
+            let port = match parts.next() {
+                Some(p) if !p.is_empty() => p
+                    .parse::<u16>()
+                    .with_context(|| format!("invalid port in '{trimmed}'"))?,
+                _ => self.config.ios.runner_port,
+            };
+            return Ok(IosDevice::physical_usb(id, dev_id)
+                .with_runner_port(port)
+                .with_prefer_coredevice_native(self.config.ios.prefer_coredevice_native));
+        }
+
+        // Bare port or `:port` -> loopback 127.0.0.1:<port>.
+        if let Ok(port) = trimmed.parse::<u16>() {
+            return Ok(IosDevice::direct_runner(id, "127.0.0.1", port)
+                .with_prefer_coredevice_native(self.config.ios.prefer_coredevice_native));
+        }
+        if let Some(port_s) = trimmed.strip_prefix(':') {
+            let port: u16 = port_s
+                .parse()
+                .with_context(|| format!("invalid runner port in '{trimmed}'"))?;
+            return Ok(IosDevice::direct_runner(id, "127.0.0.1", port)
+                .with_prefer_coredevice_native(self.config.ios.prefer_coredevice_native));
+        }
+
+        let (host, port_str) = trimmed.rsplit_once(':').ok_or_else(|| {
+            anyhow!("invalid iOS runner address '{trimmed}' (expected host:port or usb:<id>[:<port>])")
+        })?;
+        let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let port: u16 = port_str
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid port in iOS runner address '{trimmed}'"))?;
+
+        let is_loopback = matches!(host_clean, "127.0.0.1" | "localhost" | "::1");
+        if !is_loopback {
+            // Non-loopback TCP runner endpoints (e.g., Desktop <-> WSL2 LAN) must satisfy LAN CIDR policy.
+            let _ = self
+                .policy
+                .validate_wireless_target(&format!("{host_clean}:{port}"))
+                .with_context(|| {
+                    format!("iOS runner host '{host_clean}' blocked by allowed_wireless_cidrs")
+                })?;
+        }
+
+        Ok(IosDevice::direct_runner(id, host_clean, port)
+            .with_prefer_coredevice_native(self.config.ios.prefer_coredevice_native))
+    }
+
+    fn build_ios_device_from_discovered(
+        &self,
+        info: &DeviceInfo,
+        discovered: Option<papz_mobile_ios::IosDiscoveredDevice>,
+    ) -> IosDevice {
+        let mut dev = if let Some(d) = discovered {
+            let mut base = IosDevice::from_target(d.target)
+                .with_runner_port(self.config.ios.runner_port)
+                .with_prefer_coredevice_native(self.config.ios.prefer_coredevice_native);
+            if let Some(model) = d.info.model {
+                base = base.with_product_type(model);
+            }
+            if let Some(train) = d.ddi_train {
+                base = base.with_ddi_train(train);
+            }
+            base
+        } else {
+            let mut base = match info.transport {
+                Transport::Usb => {
+                    let dev_id = info
+                        .transport_id
+                        .as_deref()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(1);
+                    IosDevice::physical_usb(info.serial.clone(), dev_id)
+                }
+                _ => IosDevice::simulator(info.serial.clone()),
+            }
+            .with_runner_port(self.config.ios.runner_port)
+            .with_prefer_coredevice_native(self.config.ios.prefer_coredevice_native);
+            if let Some(model) = info.model.clone() {
+                base = base.with_product_type(model);
+            }
+            base
+        };
+        if let Some(ref addr) = self.ios_runner_override {
+            if let Ok(direct) = self.build_direct_ios_device(&info.serial, addr) {
+                dev = direct;
+            }
+        }
+        dev
+    }
+
+    /// Selects a device serial (or auto-selects when exactly one online Android or iOS device is
+    /// attached) and acquires its exclusive `"dev"` advisory `flock` lease unless coordinated by
+    /// the Clearing House broker (`self.broker_managed == true`).
     pub async fn select_device(&mut self, serial: Option<&str>) -> Result<DeviceInfo> {
-        let chosen = self.resolve_online_device(serial).await?;
+        // Box the discovery future to keep debug-mode async state machines lean across MCP dispatch.
+        let (chosen, ios_dev) = Box::pin(self.resolve_online_device(serial)).await?;
 
         if self.broker_managed {
             // Clearing House broker already coordinates cross-process access; never contend on
@@ -559,18 +800,22 @@ impl MobileSession {
             }
         }
         self.active_serial = Some(chosen.serial.clone());
+        self.active_ios = ios_dev;
         self.sync_active_session_lease(&chosen.serial);
         Ok(chosen)
     }
 
-    /// Resolves the target online device and acquires ONLY the `"rec"` recording lock
+    /// Resolves the target online Android device and acquires ONLY the `"rec"` recording lock
     /// (`rec-<serial>.lock`) without touching `dev-<serial>.lock`, so UI automation
     /// commands (`tap`/`swipe`/`snap`/`batch`) can run concurrently while recording.
     pub async fn acquire_recording_device(
         &mut self,
         serial_override: Option<&str>,
     ) -> Result<(AndroidDevice, DeviceLease)> {
-        let chosen = self.resolve_online_device(serial_override).await?;
+        let (chosen, ios_dev) = self.resolve_online_device(serial_override).await?;
+        if ios_dev.is_some() || chosen.platform == Platform::Ios {
+            bail!("hardware H.264 recording is not yet supported on iOS target '{}'", chosen.serial);
+        }
         let lock_dir = self.config.resolved_lock_dir();
         let rec_lease = DeviceLease::try_acquire_scoped(&lock_dir, &chosen.serial, "rec")?;
         self.sync_active_session_lease(&chosen.serial);
@@ -621,19 +866,34 @@ impl MobileSession {
         self.policy.set_active_lease(active);
     }
 
-    pub async fn active_device(&mut self, serial_override: Option<&str>) -> Result<AndroidDevice> {
+    /// Returns the active cross-platform device driver (`Android` or `Ios`), selecting one on demand.
+    pub async fn active_driver(&mut self, serial_override: Option<&str>) -> Result<ActiveDriver> {
         if let Some(s) = serial_override {
-            self.select_device(Some(s)).await?;
+            Box::pin(self.select_device(Some(s))).await?;
         } else if self.active_serial.is_none()
             || (!self.broker_managed && self.active_lease.is_none())
         {
-            self.select_device(None).await?;
+            Box::pin(self.select_device(None)).await?;
+        }
+        if let Some(ios) = self.active_ios.clone() {
+            return Ok(ActiveDriver::Ios(ios));
         }
         let serial = self
             .active_serial
             .as_deref()
             .ok_or_else(|| anyhow!("no active device selected"))?;
-        Ok(self.adb.device(serial))
+        Ok(ActiveDriver::Android(self.adb.device(serial)))
+    }
+
+    /// Returns the active Android ADB device, failing cleanly when an iOS device is selected.
+    pub async fn active_device(&mut self, serial_override: Option<&str>) -> Result<AndroidDevice> {
+        match self.active_driver(serial_override).await? {
+            ActiveDriver::Android(dev) => Ok(dev),
+            ActiveDriver::Ios(ios) => bail!(
+                "this command requires an Android ADB device; active target '{}' is iOS",
+                ios.serial()
+            ),
+        }
     }
 
     /// Validates a LAN target and connects Wireless ADB.
@@ -663,12 +923,89 @@ impl MobileSession {
 
     pub async fn probe_details(&mut self, serial_override: Option<&str>) -> Result<DeviceDetails> {
         let info = self.select_device(serial_override).await?;
-        let dev = self.adb.device(&info.serial);
-        let details = dev.probe_details(info).await?;
+        let details = if let Some(ios) = self.active_ios.clone() {
+            ios.device_details().await?
+        } else {
+            let dev = self.adb.device(&info.serial);
+            dev.probe_details(info).await?
+        };
         if let Some(dpi) = details.density_dpi {
             self.last_density_dpi = Some(dpi);
         }
         Ok(details)
+    }
+
+    async fn enforce_mutation_policy_driver(
+        &mut self,
+        action: &str,
+        driver: &ActiveDriver,
+    ) -> Result<()> {
+        match driver {
+            ActiveDriver::Android(dev) => self.enforce_mutation_policy(action, dev).await,
+            ActiveDriver::Ios(ios) => {
+                let lease_has_pkgs = self
+                    .policy
+                    .active_lease
+                    .as_ref()
+                    .map(|l| !l.claims.allowed_packages.is_empty())
+                    .unwrap_or(false);
+                let fg = if self.policy.enforce_package_allowlist || lease_has_pkgs {
+                    self.last_snapshot().and_then(|s| s.package.clone())
+                } else {
+                    None
+                };
+                let fg = match fg {
+                    Some(pkg) => Some(pkg),
+                    None if self.policy.enforce_package_allowlist || lease_has_pkgs => ios
+                        .runner_client()
+                        .with_timeout(Duration::from_secs(2))
+                        .health()
+                        .await
+                        .ok()
+                        .and_then(|h| h.bundle_id),
+                    None => None,
+                };
+                self.policy
+                    .check_scoped_action(action, LeaseScope::Control, fg.as_deref())
+                    .map_err(|e| anyhow!("{e}"))
+            }
+        }
+    }
+
+    async fn enforce_read_policy_driver(
+        &mut self,
+        action: &str,
+        driver: &ActiveDriver,
+    ) -> Result<()> {
+        match driver {
+            ActiveDriver::Android(dev) => self.enforce_read_policy(action, dev).await,
+            ActiveDriver::Ios(ios) => {
+                let lease_has_pkgs = self
+                    .policy
+                    .active_lease
+                    .as_ref()
+                    .map(|l| !l.claims.allowed_packages.is_empty())
+                    .unwrap_or(false);
+                if !self.policy.require_lease && !lease_has_pkgs {
+                    return Ok(());
+                }
+                let fg = if lease_has_pkgs {
+                    self.last_snapshot().and_then(|s| s.package.clone()).or(
+                        ios.runner_client()
+                            .with_timeout(Duration::from_secs(2))
+                            .health()
+                            .await
+                            .ok()
+                            .and_then(|h| h.bundle_id),
+                    )
+                } else {
+                    None
+                };
+                self.policy
+                    .check_scoped_action(action, LeaseScope::ReadOnly, fg.as_deref())
+                    .map_err(|e| anyhow!("{e}"))
+            }
+        }
     }
 
     /// Enforces Read-Only, Foreground Package Allowlist, and any active/required Signed Session Lease.
@@ -719,7 +1056,8 @@ impl MobileSession {
             .map_err(|e| anyhow!("{e}"))
     }
 
-    /// Captures a semantic UI snapshot (parsed via `roxmltree`) and returns `(snapshot, formatted)`.
+    /// Captures a semantic UI snapshot (Android XML via `roxmltree` or iOS AX JSON via `PapzIosRunner`)
+    /// and returns `(snapshot, formatted)`.
     pub async fn snapshot(
         &mut self,
         serial_override: Option<&str>,
@@ -727,25 +1065,40 @@ impl MobileSession {
         include_all: bool,
         max_chars: Option<usize>,
     ) -> Result<(UiSnapshot, String)> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("snapshot", &dev).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("snapshot", &driver).await?;
         let active_did = self.active_display_id();
-        let (sw, sh, _) = self.resolve_display_geometry(&dev).await;
-        let xml = match active_did {
-            Some(did) => dev.dump_ui_xml_on_display(did).await?,
-            None => dev.dump_ui_xml().await?,
+        let serial = driver.serial().to_string();
+
+        let mut snap = match &driver {
+            ActiveDriver::Android(dev) => {
+                let (sw, sh, _) = self.resolve_display_geometry(dev).await;
+                let xml = match active_did {
+                    Some(did) => dev.dump_ui_xml_on_display(did).await?,
+                    None => dev.dump_ui_xml().await?,
+                };
+                parse_android_ui_xml(
+                    &xml,
+                    &self.policy,
+                    ParseUiOptions {
+                        screen_width: sw,
+                        screen_height: sh,
+                        include_all,
+                    },
+                )?
+            }
+            ActiveDriver::Ios(ios) => {
+                let snap = ios.snapshot_with_options(None).await?;
+                if let Some(sf) = snap.scale_factor {
+                    self.last_density_dpi = Some((sf * 160.0).round() as u32);
+                }
+                snap
+            }
         };
-        let mut snap = parse_android_ui_xml(
-            &xml,
-            &self.policy,
-            ParseUiOptions {
-                screen_width: sw,
-                screen_height: sh,
-                include_all,
-            },
-        )?;
         if let Some(did) = active_did {
-            snap.display_id = Some(did);
+            if driver.platform() == Platform::Android {
+                snap.display_id = Some(did);
+            }
         }
 
         let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
@@ -759,7 +1112,7 @@ impl MobileSession {
             format_snapshot(&snap, limit)
         };
         self.active_tab_state_mut().last_snapshot = Some(snap.clone());
-        save_cached_snapshot(dev.serial(), active_did, &snap);
+        save_cached_snapshot(&serial, active_did, &snap);
         Ok((snap, formatted))
     }
 
@@ -771,87 +1124,113 @@ impl MobileSession {
         prev: Option<&UiSnapshot>,
         max_chars: Option<usize>,
     ) -> Result<CompactDelta> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("snapshot", &dev).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("snapshot", &driver).await?;
         let active_did = self.active_display_id();
+        let serial = driver.serial().to_string();
 
-        // 1. Bounded (<=300ms) gfxinfo frame-idle settle probe when foreground package is known.
-        let known_pkg = prev
-            .and_then(|s| s.package.as_deref())
-            .or_else(|| self.last_snapshot().and_then(|s| s.package.as_deref()))
-            .map(ToString::to_string);
-        if let Some(pkg) = known_pkg.as_deref() {
-            let probe_deadline = Instant::now() + Duration::from_millis(300);
-            if let Ok(mut prev_frames) = dev.gfxinfo_frame_count(pkg).await {
-                while Instant::now() < probe_deadline {
-                    let remaining = probe_deadline.saturating_duration_since(Instant::now());
-                    let step = remaining.min(Duration::from_millis(45));
-                    if step.is_zero() {
-                        break;
-                    }
-                    tokio::time::sleep(step).await;
-                    match dev.gfxinfo_frame_count(pkg).await {
-                        Ok(cur_frames) if cur_frames == prev_frames => break,
-                        Ok(cur_frames) => prev_frames = cur_frames,
-                        Err(_) => break,
+        let mut snap = match &driver {
+            ActiveDriver::Android(dev) => {
+                // 1. Bounded (<=300ms) gfxinfo frame-idle settle probe when foreground package is known.
+                let known_pkg = prev
+                    .and_then(|s| s.package.as_deref())
+                    .or_else(|| self.last_snapshot().and_then(|s| s.package.as_deref()))
+                    .map(ToString::to_string);
+                if let Some(pkg) = known_pkg.as_deref() {
+                    let probe_deadline = Instant::now() + Duration::from_millis(300);
+                    if let Ok(mut prev_frames) = dev.gfxinfo_frame_count(pkg).await {
+                        while Instant::now() < probe_deadline {
+                            let remaining =
+                                probe_deadline.saturating_duration_since(Instant::now());
+                            let step = remaining.min(Duration::from_millis(45));
+                            if step.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(step).await;
+                            match dev.gfxinfo_frame_count(pkg).await {
+                                Ok(cur_frames) if cur_frames == prev_frames => break,
+                                Ok(cur_frames) => prev_frames = cur_frames,
+                                Err(_) => break,
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        // 2. Capture fresh accessibility snapshot; re-read once after 180ms if mid-transition.
-        let (sw, sh, _) = self.resolve_display_geometry(&dev).await;
-        let xml = match active_did {
-            Some(did) => dev.dump_ui_xml_on_display(did).await?,
-            None => dev.dump_ui_xml().await?,
-        };
-        let mut snap = parse_android_ui_xml(
-            &xml,
-            &self.policy,
-            ParseUiOptions {
-                screen_width: sw,
-                screen_height: sh,
-                include_all: false,
-            },
-        )?;
-        if snap.nodes.len() <= 2 && snap.blocking_dialog.is_none() {
-            tokio::time::sleep(Duration::from_millis(180)).await;
-            let retry_res = match active_did {
-                Some(did) => dev.dump_ui_xml_on_display(did).await,
-                None => dev.dump_ui_xml().await,
-            };
-            if let Ok(retry_xml) = retry_res {
-                if let Ok(retry_snap) = parse_android_ui_xml(
-                    &retry_xml,
+                // 2. Capture fresh accessibility snapshot; re-read once after 180ms if mid-transition.
+                let (sw, sh, _) = self.resolve_display_geometry(dev).await;
+                let xml = match active_did {
+                    Some(did) => dev.dump_ui_xml_on_display(did).await?,
+                    None => dev.dump_ui_xml().await?,
+                };
+                let mut snap = parse_android_ui_xml(
+                    &xml,
                     &self.policy,
                     ParseUiOptions {
                         screen_width: sw,
                         screen_height: sh,
                         include_all: false,
                     },
-                ) {
-                    snap = retry_snap;
+                )?;
+                if snap.nodes.len() <= 2 && snap.blocking_dialog.is_none() {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    let retry_res = match active_did {
+                        Some(did) => dev.dump_ui_xml_on_display(did).await,
+                        None => dev.dump_ui_xml().await,
+                    };
+                    if let Ok(retry_xml) = retry_res {
+                        if let Ok(retry_snap) = parse_android_ui_xml(
+                            &retry_xml,
+                            &self.policy,
+                            ParseUiOptions {
+                                screen_width: sw,
+                                screen_height: sh,
+                                include_all: false,
+                            },
+                        ) {
+                            snap = retry_snap;
+                        }
+                    }
                 }
+                if let Some(did) = active_did {
+                    snap.display_id = Some(did);
+                }
+                snap
+            }
+            ActiveDriver::Ios(ios) => {
+                // Brief settle wait so UIKit/SwiftUI transitions finish before XCTest snapshot.
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                let mut snap = ios.snapshot_with_options(None).await?;
+                if snap.nodes.len() <= 1 && snap.blocking_dialog.is_none() {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    if let Ok(retry) = ios.snapshot_with_options(None).await {
+                        snap = retry;
+                    }
+                }
+                snap
+            }
+        };
+
+        if let Some(did) = active_did {
+            if driver.platform() == Platform::Android {
+                snap.display_id = Some(did);
             }
         }
-        if let Some(did) = active_did {
-            snap.display_id = Some(did);
-        }
-
         self.active_tab_state_mut().last_snapshot = Some(snap.clone());
-        save_cached_snapshot(dev.serial(), active_did, &snap);
+        save_cached_snapshot(&serial, active_did, &snap);
 
         // 3. Build UTF-8 byte-smallest delta (diff vs full) and merge up to 3 unique sanitized toasts.
         let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
         let mut delta = format_best_delta(prev, &snap, limit);
-        if let Ok((_, events)) = self.recent_events(serial_override, None).await {
-            for ev in events {
-                if delta.status_text.len() >= 3 {
-                    break;
-                }
-                let clean = ev.text.trim();
-                if !clean.is_empty() && !delta.status_text.iter().any(|s| s == clean) {
-                    delta.status_text.push(clean.to_string());
+        if driver.platform() == Platform::Android {
+            if let Ok((_, events)) = self.recent_events(serial_override, None).await {
+                for ev in events {
+                    if delta.status_text.len() >= 3 {
+                        break;
+                    }
+                    let clean = ev.text.trim();
+                    if !clean.is_empty() && !delta.status_text.iter().any(|s| s == clean) {
+                        delta.status_text.push(clean.to_string());
+                    }
                 }
             }
         }
@@ -885,7 +1264,7 @@ impl MobileSession {
         serial_override: Option<&str>,
         selector: &UiSelector,
     ) -> Result<UiNode> {
-        let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
+        let (snap, _) = Box::pin(self.snapshot(serial_override, false, false, None)).await?;
         find_by_selector(&snap, selector).cloned().ok_or_else(|| {
             anyhow!(
                 "selector did not match any visible UI node (text={:?}, resource_id={:?}, test_tag={:?}, role={:?}, index={})",
@@ -1091,22 +1470,23 @@ impl MobileSession {
         serial_override: Option<&str>,
         wait_settle: bool,
     ) -> Result<Vec<u8>> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("screenshot", &dev).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("screenshot", &driver)
+            .await?;
         let display_id = self.active_display_id();
         if !wait_settle {
-            return grab_raw_png(&dev, display_id).await;
+            return grab_driver_raw_png(&driver, display_id).await;
         }
 
         let quiet = Duration::from_millis(self.config.capture.settle_quiet_ms);
         let deadline = Instant::now() + Duration::from_millis(self.config.capture.settle_timeout_ms);
         let max_hamming = self.config.capture.settle_max_hamming;
 
-        let mut latest = grab_raw_png(&dev, display_id).await?;
+        let mut latest = grab_driver_raw_png(&driver, display_id).await?;
         let mut prev_hash = compute_dhash(&latest).unwrap_or_default();
         while Instant::now() < deadline {
             tokio::time::sleep(quiet).await;
-            let next = grab_raw_png(&dev, display_id).await?;
+            let next = grab_driver_raw_png(&driver, display_id).await?;
             let next_hash = compute_dhash(&next).unwrap_or_default();
             let dist = dhash_distance(&prev_hash, &next_hash);
             latest = next;
@@ -1118,8 +1498,9 @@ impl MobileSession {
         Ok(latest)
     }
 
-    /// Captures and encodes a screenshot (virtual-display smart-diff WebP -> on-device `SCREENCAP_WEBP`
-    /// fast-path -> `piccy` fallback), optionally writing safely to disk.
+    /// Captures and encodes a screenshot (Android virtual-display smart-diff WebP -> on-device
+    /// `SCREENCAP_WEBP` fast-path -> `piccy` fallback; iOS runner PNG -> `piccy`), optionally
+    /// writing safely to disk.
     pub async fn screenshot(
         &mut self,
         serial_override: Option<&str>,
@@ -1135,33 +1516,40 @@ impl MobileSession {
         let qual = quality.unwrap_or(self.config.capture.default_quality);
         let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
 
-        // Fast path for WebP: virtual displays use push ImageReader smart-diff (`UNCHANGED` <2ms),
-        // physical Display 0 uses on-device `SCREENCAP_WEBP` (~25 KB over Wi-Fi vs ~2 MB raw PNG).
-        let encoded = if !wait_settle && !fmt.eq_ignore_ascii_case("png") {
-            let dev = self.active_device(serial_override).await?;
-            self.enforce_read_policy("screenshot", &dev).await?;
-            if let Some(did) = self.active_display_id() {
-                if let Ok(img) = self
-                    .capture_virtual_display_webp(&dev, did, qual, max_dim)
-                    .await
-                {
-                    img
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("screenshot", &driver)
+            .await?;
+
+        // Fast path for WebP on Android: virtual displays use push ImageReader smart-diff,
+        // physical Display 0 uses on-device `SCREENCAP_WEBP`. iOS encodes via `piccy`.
+        let encoded = match &driver {
+            ActiveDriver::Android(dev)
+                if !wait_settle && !fmt.eq_ignore_ascii_case("png") =>
+            {
+                if let Some(did) = self.active_display_id() {
+                    if let Ok(img) = self
+                        .capture_virtual_display_webp(dev, did, qual, max_dim)
+                        .await
+                    {
+                        img
+                    } else {
+                        let raw_png = self.capture_raw_png(serial_override, false).await?;
+                        encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+                    }
                 } else {
-                    let raw_png = self.capture_raw_png(serial_override, false).await?;
-                    encode_for_agent(&raw_png, &fmt, qual, max_dim)?
-                }
-            } else {
-                let _ = dev.ensure_helper().await;
-                if let Ok((w, h, webp)) = dev.helper_screencap_webp(max_dim, qual).await {
-                    wrap_preencoded_webp(w, h, webp)
-                } else {
-                    let raw_png = self.capture_raw_png(serial_override, false).await?;
-                    encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+                    let _ = dev.ensure_helper().await;
+                    if let Ok((w, h, webp)) = dev.helper_screencap_webp(max_dim, qual).await {
+                        wrap_preencoded_webp(w, h, webp)
+                    } else {
+                        let raw_png = self.capture_raw_png(serial_override, false).await?;
+                        encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+                    }
                 }
             }
-        } else {
-            let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
-            encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+            _ => {
+                let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
+                encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+            }
         };
         if let Some(path) = save_path {
             save_output_bytes(path, &encoded.bytes)?;
@@ -1183,17 +1571,36 @@ impl MobileSession {
         wait_settle: bool,
         save_path: Option<&Path>,
     ) -> Result<(EncodedImage, CoordScaleHint)> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("screenshot", &dev).await?;
-        let serial = dev.serial().to_string();
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("screenshot", &driver)
+            .await?;
+        let serial = driver.serial().to_string();
 
         let crop_rect: Option<Rect> = if let Some(r) = ref_id {
-            Some(self.resolve_cached_ref_node(&serial, r)?.bounds)
+            let node = self.resolve_cached_ref_node(&serial, r)?;
+            // iOS snapshots store bounds in logical points (`pt`), whereas PNG screenshots are
+            // captured in physical Retina pixels (`pt * scale_factor`, e.g. 2.0x on iPad 6th gen).
+            let rect = match self.last_snapshot() {
+                Some(snap) if snap.coord_unit == Some(CoordUnit::LogicalPt) => {
+                    let sf = snap.scale_factor.unwrap_or_else(|| match &driver {
+                        ActiveDriver::Ios(ios) => ios.scale_factor(),
+                        ActiveDriver::Android(_) => 1.0,
+                    });
+                    scale_rect_pt_to_px(node.bounds, sf)
+                }
+                _ => node.bounds,
+            };
+            Some(rect)
         } else {
             clip.map(|reg| {
                 let x1 = reg.x.saturating_add(reg.width).min(i32::MAX as u32) as i32;
                 let y1 = reg.y.saturating_add(reg.height).min(i32::MAX as u32) as i32;
-                Rect::new(reg.x.min(i32::MAX as u32) as i32, reg.y.min(i32::MAX as u32) as i32, x1, y1)
+                Rect::new(
+                    reg.x.min(i32::MAX as u32) as i32,
+                    reg.y.min(i32::MAX as u32) as i32,
+                    x1,
+                    y1,
+                )
             })
         };
 
@@ -1203,13 +1610,15 @@ impl MobileSession {
         let qual = quality.unwrap_or(self.config.capture.default_quality);
         let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
 
-        // Fast path for uncropped WebP when screen dimensions are available on-device.
-        let (encoded, hint) =
-            if crop_rect.is_none() && !wait_settle && !fmt.eq_ignore_ascii_case("png") {
+        // Fast path for uncropped WebP on Android when screen dimensions are available on-device.
+        let (encoded, hint) = match &driver {
+            ActiveDriver::Android(dev)
+                if crop_rect.is_none() && !wait_settle && !fmt.eq_ignore_ascii_case("png") =>
+            {
                 if let Some(did) = self.active_display_id() {
-                    let (mut orig_w, mut orig_h, _) = self.resolve_display_geometry(&dev).await;
+                    let (mut orig_w, mut orig_h, _) = self.resolve_display_geometry(dev).await;
                     if let Ok(img) = self
-                        .capture_virtual_display_webp(&dev, did, qual, max_dim)
+                        .capture_virtual_display_webp(dev, did, qual, max_dim)
                         .await
                     {
                         if orig_w == 0 || orig_h == 0 {
@@ -1230,7 +1639,6 @@ impl MobileSession {
                         dev.helper_screencap_webp(max_dim, qual).await,
                     ) {
                         if orig_w > 0 && orig_h > 0 {
-                            // Account for landscape rotation where captured image swaps orientation vs wm size.
                             if (orig_w > orig_h) != (w > h) {
                                 std::mem::swap(&mut orig_w, &mut orig_h);
                             }
@@ -1248,10 +1656,12 @@ impl MobileSession {
                         crop_and_prepare_screenshot(&raw_png, None, &fmt, qual, max_dim)?
                     }
                 }
-            } else {
+            }
+            _ => {
                 let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
                 crop_and_prepare_screenshot(&raw_png, crop_rect, &fmt, qual, max_dim)?
-            };
+            }
+        };
 
         if let Some(path) = save_path {
             save_output_bytes(path, &encoded.bytes)?;
@@ -1274,14 +1684,31 @@ impl MobileSession {
         let fmt = format.unwrap_or(&self.config.capture.default_format);
         let qual = quality.unwrap_or(self.config.capture.default_quality);
         let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
-        let annotated = annotate_set_of_mark(&raw_png, &snap.nodes, fmt, qual, max_dim, max_marks)?;
+
+        // Scale iOS logical-point node bounds into physical PNG pixels for accurate badge placement.
+        let render_nodes: Vec<UiNode> = if snap.coord_unit == Some(CoordUnit::LogicalPt) {
+            let sf = snap.scale_factor.unwrap_or(2.0);
+            snap.nodes
+                .iter()
+                .cloned()
+                .map(|mut n| {
+                    n.bounds = scale_rect_pt_to_px(n.bounds, sf);
+                    n
+                })
+                .collect()
+        } else {
+            snap.nodes.clone()
+        };
+
+        let annotated =
+            annotate_set_of_mark(&raw_png, &render_nodes, fmt, qual, max_dim, max_marks)?;
         if let Some(path) = save_path {
             save_output_bytes(path, &annotated.image.bytes)?;
         }
         Ok((snap, annotated))
     }
 
-    /// Taps by snapshot ref (`e5` / `5`) OR raw `(x, y)` pixels, optionally as a long-press.
+    /// Taps by snapshot ref (`e5` / `5`) OR raw `(x, y)` coordinates, optionally as a long-press.
     pub async fn tap(
         &mut self,
         serial_override: Option<&str>,
@@ -1303,39 +1730,53 @@ impl MobileSession {
         double_tap: bool,
         long_press_ms: Option<u32>,
     ) -> Result<(i32, i32)> {
-        let dev = self.active_device(serial_override).await?;
+        let driver = self.active_driver(serial_override).await?;
         let action_name = if double_tap { "double_tap" } else { "tap" };
-        self.enforce_mutation_policy(action_name, &dev).await?;
-        let serial = dev.serial().to_string();
+        self.enforce_mutation_policy_driver(action_name, &driver)
+            .await?;
+        let serial = driver.serial().to_string();
 
         let (x, y) = self
             .resolve_target_coords(serial_override, &serial, ref_id, selector, coords, action_name)
             .await?;
 
-        if let Some(did) = self.active_display_id() {
-            if double_tap {
-                dev.double_tap_on_display(x, y, did).await?;
-            } else if let Some(ms) = long_press_ms {
-                let hold = ms.clamp(250, 5_000);
-                if dev.ensure_helper().await.is_err()
-                    || dev.helper_tap_on_display(x, y, hold, did).await.is_err()
-                {
-                    dev.swipe_on_display(x, y, x, y, hold, did).await?;
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                if let Some(did) = self.active_display_id() {
+                    if double_tap {
+                        dev.double_tap_on_display(x, y, did).await?;
+                    } else if let Some(ms) = long_press_ms {
+                        let hold = ms.clamp(250, 5_000);
+                        if dev.ensure_helper().await.is_err()
+                            || dev.helper_tap_on_display(x, y, hold, did).await.is_err()
+                        {
+                            dev.swipe_on_display(x, y, x, y, hold, did).await?;
+                        }
+                    } else {
+                        dev.tap_on_display(x, y, did).await?;
+                    }
+                } else if double_tap {
+                    dev.double_tap(x, y).await?;
+                } else if let Some(ms) = long_press_ms {
+                    dev.long_press(x, y, ms).await?;
+                } else {
+                    dev.tap(x, y).await?;
                 }
-            } else {
-                dev.tap_on_display(x, y, did).await?;
             }
-        } else if double_tap {
-            dev.double_tap(x, y).await?;
-        } else if let Some(ms) = long_press_ms {
-            dev.long_press(x, y, ms).await?;
-        } else {
-            dev.tap(x, y).await?;
+            ActiveDriver::Ios(ios) => {
+                if double_tap {
+                    ios.double_tap(x, y).await?;
+                } else if let Some(ms) = long_press_ms {
+                    ios.long_press(x, y, ms).await?;
+                } else {
+                    DeviceDriver::tap(ios, x, y, None).await?;
+                }
+            }
         }
         Ok((x, y))
     }
 
-    /// Double-taps a target specified by snapshot ref, `UiSelector`, or raw `(x, y)` pixels.
+    /// Double-taps a target specified by snapshot ref, `UiSelector`, or raw `(x, y)` coordinates.
     pub async fn double_tap(
         &mut self,
         serial_override: Option<&str>,
@@ -1347,7 +1788,7 @@ impl MobileSession {
             .await
     }
 
-    /// Performs a long-press drag between two refs OR explicit `(x1, y1, x2, y2)` pixel coordinates.
+    /// Performs a long-press drag between two refs OR explicit `(x1, y1, x2, y2)` coordinates.
     pub async fn drag(
         &mut self,
         serial_override: Option<&str>,
@@ -1356,9 +1797,9 @@ impl MobileSession {
         coords: Option<(i32, i32, i32, i32)>,
         duration_ms: u32,
     ) -> Result<(i32, i32, i32, i32)> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("drag", &dev).await?;
-        let serial = dev.serial().to_string();
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("drag", &driver).await?;
+        let serial = driver.serial().to_string();
 
         let (x1, y1, x2, y2) = if let (Some(from_r), Some(to_r)) = (from_ref, to_ref) {
             let (sx, sy) = self.resolve_cached_ref(&serial, from_r)?;
@@ -1370,7 +1811,10 @@ impl MobileSession {
             bail!("drag requires either (from_ref, to_ref) or explicit (x1, y1, x2, y2) coordinates");
         };
 
-        dev.drag(x1, y1, x2, y2, duration_ms).await?;
+        match &driver {
+            ActiveDriver::Android(dev) => dev.drag(x1, y1, x2, y2, duration_ms).await?,
+            ActiveDriver::Ios(ios) => ios.drag(x1, y1, x2, y2, duration_ms).await?,
+        }
         Ok((x1, y1, x2, y2))
     }
 
@@ -1384,20 +1828,28 @@ impl MobileSession {
         end_dist: u32,
         duration_ms: u32,
     ) -> Result<(i32, i32)> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("pinch", &dev).await?;
-        let serial = dev.serial().to_string();
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("pinch", &driver)
+            .await?;
+        let serial = driver.serial().to_string();
 
         let (cx, cy) = if let Some(r) = ref_id {
             self.resolve_cached_ref(&serial, r)?
         } else if let Some(pt) = center {
             pt
         } else {
-            let (w, h) = dev.screen_size().await.unwrap_or((1080, 2400));
+            let (w, h) = self.resolve_driver_geometry(&driver).await;
             ((w / 2) as i32, (h / 2) as i32)
         };
 
-        dev.pinch(cx, cy, start_dist, end_dist, duration_ms).await?;
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                dev.pinch(cx, cy, start_dist, end_dist, duration_ms).await?
+            }
+            ActiveDriver::Ios(ios) => {
+                ios.pinch(cx, cy, start_dist, end_dist, duration_ms).await?
+            }
+        }
         Ok((cx, cy))
     }
 
@@ -1411,15 +1863,15 @@ impl MobileSession {
         max_scrolls: usize,
         duration_ms: u32,
     ) -> Result<ScrollMatch> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("scroll_to", &dev).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("scroll_to", &driver)
+            .await?;
 
         let limit = max_scrolls.min(30);
         for attempt in 0..=limit {
             let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
             if let Some(mut node) = find_by_selector(&snap, selector).cloned() {
                 let mut restabilized = false;
-                // Wait 120ms after a scroll and re-read once so moving-list momentum finishes.
                 if attempt > 0 {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if let Ok((settled_snap, _)) =
@@ -1456,13 +1908,20 @@ impl MobileSession {
                 );
             }
 
-            let (w, h, _) = self.resolve_display_geometry(&dev).await;
-            let (w, h) = if w > 0 && h > 0 { (w, h) } else { (1080, 2400) };
+            let (w, h) = self.resolve_driver_geometry(&driver).await;
             let (x1, y1, x2, y2) = direction.endpoints(w, h);
-            if let Some(did) = self.active_display_id() {
-                dev.swipe_on_display(x1, y1, x2, y2, duration_ms, did).await?;
-            } else {
-                dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+            match &driver {
+                ActiveDriver::Android(dev) => {
+                    if let Some(did) = self.active_display_id() {
+                        dev.swipe_on_display(x1, y1, x2, y2, duration_ms, did)
+                            .await?;
+                    } else {
+                        dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+                    }
+                }
+                ActiveDriver::Ios(ios) => {
+                    DeviceDriver::swipe(ios, x1, y1, x2, y2, duration_ms, None).await?;
+                }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
@@ -1480,71 +1939,121 @@ impl MobileSession {
         clear: bool,
         submit: bool,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("type", &dev).await?;
-        let serial = dev.serial().to_string();
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("type", &driver).await?;
+        let serial = driver.serial().to_string();
 
-        if let Some(did) = self.active_display_id() {
-            if ref_id.is_some() || selector.is_some() {
-                let (x, y) = self
-                    .resolve_target_coords(serial_override, &serial, ref_id, selector, None, "type")
-                    .await?;
-                dev.tap_on_display(x, y, did).await?;
-                tokio::time::sleep(Duration::from_millis(120)).await;
-            }
-            if dev.ensure_helper().await.is_err()
-                || dev
-                    .helper_type_utf8_on_display(text, clear, did)
-                    .await
-                    .is_err()
-            {
-                DeviceDriver::input_text(&dev, text, Some(did)).await?;
-            }
-            if submit {
-                dev.key_on_display(MobileKey::Enter, did).await?;
-            }
-            return Ok(());
-        }
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                if let Some(did) = self.active_display_id() {
+                    if ref_id.is_some() || selector.is_some() {
+                        let (x, y) = self
+                            .resolve_target_coords(
+                                serial_override,
+                                &serial,
+                                ref_id,
+                                selector,
+                                None,
+                                "type",
+                            )
+                            .await?;
+                        dev.tap_on_display(x, y, did).await?;
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    if dev.ensure_helper().await.is_err()
+                        || dev
+                            .helper_type_utf8_on_display(text, clear, did)
+                            .await
+                            .is_err()
+                    {
+                        DeviceDriver::input_text(dev, text, Some(did)).await?;
+                    }
+                    if submit {
+                        dev.key_on_display(MobileKey::Enter, did).await?;
+                    }
+                    return Ok(());
+                }
 
-        if ref_id.is_some() || selector.is_some() {
-            let (x, y) = self
-                .resolve_target_coords(serial_override, &serial, ref_id, selector, None, "type")
-                .await?;
-            dev.tap(x, y).await?;
-            tokio::time::sleep(Duration::from_millis(120)).await;
-        }
-        dev.type_text_ex(text, clear).await?;
-        if submit {
-            dev.key_event(MobileKey::Enter).await?;
+                if ref_id.is_some() || selector.is_some() {
+                    let (x, y) = self
+                        .resolve_target_coords(
+                            serial_override,
+                            &serial,
+                            ref_id,
+                            selector,
+                            None,
+                            "type",
+                        )
+                        .await?;
+                    dev.tap(x, y).await?;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                dev.type_text_ex(text, clear).await?;
+                if submit {
+                    dev.key_event(MobileKey::Enter).await?;
+                }
+            }
+            ActiveDriver::Ios(ios) => {
+                if ref_id.is_some() || selector.is_some() {
+                    let (x, y) = self
+                        .resolve_target_coords(
+                            serial_override,
+                            &serial,
+                            ref_id,
+                            selector,
+                            None,
+                            "type",
+                        )
+                        .await?;
+                    DeviceDriver::tap(ios, x, y, None).await?;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                ios.type_text_ex(text, clear).await?;
+                if submit {
+                    DeviceDriver::press_key(ios, MobileKey::Enter, None).await?;
+                }
+            }
         }
         Ok(())
     }
 
     /// Dismisses the on-screen IME keyboard only when currently visible.
     pub async fn hide_keyboard(&mut self, serial_override: Option<&str>) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("hide_keyboard", &dev).await?;
-        dev.hide_keyboard().await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("hide_keyboard", &driver)
+            .await?;
+        match &driver {
+            ActiveDriver::Android(dev) => dev.hide_keyboard().await?,
+            ActiveDriver::Ios(ios) => ios.hide_keyboard().await?,
+        }
         Ok(())
     }
 
-    /// Writes UTF-8 text to the device clipboard via `papz-helper.dex`.
+    /// Writes UTF-8 text to the device clipboard (Android `papz-helper.dex` or iOS `UIPasteboard`/`simctl`).
     pub async fn clipboard_set(
         &mut self,
         serial_override: Option<&str>,
         text: &str,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("clipboard_set", &dev).await?;
-        dev.clipboard_set(text).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("clipboard_set", &driver)
+            .await?;
+        match &driver {
+            ActiveDriver::Android(dev) => dev.clipboard_set(text).await?,
+            ActiveDriver::Ios(ios) => SystemStateExt::set_clipboard(ios, text).await?,
+        }
         Ok(())
     }
 
-    /// Reads and sanitizes the device clipboard via `papz-helper.dex`.
+    /// Reads and sanitizes the device clipboard.
     pub async fn clipboard_get(&mut self, serial_override: Option<&str>) -> Result<String> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("clipboard_get", &dev).await?;
-        let raw = dev.clipboard_get().await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("clipboard_get", &driver)
+            .await?;
+        let raw = match &driver {
+            ActiveDriver::Android(dev) => dev.clipboard_get().await?,
+            ActiveDriver::Ios(ios) => SystemStateExt::get_clipboard(ios).await?,
+        };
         Ok(self.policy.sanitize_untrusted(&raw))
     }
 
@@ -1574,22 +2083,30 @@ impl MobileSession {
         coords: Option<(i32, i32, i32, i32)>,
         duration_ms: u32,
     ) -> Result<(i32, i32, i32, i32)> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("swipe", &dev).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("swipe", &driver)
+            .await?;
 
         let (x1, y1, x2, y2) = if let Some(c) = coords {
             c
         } else if let Some(dir) = direction {
-            let (w, h, _) = self.resolve_display_geometry(&dev).await;
-            let (w, h) = if w > 0 && h > 0 { (w, h) } else { (1080, 2400) };
+            let (w, h) = self.resolve_driver_geometry(&driver).await;
             dir.endpoints(w, h)
         } else {
             bail!("swipe requires either direction (up|down|left|right) or explicit x1,y1,x2,y2");
         };
-        if let Some(did) = self.active_display_id() {
-            dev.swipe_on_display(x1, y1, x2, y2, duration_ms, did).await?;
-        } else {
-            dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                if let Some(did) = self.active_display_id() {
+                    dev.swipe_on_display(x1, y1, x2, y2, duration_ms, did)
+                        .await?;
+                } else {
+                    dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+                }
+            }
+            ActiveDriver::Ios(ios) => {
+                DeviceDriver::swipe(ios, x1, y1, x2, y2, duration_ms, None).await?;
+            }
         }
         Ok((x1, y1, x2, y2))
     }
@@ -1601,12 +2118,19 @@ impl MobileSession {
     ) -> Result<MobileKey> {
         let key = MobileKey::parse(key_name)
             .ok_or_else(|| anyhow!("unknown key '{key_name}' (try back, home, recents, enter, del, power, or numeric keycode)"))?;
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("key", &dev).await?;
-        if let Some(did) = self.active_display_id() {
-            dev.key_on_display(key, did).await?;
-        } else {
-            dev.key_event(key).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("key", &driver).await?;
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                if let Some(did) = self.active_display_id() {
+                    dev.key_on_display(key, did).await?;
+                } else {
+                    dev.key_event(key).await?;
+                }
+            }
+            ActiveDriver::Ios(ios) => {
+                DeviceDriver::press_key(ios, key, None).await?;
+            }
         }
         Ok(key)
     }
@@ -1618,32 +2142,50 @@ impl MobileSession {
         activity: Option<&str>,
         uri: Option<&str>,
     ) -> Result<String> {
-        let dev = self.active_device(serial_override).await?;
+        let driver = self.active_driver(serial_override).await?;
         self.policy
             .check_scoped_action("launch", LeaseScope::Control, package)
             .map_err(|e| anyhow!("{e}"))?;
-        if let Some(pkg) = package {
-            if let Some(did) = self.active_display_id() {
-                return Ok(dev
-                    .launch_on_display(pkg, activity, did)
-                    .await?
-                    .trim()
-                    .to_string());
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                if let Some(pkg) = package {
+                    if let Some(did) = self.active_display_id() {
+                        return Ok(dev
+                            .launch_on_display(pkg, activity, did)
+                            .await?
+                            .trim()
+                            .to_string());
+                    }
+                    return Ok(dev.launch_app(pkg, activity).await?.trim().to_string());
+                }
+                if let Some(link) = uri {
+                    return Ok(dev.open_uri(link).await?.trim().to_string());
+                }
+                bail!("launch requires either package or uri")
             }
-            return Ok(dev.launch_app(pkg, activity).await?.trim().to_string());
+            ActiveDriver::Ios(ios) => {
+                if let Some(bundle_id) = package {
+                    ios.launch_app(bundle_id).await?;
+                    return Ok(format!("launched {bundle_id}"));
+                }
+                if let Some(link) = uri {
+                    ios.open_url(link).await?;
+                    return Ok(format!("opened {link}"));
+                }
+                bail!("launch requires either package (bundle_id) or uri")
+            }
         }
-        if let Some(link) = uri {
-            return Ok(dev.open_uri(link).await?.trim().to_string());
-        }
-        bail!("launch requires either package or uri")
     }
 
     pub async fn stop_app(&mut self, serial_override: Option<&str>, package: &str) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
+        let driver = self.active_driver(serial_override).await?;
         self.policy
             .check_scoped_action("stop", LeaseScope::Control, Some(package))
             .map_err(|e| anyhow!("{e}"))?;
-        dev.stop_app(package).await?;
+        match &driver {
+            ActiveDriver::Android(dev) => dev.stop_app(package).await?,
+            ActiveDriver::Ios(ios) => ios.terminate_app(package).await?,
+        }
         Ok(())
     }
 
@@ -1779,21 +2321,32 @@ impl MobileSession {
         serial_override: Option<&str>,
         mode: &str,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("set_orientation", &dev).await?;
-        dev.set_orientation(mode).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("set_orientation", &driver)
+            .await?;
+        match &driver {
+            ActiveDriver::Android(dev) => dev.set_orientation(mode).await?,
+            ActiveDriver::Ios(ios) => {
+                let orient = parse_ios_orientation(mode)?;
+                SystemStateExt::set_orientation(ios, orient).await?;
+            }
+        }
         Ok(())
     }
 
-    /// Enables or exits Android SystemUI Demo Mode for deterministic status-bar baselines.
+    /// Enables or exits status-bar Demo Mode (Android SystemUI Demo Mode or iOS Simulator `simctl`).
     pub async fn set_demo_mode(
         &mut self,
         serial_override: Option<&str>,
         enabled: bool,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("set_demo_mode", &dev).await?;
-        dev.set_demo_mode(enabled).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("set_demo_mode", &driver)
+            .await?;
+        match &driver {
+            ActiveDriver::Android(dev) => dev.set_demo_mode(enabled).await?,
+            ActiveDriver::Ios(ios) => SystemStateExt::set_demo_mode(ios, enabled).await?,
+        }
         Ok(())
     }
 
@@ -4538,6 +5091,32 @@ async fn grab_raw_png(dev: &AndroidDevice, display_id: Option<u32>) -> Result<Ve
     }
 }
 
+async fn grab_driver_raw_png(driver: &ActiveDriver, display_id: Option<u32>) -> Result<Vec<u8>> {
+    match driver {
+        ActiveDriver::Android(dev) => grab_raw_png(dev, display_id).await,
+        ActiveDriver::Ios(ios) => DeviceDriver::capture_screenshot_png(ios, None)
+            .await
+            .context("iOS screenshot capture failed"),
+    }
+}
+
+fn parse_ios_orientation(mode: &str) -> Result<DeviceOrientation> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "portrait" => Ok(DeviceOrientation::Portrait),
+        "landscape" | "landscape_left" | "landscape-left" => Ok(DeviceOrientation::LandscapeLeft),
+        "reverse-landscape" | "reverse_landscape" | "landscape_right" | "landscape-right" => {
+            Ok(DeviceOrientation::LandscapeRight)
+        }
+        "reverse-portrait"
+        | "reverse_portrait"
+        | "portrait_upside_down"
+        | "portrait-upside-down" => Ok(DeviceOrientation::PortraitUpsideDown),
+        other => bail!(
+            "unsupported iOS orientation '{other}' (expected portrait, landscape, reverse-landscape, or reverse-portrait)"
+        ),
+    }
+}
+
 /// Parses a virtual display geometry string `WxH@DPI` or `WxH` (default DPI 420) with bounds validation.
 pub fn parse_virtual_display_spec(s: &str) -> Result<VirtualDisplaySpec> {
     let trimmed = s.trim();
@@ -4807,6 +5386,7 @@ pub struct IosDeviceInfoReport {
     pub os_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ddi_train: Option<DdiTrain>,
+    pub capabilities: IosCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lockdown: Option<IosDeviceDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4844,12 +5424,20 @@ pub async fn inspect_ios_device_info(udid: &str) -> Result<IosDeviceInfoReport> 
                     (by_ver != DdiTrain::Unknown).then_some(by_ver)
                 }
             });
+            let capabilities = negotiate_ios_capabilities(
+                ddi_train.unwrap_or(DdiTrain::Unknown),
+                lockdown.as_ref().map(|d| d.product_type.as_str()),
+                None,
+                None,
+                true,
+            );
             return Ok(IosDeviceInfoReport {
                 udid: dev.serial,
                 kind: "physical_usb",
                 device_id: Some(dev.device_id),
                 os_version,
                 ddi_train,
+                capabilities,
                 lockdown,
                 simulator: None,
             });
@@ -4861,12 +5449,20 @@ pub async fn inspect_ios_device_info(udid: &str) -> Result<IosDeviceInfoReport> 
         if let Some(sim) = sims.into_iter().find(|s| s.udid == trimmed) {
             let os_version = sim.runtime_version();
             let ddi_train = os_version.as_deref().map(detect_ddi_train);
+            let capabilities = negotiate_ios_capabilities(
+                ddi_train.unwrap_or(DdiTrain::Unknown),
+                Some(sim.name.as_str()),
+                None,
+                None,
+                true,
+            );
             return Ok(IosDeviceInfoReport {
                 udid: sim.udid.clone(),
                 kind: "simulator",
                 device_id: None,
                 os_version,
                 ddi_train,
+                capabilities,
                 lockdown: None,
                 simulator: Some(sim),
             });
@@ -5751,5 +6347,293 @@ mod tests {
             sess.tab_names(),
             vec!["alpha".to_string(), "main".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn mobile_session_drives_mock_ipad_6th_gen_17_7_11_end_to_end() {
+        use std::io::Cursor;
+        use std::sync::Mutex as StdMutex;
+        use tokio::net::TcpListener;
+
+        // 1. Synthesize a 384x512 px PNG (192x256 pt @ 2.0x Retina scale — same 2.0x math as iPad 6th gen).
+        let img = image::RgbaImage::from_pixel(384, 512, image::Rgba([24, 24, 27, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode mock iPad PNG");
+        let png_bytes = Arc::new(png_bytes);
+
+        let recorded_calls: Arc<StdMutex<Vec<(String, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let clipboard_state: Arc<StdMutex<String>> =
+            Arc::new(StdMutex::new("initial-clip".to_string()));
+        let active_bundle: Arc<StdMutex<String>> =
+            Arc::new(StdMutex::new("com.apple.mobilesafari".to_string()));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock PapzIosRunner");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let calls_srv = Arc::clone(&recorded_calls);
+        let clip_srv = Arc::clone(&clipboard_state);
+        let bundle_srv = Arc::clone(&active_bundle);
+        let png_srv = Arc::clone(&png_bytes);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&calls_srv);
+                let clip = Arc::clone(&clip_srv);
+                let bundle = Arc::clone(&bundle_srv);
+                let png = Arc::clone(&png_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = vec![0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let req_line = head.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let target = parts.next().unwrap_or("/").to_string();
+                    let content_len: usize = head
+                        .lines()
+                        .skip(1)
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + 4 + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[header_end + 4..buf.len().min(header_end + 4 + content_len)];
+                    let body_str = String::from_utf8_lossy(body).to_string();
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push((format!("{method} {target}"), body_str.clone()));
+
+                    let path = target.split('?').next().unwrap_or(&target);
+                    let (content_type, resp_body): (&str, Vec<u8>) = match (method.as_str(), path) {
+                        ("GET", "/health") => {
+                            let cur_bundle = bundle.lock().unwrap().clone();
+                            (
+                                "application/json",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "service": "papz-ios-runner",
+                                    "version": "0.2.0",
+                                    "bundle_id": cur_bundle,
+                                    "os_version": "17.7.11",
+                                    "device_model": "iPad7,5",
+                                    "orientation": "portrait",
+                                    "screen_width": 192,
+                                    "screen_height": 256,
+                                    "scale_factor": 2.0
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                        }
+                        ("GET", "/snapshot") => {
+                            let cur_bundle = bundle.lock().unwrap().clone();
+                            (
+                                "application/json",
+                                serde_json::json!({
+                                    "bundle_id": cur_bundle,
+                                    "screen_width": 192,
+                                    "screen_height": 256,
+                                    "scale_factor": 2.0,
+                                    "root": {
+                                        "element_type": "XCUIElementTypeApplication",
+                                        "frame": { "x": 0, "y": 0, "width": 192, "height": 256 },
+                                        "children": [
+                                            {
+                                                "element_type": "XCUIElementTypeButton",
+                                                "identifier": "go_btn",
+                                                "label": "Go",
+                                                "enabled": true,
+                                                "hittable": true,
+                                                "frame": { "x": 20, "y": 40, "width": 80, "height": 30 },
+                                                "children": []
+                                            },
+                                            {
+                                                "element_type": "XCUIElementTypeTextField",
+                                                "identifier": "url_bar",
+                                                "label": "Address",
+                                                "enabled": true,
+                                                "hittable": true,
+                                                "frame": { "x": 10, "y": 10, "width": 170, "height": 24 },
+                                                "children": []
+                                            }
+                                        ]
+                                    }
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                        }
+                        ("GET", "/screenshot") => ("image/png", (*png).clone()),
+                        ("GET", "/clipboard") => {
+                            let cur = clip.lock().unwrap().clone();
+                            (
+                                "application/json",
+                                serde_json::json!({ "text": cur }).to_string().into_bytes(),
+                            )
+                        }
+                        ("POST", "/clipboard") => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                                if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
+                                    *clip.lock().unwrap() = t.to_string();
+                                }
+                            }
+                            ("application/json", b"{\"ok\":true}".to_vec())
+                        }
+                        ("POST", "/app/launch") => {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body_str) {
+                                if let Some(b) = v.get("bundle_id").and_then(|x| x.as_str()) {
+                                    *bundle.lock().unwrap() = b.to_string();
+                                }
+                            }
+                            ("application/json", b"{\"ok\":true}".to_vec())
+                        }
+                        _ => ("application/json", b"{\"ok\":true}".to_vec()),
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        // 2. Drive MobileSession against the mock iPad via `--ios-runner` config.
+        let mut cfg = MobileConfig::default();
+        cfg.ios.runner_addr = Some(addr.to_string());
+        let mut sess = MobileSession::new(cfg, None).expect("session");
+        sess.set_broker_managed(true);
+
+        let details = sess.probe_details(None).await.expect("probe_details");
+        assert_eq!(details.info.platform, Platform::Ios);
+        assert_eq!(details.os_version.as_deref(), Some("17.7.11"));
+        assert_eq!(details.info.model.as_deref(), Some("iPad7,5"));
+        assert_eq!(details.screen_width, Some(192));
+        assert_eq!(details.screen_height, Some(256));
+        assert_eq!(details.density_dpi, Some(320)); // 2.0x * 160
+
+        let (snap, formatted) = sess
+            .snapshot(None, false, false, None)
+            .await
+            .expect("iOS snapshot");
+        assert_eq!(snap.platform, Platform::Ios);
+        assert_eq!(snap.coord_unit, Some(CoordUnit::LogicalPt));
+        assert_eq!(snap.scale_factor, Some(2.0));
+        assert!(formatted.contains("Go"));
+        assert_eq!(snap.nodes.len(), 2);
+
+        // Tap by ref `e1` -> center of [20, 40, 100, 70] pt == (60, 55) pt.
+        let (tx, ty) = sess
+            .tap(None, Some("e1"), None, None)
+            .await
+            .expect("iOS tap e1");
+        assert_eq!((tx, ty), (60, 55));
+
+        sess.double_tap(None, Some("e1"), None, None)
+            .await
+            .expect("iOS double_tap");
+        sess.drag(None, Some("e1"), Some("e2"), None, 300)
+            .await
+            .expect("iOS drag");
+        sess.pinch(None, Some("e1"), None, 100, 200, 250)
+            .await
+            .expect("iOS pinch");
+        sess.swipe(None, Some(SwipeDirection::Up), None, 250)
+            .await
+            .expect("iOS swipe");
+        sess.type_text_ex(None, Some("e2"), None, "https://example.com", true, true)
+            .await
+            .expect("iOS type_text_ex");
+        sess.hide_keyboard(None).await.expect("iOS hide_keyboard");
+        sess.press_key(None, "home").await.expect("iOS home key");
+
+        sess.clipboard_set(None, "ipad-6th-gen")
+            .await
+            .expect("iOS clipboard_set");
+        let clip_val = sess.clipboard_get(None).await.expect("iOS clipboard_get");
+        assert_eq!(clip_val, "ipad-6th-gen");
+
+        sess.set_orientation(None, "landscape")
+            .await
+            .expect("iOS orientation");
+        sess.launch(None, Some("com.apple.Preferences"), None, None)
+            .await
+            .expect("iOS launch");
+        sess.stop_app(None, "com.apple.Preferences")
+            .await
+            .expect("iOS stop_app");
+
+        // Ref crop MUST scale logical pt [20, 40, 100, 70] by 2.0x -> [40, 80, 200, 140] px (160x60 px)!
+        let (cropped, hint) = sess
+            .screenshot_cropped(None, Some("e1"), None, Some("png"), None, Some(0), false, None)
+            .await
+            .expect("iOS ref crop");
+        assert_eq!(cropped.width, 160);
+        assert_eq!(cropped.height, 60);
+        assert_eq!(
+            (hint.crop_x, hint.crop_y, hint.out_width, hint.out_height),
+            (40, 80, 160, 60)
+        );
+
+        // Set-of-Mark annotate scales logical pt nodes by 2.0x onto the 384x512 px screenshot.
+        let (_, annotated) = sess
+            .annotate(None, Some("png"), None, Some(0), 10, None)
+            .await
+            .expect("iOS annotate");
+        assert_eq!(annotated.marks.len(), 2);
+
+        // Read-only policy must block mutating actions on iOS just like Android.
+        sess.policy.read_only = true;
+        assert!(sess.tap(None, Some("e1"), None, None).await.is_err());
+
+        // Verify mock runner received expected endpoints.
+        let seen = recorded_calls.lock().unwrap();
+        assert!(seen.iter().any(|(req, _)| req.starts_with("GET /snapshot?")));
+        assert!(seen.iter().any(|(req, _)| req == "POST /tap"));
+        assert!(seen.iter().any(|(req, _)| req == "POST /double_tap"));
+        assert!(seen.iter().any(|(req, _)| req == "POST /drag"));
+        assert!(seen.iter().any(|(req, _)| req == "POST /pinch"));
+        assert!(seen.iter().any(|(req, _)| req == "POST /hide_keyboard"));
+        assert!(seen.iter().any(|(req, _)| req == "POST /app/launch"));
+        assert!(seen.iter().any(|(req, _)| req == "POST /app/terminate"));
+
+        server_task.abort();
     }
 }

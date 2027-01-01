@@ -1105,6 +1105,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "image",
  "papz-mobile-adb",
  "papz-mobile-core",
  "papz-mobile-emu",
