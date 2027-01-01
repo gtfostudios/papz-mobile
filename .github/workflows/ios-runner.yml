@@ -10,12 +10,16 @@ on:
     paths:
       - "ios/PapzIosRunner/**"
       - ".github/workflows/ios-runner.yml"
+  release:
+    types: [published]
   workflow_dispatch:
 
 jobs:
   build-ios-runner:
     name: Build Unsigned PapzIosRunner (iOS 15+ Universal iPhone/iPad)
     runs-on: macos-15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -93,6 +97,7 @@ jobs:
         working-directory: ios/PapzIosRunner
         run: |
           set -euo pipefail
+          rm -rf dist
           mkdir -p dist/Payload
           RUNNER_APP=$(find build/iphoneos/Build/Products/Debug-iphoneos -maxdepth 1 -name "*UITests-Runner.app" | head -n 1)
           if [ -z "$RUNNER_APP" ]; then
@@ -100,9 +105,14 @@ jobs:
             exit 1
           fi
           cp -R "$RUNNER_APP" dist/Payload/
+          # Strip debug symbol bundles so zero-Mac signers (plumesign, Sideloadly, AltStore)
+          # get a clean, sign-ready unsigned IPA without manual .dSYM removal.
+          find dist/Payload -name '*.dSYM' -type d -prune -exec rm -rf {} +
           # Preserve symlinks (-y) inside embedded Frameworks / PlugIns bundles.
           (cd dist && zip -qry PapzIosRunnerUITests-Runner-unsigned.ipa Payload)
           cp build/iphoneos/Build/Products/*.xctestrun dist/ || true
+          (cd dist && shopt -s nullglob && shasum -a 256 PapzIosRunnerUITests-Runner-unsigned.ipa *.xctestrun > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
           ls -lh dist/
 
       - name: Upload unsigned iOS runner artifacts
@@ -112,4 +122,30 @@ jobs:
           path: |
             ios/PapzIosRunner/dist/PapzIosRunnerUITests-Runner-unsigned.ipa
             ios/PapzIosRunner/dist/*.xctestrun
+            ios/PapzIosRunner/dist/SHA256SUMS.txt
           retention-days: 30
+
+  publish-release-assets:
+    name: Attach Unsigned iOS Runner to GitHub Release
+    if: github.event_name == 'release'
+    needs: build-ios-runner
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download unsigned iOS runner artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: papz-ios-runner-unsigned
+          path: dist
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh dist/
+          gh release upload "${{ github.event.release.tag_name }}" \
+            dist/PapzIosRunnerUITests-Runner-unsigned.ipa \
+            dist/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
+            --clobber

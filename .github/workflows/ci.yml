@@ -19,6 +19,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Clippy (idevice-host)
+        run: cargo clippy -p papz-mobile -p papz-mobile-ios --features papz-mobile/idevice-host --all-targets -- -D warnings
+      - name: Test (idevice-host)
+        run: cargo test -p papz-mobile -p papz-mobile-ios --features papz-mobile/idevice-host
 
   android:
     name: Android Play & Beta Verification
