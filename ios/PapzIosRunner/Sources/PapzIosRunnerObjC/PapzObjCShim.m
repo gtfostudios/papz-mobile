@@ -12,14 +12,24 @@
 // Informal selector declarations used only behind dynamic NSClassFromString +
 // respondsToSelector: checks so ARC handles ownership cleanly with zero private linkage.
 @interface NSObject (PapzPrivateXCTestSelectors)
++ (nullable id)sharedDevice;
 + (nullable id)sharedClient;
 + (nullable id)sharedSession;
 + (nullable id)activeTestConfiguration;
+- (nullable id)accessibilityInterface;
 - (nullable NSArray *)activeApplications;
+- (nullable NSArray *)activeForegroundApplications;
+- (nullable id)applicationProcessTracker;
+- (nullable id)applicationProcessWithPID:(int)pid;
+- (nullable id)monitoredApplicationWithProcessIdentifier:(int)pid;
+- (nullable id)accessibilityElementForElementAtPoint:(CGPoint)point error:(NSError * _Nullable * _Nullable)error;
 - (int)processIdentifier;
+- (int)processID;
 - (nullable id)daemonProxy;
 - (void)_XCT_requestBundleIDForPID:(int)pid
                              reply:(void (^)(NSString * _Nullable bundleID, NSError * _Nullable error))reply;
+- (void)_XCT_requestElementAtPoint:(CGPoint)point
+                             reply:(void (^)(id _Nullable element, NSError * _Nullable error))reply;
 - (void)_XCT_synthesizeEvent:(id)event
                   completion:(void (^)(NSError * _Nullable error))completion;
 - (void)setShouldHaltWhenReceivesControl:(BOOL)flag;
@@ -228,83 +238,258 @@ BOOL papz_install_webkit_quiescence_guard(void) {
 
 // MARK: - Foreground Application Discovery
 
-static NSString * _Nullable papz_resolve_bundle_id_for_pid(int pid) {
+static id _Nullable papz_shared_ax_client(void) {
+    // 1. Primary iOS 13-26+ path: Apple removed +[XCAXClient_iOS sharedClient] in Xcode 10.2
+    // and exposes the active XCAXClient_iOS instance via XCUIDevice.sharedDevice.accessibilityInterface.
+    @try {
+        Class deviceClass = NSClassFromString(@"XCUIDevice");
+        if (deviceClass != Nil && [deviceClass respondsToSelector:@selector(sharedDevice)]) {
+            id device = [deviceClass sharedDevice];
+            if (device != nil && [device respondsToSelector:@selector(accessibilityInterface)]) {
+                id iface = [device accessibilityInterface];
+                if (iface != nil) {
+                    return iface;
+                }
+            }
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+
+    // 2. Legacy fallback for older runtimes that expose +[XCAXClient_iOS sharedClient].
+    @try {
+        Class axClientClass = NSClassFromString(@"XCAXClient_iOS");
+        if (axClientClass != Nil && [axClientClass respondsToSelector:@selector(sharedClient)]) {
+            return [axClientClass sharedClient];
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+
+    return nil;
+}
+
+static NSString * _Nullable papz_extract_bundle_id_from_object(id _Nullable obj) {
+    if (obj == nil) {
+        return nil;
+    }
+    if ([obj respondsToSelector:@selector(bundleIdentifier)]) {
+        id raw = [obj bundleIdentifier];
+        if ([raw isKindOfClass:[NSString class]] && ((NSString *)raw).length > 0) {
+            return [(NSString *)raw copy];
+        }
+    }
+    if ([obj respondsToSelector:@selector(bundleID)]) {
+        id raw = [obj bundleID];
+        if ([raw isKindOfClass:[NSString class]] && ((NSString *)raw).length > 0) {
+            return [(NSString *)raw copy];
+        }
+    }
+    return nil;
+}
+
+static int papz_extract_pid_from_object(id _Nullable obj) {
+    if (obj == nil) {
+        return 0;
+    }
+    if ([obj respondsToSelector:@selector(processIdentifier)]) {
+        int pid = [obj processIdentifier];
+        if (pid > 0) {
+            return pid;
+        }
+    }
+    if ([obj respondsToSelector:@selector(processID)]) {
+        int pid = [obj processID];
+        if (pid > 0) {
+            return pid;
+        }
+    }
+    return 0;
+}
+
+static NSString * _Nullable papz_resolve_bundle_id_for_pid_with_client(int pid, id _Nullable axClient) {
     if (pid <= 0) {
         return nil;
     }
-    @try {
-        Class sessionClass = NSClassFromString(@"XCTRunnerDaemonSession");
-        if (sessionClass == Nil || ![sessionClass respondsToSelector:@selector(sharedSession)]) {
-            return nil;
-        }
-        id session = [sessionClass sharedSession];
-        if (session == nil || ![session respondsToSelector:@selector(daemonProxy)]) {
-            return nil;
-        }
-        id proxy = [session daemonProxy];
-        if (proxy == nil || ![proxy respondsToSelector:@selector(_XCT_requestBundleIDForPID:reply:)]) {
-            return nil;
-        }
 
-        __block NSString *resolved = nil;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [proxy _XCT_requestBundleIDForPID:pid reply:^(NSString * _Nullable bundleID, NSError * _Nullable error) {
-            (void)error;
-            if ([bundleID isKindOfClass:[NSString class]] && bundleID.length > 0) {
-                resolved = [bundleID copy];
+    // 1. Fast in-process lookup via XCAXClient_iOS.applicationProcessTracker (zero XPC).
+    @try {
+        id tracker = (axClient != nil && [axClient respondsToSelector:@selector(applicationProcessTracker)])
+            ? [axClient applicationProcessTracker]
+            : nil;
+        if (tracker != nil && [tracker respondsToSelector:@selector(applicationProcessWithPID:)]) {
+            id proc = [tracker applicationProcessWithPID:pid];
+            NSString *bid = papz_extract_bundle_id_from_object(proc);
+            if (bid.length > 0) {
+                return bid;
             }
-            dispatch_semaphore_signal(sem);
-        }];
-        dispatch_time_t waitUntil = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC));
-        (void)dispatch_semaphore_wait(sem, waitUntil);
-        return resolved;
+        }
     } @catch (NSException *ignored) {
         (void)ignored;
+    }
+
+    // 2. Authoritative testmanagerd XPC lookup for any running process (including user-launched apps).
+    @try {
+        Class sessionClass = NSClassFromString(@"XCTRunnerDaemonSession");
+        if (sessionClass != Nil && [sessionClass respondsToSelector:@selector(sharedSession)]) {
+            id session = [sessionClass sharedSession];
+            if (session != nil && [session respondsToSelector:@selector(daemonProxy)]) {
+                id proxy = [session daemonProxy];
+                if (proxy != nil && [proxy respondsToSelector:@selector(_XCT_requestBundleIDForPID:reply:)]) {
+                    __block NSString *resolved = nil;
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    [proxy _XCT_requestBundleIDForPID:pid reply:^(NSString * _Nullable bundleID, NSError * _Nullable error) {
+                        (void)error;
+                        if ([bundleID isKindOfClass:[NSString class]] && bundleID.length > 0) {
+                            resolved = [bundleID copy];
+                        }
+                        dispatch_semaphore_signal(sem);
+                    }];
+                    dispatch_time_t waitUntil = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC));
+                    long waited = dispatch_semaphore_wait(sem, waitUntil);
+                    if (waited == 0 && resolved.length > 0) {
+                        return resolved;
+                    }
+                }
+            }
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+
+    // 3. Fallback via applicationProcessTracker.monitoredApplicationWithProcessIdentifier:.
+    @try {
+        id tracker = (axClient != nil && [axClient respondsToSelector:@selector(applicationProcessTracker)])
+            ? [axClient applicationProcessTracker]
+            : nil;
+        if (tracker != nil && [tracker respondsToSelector:@selector(monitoredApplicationWithProcessIdentifier:)]) {
+            id monitoredApp = [tracker monitoredApplicationWithProcessIdentifier:pid];
+            NSString *bid = papz_extract_bundle_id_from_object(monitoredApp);
+            if (bid.length > 0) {
+                return bid;
+            }
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+
+    return nil;
+}
+
+static NSString * _Nullable papz_resolve_bundle_id_for_element(id _Nullable elem, id _Nullable axClient) {
+    if (elem == nil) {
         return nil;
     }
+    NSString *direct = papz_extract_bundle_id_from_object(elem);
+    if (direct.length > 0) {
+        return direct;
+    }
+    int pid = papz_extract_pid_from_object(elem);
+    if (pid > 0) {
+        return papz_resolve_bundle_id_for_pid_with_client(pid, axClient);
+    }
+    return nil;
+}
+
+static void papz_append_bundle_ids_from_elements(
+    id _Nullable rawApps,
+    id _Nullable axClient,
+    NSMutableSet<NSString *> *seen,
+    NSMutableArray<NSString *> *results
+) {
+    if (![rawApps isKindOfClass:[NSArray class]]) {
+        return;
+    }
+    for (id elem in (NSArray *)rawApps) {
+        @autoreleasepool {
+            NSString *bid = papz_resolve_bundle_id_for_element(elem, axClient);
+            if (bid.length > 0 && ![seen containsObject:bid]) {
+                [seen addObject:bid];
+                [results addObject:bid];
+            }
+        }
+    }
+}
+
+NSString * _Nullable papz_bundle_id_for_pid(int pid) {
+    return papz_resolve_bundle_id_for_pid_with_client(pid, papz_shared_ax_client());
+}
+
+NSString * _Nullable papz_foreground_bundle_id_at_point(double x, double y) {
+    if (!isfinite(x) || !isfinite(y)) {
+        return nil;
+    }
+    CGPoint pt = CGPointMake((CGFloat)x, (CGFloat)y);
+    id axClient = papz_shared_ax_client();
+    id element = nil;
+
+    // 1. Query XCAXClient_iOS.accessibilityElementForElementAtPoint:error: when available.
+    @try {
+        if (axClient != nil && [axClient respondsToSelector:@selector(accessibilityElementForElementAtPoint:error:)]) {
+            NSError *err = nil;
+            id found = [axClient accessibilityElementForElementAtPoint:pt error:&err];
+            if (found != nil) {
+                element = found;
+            }
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+
+    // 2. Fallback to XCTRunnerDaemonSession.daemonProxy._XCT_requestElementAtPoint:reply:.
+    if (element == nil) {
+        @try {
+            Class sessionClass = NSClassFromString(@"XCTRunnerDaemonSession");
+            if (sessionClass != Nil && [sessionClass respondsToSelector:@selector(sharedSession)]) {
+                id session = [sessionClass sharedSession];
+                if (session != nil && [session respondsToSelector:@selector(daemonProxy)]) {
+                    id proxy = [session daemonProxy];
+                    if (proxy != nil && [proxy respondsToSelector:@selector(_XCT_requestElementAtPoint:reply:)]) {
+                        __block id found = nil;
+                        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                        [proxy _XCT_requestElementAtPoint:pt reply:^(id _Nullable axElem, NSError * _Nullable error) {
+                            (void)error;
+                            if (axElem != nil) {
+                                found = axElem;
+                            }
+                            dispatch_semaphore_signal(sem);
+                        }];
+                        dispatch_time_t waitUntil = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC));
+                        long waited = dispatch_semaphore_wait(sem, waitUntil);
+                        if (waited == 0 && found != nil) {
+                            element = found;
+                        }
+                    }
+                }
+            }
+        } @catch (NSException *ignored) {
+            (void)ignored;
+        }
+    }
+
+    if (element == nil) {
+        return nil;
+    }
+    return papz_resolve_bundle_id_for_element(element, axClient);
 }
 
 NSArray<NSString *> *papz_active_foreground_bundle_ids(void) {
     NSMutableArray<NSString *> *results = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     @try {
-        Class axClientClass = NSClassFromString(@"XCAXClient_iOS");
-        if (axClientClass == Nil || ![axClientClass respondsToSelector:@selector(sharedClient)]) {
-            return results;
-        }
-        id client = [axClientClass sharedClient];
-        if (client == nil || ![client respondsToSelector:@selector(activeApplications)]) {
-            return results;
-        }
-        id rawApps = [client activeApplications];
-        if (![rawApps isKindOfClass:[NSArray class]]) {
+        id client = papz_shared_ax_client();
+        if (client == nil) {
             return results;
         }
 
-        for (id elem in (NSArray *)rawApps) {
-            @autoreleasepool {
-                NSString *bid = nil;
-                if ([elem respondsToSelector:@selector(bundleIdentifier)]) {
-                    id raw = [elem bundleIdentifier];
-                    if ([raw isKindOfClass:[NSString class]] && ((NSString *)raw).length > 0) {
-                        bid = (NSString *)raw;
-                    }
-                }
-                if (bid == nil && [elem respondsToSelector:@selector(bundleID)]) {
-                    id raw = [elem bundleID];
-                    if ([raw isKindOfClass:[NSString class]] && ((NSString *)raw).length > 0) {
-                        bid = (NSString *)raw;
-                    }
-                }
-                if (bid == nil && [elem respondsToSelector:@selector(processIdentifier)]) {
-                    int pid = [elem processIdentifier];
-                    bid = papz_resolve_bundle_id_for_pid(pid);
-                }
-                if (bid.length > 0 && ![seen containsObject:bid]) {
-                    [seen addObject:bid];
-                    [results addObject:bid];
-                }
-            }
+        // 1. Primary activeApplications list (returns XCAccessibilityElement objects with PIDs).
+        if ([client respondsToSelector:@selector(activeApplications)]) {
+            papz_append_bundle_ids_from_elements([client activeApplications], client, seen, results);
+        }
+
+        // 2. Supplement with activeForegroundApplications (XCUIAccessibilityInterface on iOS 16-26+).
+        if ([client respondsToSelector:@selector(activeForegroundApplications)]) {
+            papz_append_bundle_ids_from_elements([client activeForegroundApplications], client, seen, results);
         }
     } @catch (NSException *ignored) {
         (void)ignored;

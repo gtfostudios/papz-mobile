@@ -1,6 +1,9 @@
 import Foundation
 import Network
 import PapzIosRunnerObjC
+#if canImport(Darwin)
+import Darwin
+#endif
 
 #if canImport(XCTest)
 import XCTest
@@ -313,19 +316,48 @@ public final class PapzRunnerServer {
     // MARK: - Target App & Orientation Resolution
 
     #if canImport(XCTest) && canImport(UIKit)
+    private func runnerOwnBundleIds() -> Set<String> {
+        var ids = Set<String>()
+        if let mainId = Bundle.main.bundleIdentifier, !mainId.isEmpty {
+            ids.insert(mainId)
+        }
+        if let classId = Bundle(for: PapzRunnerServer.self).bundleIdentifier, !classId.isEmpty {
+            ids.insert(classId)
+        }
+        return ids
+    }
+
+    private func isIgnoredForegroundCandidate(_ bundleId: String, runnerBundleIds: Set<String>) -> Bool {
+        if bundleId.isEmpty || bundleId == Self.defaultSpringboardBundleId {
+            return true
+        }
+        if runnerBundleIds.contains(bundleId) {
+            return true
+        }
+        // Re-signed UI test runners often carry a team-ID suffix (e.g. `*.xctrunner.TEAMID`).
+        if bundleId.hasSuffix(".xctrunner") || bundleId.contains(".xctrunner.") {
+            return true
+        }
+        return false
+    }
+
     /// Resolves the true active foreground application without falsely pinning to `.runningBackground`.
     ///
     /// Priority:
     /// 1. Explicit `bundle_id` query/body override
     /// 2. Active iOS 18+ limited-access prompt (`com.apple.ContactsUI.LimitedAccessPromptView`)
     ///    or SpringBoard blocking alert / transient overlay (`SBTransientOverlayWindow` / `NotificationShortLookView`)
-    /// 3. Last launched `activeBundleId` ONLY if `.runningForeground`
-    /// 4. Runtime foreground discovery via `XCAXClient_iOS.activeApplications`
+    /// 3. Last launched `activeBundleId` ONLY if `.runningForeground` (never SpringBoard)
+    /// 4. Runtime foreground discovery via `XCUIDevice.sharedDevice.accessibilityInterface`
+    ///    (`activeApplications` / `activeForegroundApplications` -> PID -> bundle ID) with
+    ///    on-screen point disambiguation for iPad Split View / Slide Over
     /// 5. SpringBoard fallback
     private func resolveTargetApp(bundleId: String? = nil, respectSystemOverlays: Bool = true) -> XCUIApplication {
         // 1. Explicit caller-selected bundle ID always wins.
         if let explicit = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-            activeBundleId = explicit
+            if explicit != Self.defaultSpringboardBundleId {
+                activeBundleId = explicit
+            }
             return XCUIApplication(bundleIdentifier: explicit)
         }
 
@@ -342,7 +374,7 @@ public final class PapzRunnerServer {
         }
 
         // 3. Reuse tracked activeBundleId ONLY while it is actually foreground (never `.runningBackground`).
-        if let active = activeBundleId, !active.isEmpty {
+        if let active = activeBundleId, !active.isEmpty, active != Self.defaultSpringboardBundleId {
             let app = XCUIApplication(bundleIdentifier: active)
             if app.state == .runningForeground {
                 return app
@@ -351,20 +383,43 @@ public final class PapzRunnerServer {
         }
 
         // 4. Discover the real foreground app dynamically (ignoring SpringBoard and the runner itself).
-        let runnerBundleId = Bundle.main.bundleIdentifier ?? ""
-        let discovered = papz_active_foreground_bundle_ids()
-        for candidate in discovered {
-            if candidate == Self.defaultSpringboardBundleId || candidate == runnerBundleId {
-                continue
+        let ignoredRunners = runnerOwnBundleIds()
+        var candidates = papz_active_foreground_bundle_ids().filter {
+            !isIgnoredForegroundCandidate($0, runnerBundleIds: ignoredRunners)
+        }
+
+        // Disambiguate multi-app iPad layouts (Split View / Slide Over) or recover if activeApplications
+        // omitted an active app by probing the foreground element at a safe interior screen point.
+        if candidates.isEmpty || candidates.count > 1 {
+            let bounds = UIScreen.main.bounds
+            let w = bounds.size.width.isFinite ? Double(bounds.size.width) : 0.0
+            let h = bounds.size.height.isFinite ? Double(bounds.size.height) : 0.0
+            if w > 0.0 && h > 0.0 {
+                let probeX = candidates.isEmpty ? (w * 0.5) : (min(w, h) * 0.2)
+                let probeY = candidates.isEmpty ? (h * 0.5) : (min(w, h) * 0.2)
+                if let probed = papz_foreground_bundle_id_at_point(probeX, probeY),
+                   !isIgnoredForegroundCandidate(probed, runnerBundleIds: ignoredRunners) {
+                    candidates.removeAll { $0 == probed }
+                    candidates.insert(probed, at: 0)
+                }
             }
-            if candidate.hasSuffix(".xctrunner") {
-                continue
-            }
+        }
+
+        var unknownStateFallback: (String, XCUIApplication)?
+        for candidate in candidates {
             let app = XCUIApplication(bundleIdentifier: candidate)
-            if app.state == .runningForeground {
+            let state = app.state
+            if state == .runningForeground {
                 activeBundleId = candidate
                 return app
             }
+            if state == .unknown && unknownStateFallback == nil {
+                unknownStateFallback = (candidate, app)
+            }
+        }
+        if let (candidate, app) = unknownStateFallback {
+            activeBundleId = candidate
+            return app
         }
 
         // 5. Fallback to SpringBoard.
@@ -488,6 +543,44 @@ public final class PapzRunnerServer {
     }
     #endif
 
+    /// Resolves the raw hardware product identifier (e.g. `"iPad7,6"`, `"iPhone16,1"`) via
+    /// `uname(2)`, falling back to `SIMULATOR_MODEL_IDENTIFIER` on iOS Simulator hosts and
+    /// finally to `fallback` (typically `UIDevice.current.model`) if unavailable.
+    private func hardwareModelIdentifier(fallback: String? = nil) -> String? {
+        var rawMachine: String?
+        #if canImport(Darwin)
+        var systemInfo = utsname()
+        if uname(&systemInfo) == 0 {
+            let decoded = withUnsafeBytes(of: &systemInfo.machine) { rawBuf -> String in
+                let bytes = rawBuf.prefix { $0 != 0 }
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                rawMachine = trimmed
+            }
+        }
+        #endif
+
+        let simModel = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let machine = rawMachine {
+            if machine == "x86_64" || machine == "arm64" || machine == "i386" {
+                if let simModel = simModel, !simModel.isEmpty {
+                    return simModel
+                }
+                return fallback ?? machine
+            }
+            return machine
+        }
+
+        if let simModel = simModel, !simModel.isEmpty {
+            return simModel
+        }
+        return fallback
+    }
+
     // MARK: - Core Control Endpoints
 
     private func handleHealth() -> Data {
@@ -523,12 +616,16 @@ public final class PapzRunnerServer {
             let app = self.resolveTargetApp(respectSystemOverlays: false)
             let metrics = self.logicalScreenMetrics(for: app)
             let device = UIDevice.current
+            let marketingModel = device.model
+            let hwModel = self.hardwareModelIdentifier(fallback: marketingModel) ?? marketingModel
             payload["bundle_id"] = self.resolvedBundleId(for: app)
             payload["screen_width"] = Int(metrics.width.rounded())
             payload["screen_height"] = Int(metrics.height.rounded())
             payload["scale_factor"] = metrics.scale
             payload["os_version"] = device.systemVersion
-            payload["device_model"] = device.model
+            payload["device_model"] = hwModel
+            payload["product_type"] = hwModel
+            payload["marketing_model"] = marketingModel
             payload["orientation"] = metrics.orientationName
             return self.httpJsonResponse(status: 200, payload: payload)
         }
@@ -536,6 +633,8 @@ public final class PapzRunnerServer {
         return runOnMainCatching {
             let bounds = UIScreen.main.bounds
             let device = UIDevice.current
+            let marketingModel = device.model
+            let hwModel = self.hardwareModelIdentifier(fallback: marketingModel) ?? marketingModel
             let w = bounds.width.isFinite ? Double(bounds.width) : 0.0
             let h = bounds.height.isFinite ? Double(bounds.height) : 0.0
             let scale = UIScreen.main.scale.isFinite ? Double(UIScreen.main.scale) : 1.0
@@ -543,11 +642,17 @@ public final class PapzRunnerServer {
             payload["screen_height"] = Int(h.rounded())
             payload["scale_factor"] = scale
             payload["os_version"] = device.systemVersion
-            payload["device_model"] = device.model
+            payload["device_model"] = hwModel
+            payload["product_type"] = hwModel
+            payload["marketing_model"] = marketingModel
             payload["orientation"] = self.deviceOrientationName(device.orientation)
             return self.httpJsonResponse(status: 200, payload: payload)
         }
         #else
+        if let hwModel = hardwareModelIdentifier() {
+            payload["device_model"] = hwModel
+            payload["product_type"] = hwModel
+        }
         return httpJsonResponse(status: 200, payload: payload)
         #endif
     }

@@ -30,9 +30,22 @@ BOOL papz_ax_snapshot_limits_active(void);
 BOOL papz_install_webkit_quiescence_guard(void);
 
 /// Queries active foreground application bundle identifiers via runtime-guarded XCTest
-/// accessibility hooks (`XCAXClient_iOS` + `XCTRunnerDaemonSession`).
+/// accessibility hooks (`XCUIDevice.sharedDevice.accessibilityInterface` / `XCAXClient_iOS`
+/// + `applicationProcessTracker` + `XCTRunnerDaemonSession`).
 /// Returns an empty array safely if private selectors are absent on the current OS.
 NSArray<NSString *> *papz_active_foreground_bundle_ids(void);
+
+/// Resolves an iOS process identifier (PID) to its bundle identifier via runtime-guarded
+/// XCTest hooks (`XCAXClient_iOS.applicationProcessTracker` and
+/// `XCTRunnerDaemonSession.daemonProxy._XCT_requestBundleIDForPID:reply:`).
+/// Returns `nil` safely if unavailable or if resolution times out.
+NSString * _Nullable papz_bundle_id_for_pid(int pid);
+
+/// Probes the accessibility element at screen point `(x, y)` (in logical points) via
+/// runtime-guarded XCTest hooks and resolves its owning application's bundle identifier.
+/// Used to disambiguate iPad Split View / Slide Over or recover foreground app identity
+/// when `activeApplications` omits an active app.
+NSString * _Nullable papz_foreground_bundle_id_at_point(double x, double y);
 
 /// Dynamically disables `shouldHaltWhenReceivesControl` on `testCase` and the active
 /// `XCTestConfiguration` so non-fatal test issues do not halt the companion runner.
