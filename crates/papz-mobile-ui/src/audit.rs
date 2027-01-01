@@ -485,12 +485,81 @@ fn is_explicit_compose_class(class_name: &str) -> bool {
     class_name.contains("androidx.compose.") || class_name.contains("ComposeView")
 }
 
+fn is_explicit_flutter_class(class_name: &str) -> bool {
+    class_name.contains("io.flutter.")
+        || class_name.contains("FlutterView")
+        || class_name.contains("FlutterSurfaceView")
+        || class_name.contains("FlutterTextureView")
+}
+
+/// Detects whether `snapshot` represents a Flutter Android accessibility hierarchy.
+///
+/// Checks explicit Flutter embedding classes (`io.flutter.*` / `FlutterView`) as well as
+/// pruned Flutter `AccessibilityBridge` semantics trees where `parse_android_ui_xml` stripped
+/// unlabeled `FlutterView` wrappers: Flutter renders static text labels as non-clickable
+/// `android.view.View` nodes carrying `content-desc` and emits zero `android.widget.TextView`
+/// nodes in the app package (unlike Jetpack Compose, which exposes text semantics as `TextView`).
+fn is_flutter_hierarchy(snapshot: &UiSnapshot) -> bool {
+    if snapshot
+        .nodes
+        .iter()
+        .any(|n| is_explicit_flutter_class(&n.class_name))
+    {
+        return true;
+    }
+
+    if snapshot.platform != Platform::Android
+        || snapshot
+            .nodes
+            .iter()
+            .any(|n| is_explicit_compose_class(&n.class_name))
+    {
+        return false;
+    }
+
+    let app_nodes: Vec<&UiNode> = snapshot
+        .nodes
+        .iter()
+        .filter(|n| n.package != "com.android.systemui" && !n.package.is_empty())
+        .collect();
+
+    if app_nodes
+        .iter()
+        .any(|n| n.class_name == "android.widget.TextView")
+    {
+        return false;
+    }
+
+    let flutter_static_text_views = app_nodes
+        .iter()
+        .filter(|n| {
+            n.class_name == "android.view.View"
+                && !n.clickable
+                && !n.editable
+                && !n.checkable
+                && !n.scrollable
+                && !n.label.is_empty()
+                && n.content_desc.is_empty()
+        })
+        .count();
+
+    let app_interactive = app_nodes
+        .iter()
+        .filter(|n| n.clickable || n.editable)
+        .count();
+
+    flutter_static_text_views >= 2 && app_interactive >= 1
+}
+
 /// Detects whether `snapshot` represents a Jetpack Compose hierarchy.
 ///
 /// Checks both explicit Compose classes (`androidx.compose.*` / `ComposeView`) and pruned
 /// Android Compose semantics trees where `parse_android_ui_xml` stripped unlabeled `ComposeView`
 /// wrappers, leaving interactive `android.view.View` semantics nodes.
 fn is_compose_hierarchy(snapshot: &UiSnapshot) -> bool {
+    if is_flutter_hierarchy(snapshot) {
+        return false;
+    }
     if snapshot
         .nodes
         .iter()
@@ -541,30 +610,48 @@ fn run_compose_audit(
     interactive: &[&UiNode],
     findings: &mut Vec<AuditFinding>,
 ) {
-    if !is_compose_hierarchy(snapshot) {
+    let is_flutter = is_flutter_hierarchy(snapshot);
+    if !is_flutter && !is_compose_hierarchy(snapshot) {
         return;
     }
 
-    // 1. compose_missing_test_tags: >=3 interactive (clickable/editable) nodes with zero resource_id.
-    let compose_interactive: Vec<&UiNode> = interactive
+    // 1. Missing semantic resource IDs: >=3 interactive (clickable/editable) nodes with zero resource_id.
+    //    Emit framework-accurate guidance for Flutter vs Jetpack Compose screens.
+    let app_interactive: Vec<&UiNode> = interactive
         .iter()
         .copied()
         .filter(|n| (n.clickable || n.editable) && n.package != "com.android.systemui")
         .collect();
-    if compose_interactive.len() >= 3
-        && compose_interactive
+    if app_interactive.len() >= 3
+        && app_interactive
             .iter()
             .all(|n| n.resource_id.trim().is_empty())
     {
-        findings.push(AuditFinding {
-            severity: AuditSeverity::Warn,
-            rule: "compose_missing_test_tags".to_string(),
-            ref_id: "screen".to_string(),
-            detail: format!(
-                "Compose screen has {} interactive nodes and none expose resource_id/testTag; add Modifier.semantics {{ testTagsAsResourceId = true }} on the root container and Modifier.testTag(...) on controls for deterministic AI QA",
-                compose_interactive.len()
-            ),
-        });
+        if is_flutter {
+            findings.push(AuditFinding {
+                severity: AuditSeverity::Warn,
+                rule: "flutter_missing_semantic_ids".to_string(),
+                ref_id: "screen".to_string(),
+                detail: format!(
+                    "Flutter screen has {} interactive nodes and none expose resource_id/identifier; wrap controls in Semantics(identifier: \"...\", button: true, child: ...) for deterministic AI QA",
+                    app_interactive.len()
+                ),
+            });
+        } else {
+            findings.push(AuditFinding {
+                severity: AuditSeverity::Warn,
+                rule: "compose_missing_test_tags".to_string(),
+                ref_id: "screen".to_string(),
+                detail: format!(
+                    "Compose screen has {} interactive nodes and none expose resource_id/testTag; add Modifier.semantics {{ testTagsAsResourceId = true }} on the root container and Modifier.testTag(...) on controls for deterministic AI QA",
+                    app_interactive.len()
+                ),
+            });
+        }
+    }
+
+    if is_flutter {
+        return;
     }
 
     // 2. compose_unmerged_touch_target: clickable Compose container with overlapping immediate
@@ -2547,6 +2634,71 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == "missing-a11y-label"));
+    }
+
+    #[test]
+    fn flutter_screen_emits_flutter_semantics_hint_not_compose_test_tag() {
+        // Realistic Flutter Android AccessibilityBridge hierarchy: FlutterView wrapper,
+        // static labels as non-clickable android.view.View with content-desc (zero TextViews),
+        // and >=3 clickable controls without Semantics(identifier: ...).
+        let flutter_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout" package="com.example.flutterapp" resource-id="android:id/content" bounds="[0,0][1080,2400]">
+    <node class="io.flutter.embedding.android.FlutterView" package="com.example.flutterapp" bounds="[0,0][1080,2400]">
+      <node class="android.view.View" package="com.example.flutterapp" clickable="false" text="" content-desc="ARENA TITLE" resource-id="" bounds="[48,160][400,220]" />
+      <node class="android.view.View" package="com.example.flutterapp" clickable="false" text="" content-desc="READY TO PLAY" resource-id="" bounds="[48,240][480,300]" />
+      <node class="android.widget.Button" package="com.example.flutterapp" clickable="true" text="" content-desc="PLAY" resource-id="" bounds="[48,400][480,560]" />
+      <node class="android.widget.Button" package="com.example.flutterapp" clickable="true" text="" content-desc="MODE" resource-id="" bounds="[520,400][960,560]" />
+      <node class="android.view.View" package="com.example.flutterapp" clickable="true" text="" content-desc="SETTINGS" resource-id="" bounds="[48,600][480,760]" />
+    </node>
+  </node>
+</hierarchy>"#;
+
+        // Works both when FlutterView is pruned (default) and when include_all=true retains it.
+        for include_all in [false, true] {
+            let snap = parse_fixture(flutter_xml, include_all);
+            let report = audit_mobile_ui(&snap, 420);
+
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule.starts_with("compose_")),
+                "include_all={include_all}: Flutter screen must not emit compose_* rules, got: {:?}",
+                report.findings
+            );
+            let flutter_hints: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "flutter_missing_semantic_ids")
+                .collect();
+            assert_eq!(flutter_hints.len(), 1, "include_all={include_all}");
+            assert_eq!(flutter_hints[0].severity, AuditSeverity::Warn);
+            assert!(flutter_hints[0].detail.contains("Semantics(identifier:"));
+            assert!(!flutter_hints[0].detail.contains("Modifier.testTag"));
+        }
+
+        // Clean Flutter screen with Semantics(identifier: ...) emits zero missing-ID warnings.
+        let clean_flutter_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="io.flutter.embedding.android.FlutterView" package="com.example.flutterapp" bounds="[0,0][1080,2400]">
+    <node class="android.view.View" package="com.example.flutterapp" clickable="false" text="" content-desc="ARENA TITLE" bounds="[48,160][400,220]" />
+    <node class="android.view.View" package="com.example.flutterapp" clickable="false" text="" content-desc="READY TO PLAY" bounds="[48,240][480,300]" />
+    <node class="android.widget.Button" package="com.example.flutterapp" clickable="true" text="" content-desc="PLAY" resource-id="btn_play" bounds="[48,400][480,560]" />
+    <node class="android.widget.Button" package="com.example.flutterapp" clickable="true" text="" content-desc="MODE" resource-id="btn_mode" bounds="[520,400][960,560]" />
+    <node class="android.view.View" package="com.example.flutterapp" clickable="true" text="" content-desc="SETTINGS" resource-id="btn_settings" bounds="[48,600][480,760]" />
+  </node>
+</hierarchy>"#;
+        let clean_snap = parse_fixture(clean_flutter_xml, false);
+        let clean_report = audit_mobile_ui(&clean_snap, 420);
+        assert!(
+            !clean_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "flutter_missing_semantic_ids" || f.rule.starts_with("compose_")),
+            "expected no missing-id warnings on labeled Flutter screen, got: {:?}",
+            clean_report.findings
+        );
     }
 
     #[test]

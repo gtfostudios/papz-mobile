@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -60,22 +61,36 @@ fun ZincCircleIconButton(
     contentDescription: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     tint: Color = ZincColors.TextPrimary,
 ) {
-    Surface(
-        onClick = onClick,
-        shape = CircleShape,
-        color = ZincColors.Control,
-        border = BorderStroke(1.dp, ZincColors.BorderCard),
-        modifier = modifier.size(38.dp),
+    // 48dp accessibility touch target housing the crisp 38dp visual circle per Mobile Dark Zinc.
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .semantics(mergeDescendants = true) {
+                this.contentDescription = contentDescription
+            }
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = tint,
-                modifier = Modifier.size(19.dp),
-            )
+        Surface(
+            shape = CircleShape,
+            color = if (enabled) ZincColors.Control else ZincColors.Control.copy(alpha = 0.5f),
+            border = BorderStroke(1.dp, ZincColors.BorderCard),
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            modifier = Modifier.size(38.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (enabled) tint else ZincColors.TextMuted,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
         }
     }
 }

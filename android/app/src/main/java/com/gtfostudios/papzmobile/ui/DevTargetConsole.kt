@@ -156,7 +156,8 @@ fun DevTargetConsole(
                     color = ZincColors.TextMuted,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Adjacent 48dp touch wrappers house 38dp visual circles (5dp inset each side -> 10dp visual gap).
+            Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
                 ZincCircleIconButton(
                     icon = Icons.Outlined.SwapHoriz,
                     contentDescription = "Switch to Controller Mode",
