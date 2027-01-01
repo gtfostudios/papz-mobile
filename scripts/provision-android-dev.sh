@@ -145,11 +145,27 @@ else
     echo "WARN: Companion package '${COMPANION_PKG}' not installed; skipping Doze whitelist." >&2
 fi
 
-# 7. Keep visual debug overlays OFF so screenshots remain clean.
+# 7. Dedicated test-hardware Developer Settings (vdisplay multi-window, fast debug installs,
+#    OTA reboot prevention, unthrottled LAN Wi-Fi scans, and mock-location support).
+adb_sh settings put global force_resizable_activities 1
+adb_sh settings put global enable_freeform_support 1
+adb_sh settings put global enable_non_resizable_multi_window 1
+adb_sh settings put global art_verifier_verify_debuggable 0
+adb_sh settings put global ota_disable_automatic_update 1
+adb_sh settings put global wifi_scan_throttle_enabled 0
+adb_sh settings put global mobile_data_always_active 0
+if adb_sh pm path "${COMPANION_PKG}" >/dev/null 2>&1; then
+    # Allow Companion app to drive mock GPS for `papz-mobile location` without manual UI selection.
+    adb_sh appops set "${COMPANION_PKG}" android:mock_location allow >/dev/null 2>&1 || true
+fi
+
+# 8. Keep visual/modal debug noise OFF so automated QA and screenshots remain clean.
 adb_sh settings put system show_touches 0
 adb_sh settings put system pointer_location 0
+adb_sh settings put secure anr_show_background 0
+adb_sh settings put global always_finish_activities 0
 
-# 8. Print concise verification summary.
+# 9. Print concise verification summary.
 echo "==> Verification summary (${SERIAL}):"
 adb_sh "
 printf '  stay_on_while_plugged_in=%s screen_off_timeout=%s ui_night_mode=%s doze_always_on=%s\n' \
@@ -180,11 +196,23 @@ printf '  logd_main=%s monitor_phantom=%s max_phantom=%s sync_disabled=%s\n' \
   \"\$(settings get global settings_enable_monitor_phantom_procs)\" \
   \"\$(device_config get activity_manager max_phantom_processes)\" \
   \"\$(device_config get_sync_disabled_for_tests)\"
-printf '  adb_conn_time=%s wifi_sleep=%s show_touches=%s pointer_loc=%s\n' \
+printf '  adb_conn_time=%s wifi_sleep=%s show_touches=%s pointer_loc=%s anr_bg=%s always_finish=%s\n' \
   \"\$(settings get global adb_allowed_connection_time)\" \
   \"\$(settings get global wifi_sleep_policy)\" \
   \"\$(settings get system show_touches)\" \
-  \"\$(settings get system pointer_location)\"
+  \"\$(settings get system pointer_location)\" \
+  \"\$(settings get secure anr_show_background)\" \
+  \"\$(settings get global always_finish_activities)\"
+printf '  resizable=%s freeform=%s non_resiz_mw=%s art_verify_dbg=%s ota_disable=%s\n' \
+  \"\$(settings get global force_resizable_activities)\" \
+  \"\$(settings get global enable_freeform_support)\" \
+  \"\$(settings get global enable_non_resizable_multi_window)\" \
+  \"\$(settings get global art_verifier_verify_debuggable)\" \
+  \"\$(settings get global ota_disable_automatic_update)\"
+printf '  wifi_scan_throttle=%s mobile_data_always=%s mock_loc=%s\n' \
+  \"\$(settings get global wifi_scan_throttle_enabled)\" \
+  \"\$(settings get global mobile_data_always_active)\" \
+  \"\$(appops get '${COMPANION_PKG}' android:mock_location 2>/dev/null | awk '{print \$NF}' || echo n/a)\"
 printf '  doze_deep=%s companion_whitelisted=%s\n' \
   \"\$(dumpsys deviceidle get deep)\" \
   \"\$(dumpsys deviceidle whitelist | grep -q '${COMPANION_PKG}' && echo yes || echo no)\"
