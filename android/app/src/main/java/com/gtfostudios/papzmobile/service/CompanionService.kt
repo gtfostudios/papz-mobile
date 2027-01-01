@@ -174,7 +174,7 @@ class CompanionService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_vector)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle("Approve AI Request (${req.scope}, ${req.ttlSecs / 60}m)?")
             .setContentText("${req.hostName}: ${req.reason}")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -222,7 +222,7 @@ class CompanionService : Service() {
         val body = "${st.pairedHosts.size} paired · $adbText$leaseTag"
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_vector)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(title)
             .setContentText(body)
             .setOngoing(true)

@@ -16,6 +16,8 @@ android/app/google-services.json
 keystore.properties
 beta-signing.properties
 *.png
+!android/app/src/*/res/**/*.png
+!android/store-assets/**/*.png
 *.webp
 *.jpg
 *.mp4
