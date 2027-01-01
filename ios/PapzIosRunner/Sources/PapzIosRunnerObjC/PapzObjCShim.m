@@ -1,0 +1,478 @@
+// Clean-room Objective-C runtime shim for PapzIosRunner.
+// All private XCTest classes and selectors are resolved dynamically via NSClassFromString /
+// NSSelectorFromString / respondsToSelector: so builds stay public-SDK clean and future iOS
+// releases degrade gracefully if Apple renames internals.
+
+#import "PapzObjCShim.h"
+#import <CoreGraphics/CoreGraphics.h>
+#import <objc/runtime.h>
+#import <os/lock.h>
+#import <math.h>
+
+// Informal selector declarations used only behind dynamic NSClassFromString +
+// respondsToSelector: checks so ARC handles ownership cleanly with zero private linkage.
+@interface NSObject (PapzPrivateXCTestSelectors)
++ (nullable id)sharedClient;
++ (nullable id)sharedSession;
++ (nullable id)activeTestConfiguration;
+- (nullable NSArray *)activeApplications;
+- (int)processIdentifier;
+- (nullable id)daemonProxy;
+- (void)_XCT_requestBundleIDForPID:(int)pid
+                             reply:(void (^)(NSString * _Nullable bundleID, NSError * _Nullable error))reply;
+- (void)_XCT_synthesizeEvent:(id)event
+                  completion:(void (^)(NSError * _Nullable error))completion;
+- (void)setShouldHaltWhenReceivesControl:(BOOL)flag;
+- (void)setShouldSetShouldHaltWhenReceivesControl:(BOOL)flag;
+- (nullable NSDictionary *)additionalAttributes;
+- (nullable NSString *)bundleID;
+- (nullable NSString *)bundleIdentifier;
+- (NSInteger)interfaceOrientation;
+- (nullable instancetype)initForTouchAtPoint:(CGPoint)point offset:(NSTimeInterval)offset;
+- (void)moveToPoint:(CGPoint)point atOffset:(NSTimeInterval)offset;
+- (void)liftUpAtOffset:(NSTimeInterval)offset;
+- (nullable instancetype)initWithName:(NSString *)name interfaceOrientation:(NSInteger)orientation;
+- (void)addPointerEventPath:(id)path;
+@end
+
+static os_unfair_lock g_papzAxLock = OS_UNFAIR_LOCK_INIT;
+static NSInteger g_papzMaxDepth = 0;
+static NSInteger g_papzMaxChildren = 0;
+static BOOL g_papzAxLimitsActive = NO;
+static IMP g_origDefaultParametersIMP = NULL;
+
+static BOOL g_papzWebKitGuardActive = NO;
+static IMP g_origWaitQuiescence1IMP = NULL;
+static IMP g_origWaitQuiescence2IMP = NULL;
+
+// MARK: - Objective-C Exception Boundary
+
+NSString * _Nullable papz_try_objc(void (NS_NOESCAPE ^ _Nonnull block)(void)) {
+    @try {
+        block();
+        return nil;
+    } @catch (NSException *exception) {
+        NSString *name = exception.name.length > 0 ? exception.name : @"NSException";
+        NSString *reason = exception.reason.length > 0 ? exception.reason : @"unknown Objective-C exception";
+        return [NSString stringWithFormat:@"%@: %@", name, reason];
+    }
+}
+
+// MARK: - XCAXClient_iOS Snapshot Parameter Capping
+
+void papz_set_ax_snapshot_limits(NSInteger maxDepth, NSInteger maxChildren) {
+    os_unfair_lock_lock(&g_papzAxLock);
+    g_papzMaxDepth = maxDepth;
+    g_papzMaxChildren = maxChildren;
+    os_unfair_lock_unlock(&g_papzAxLock);
+}
+
+BOOL papz_ax_snapshot_limits_active(void) {
+    os_unfair_lock_lock(&g_papzAxLock);
+    BOOL active = g_papzAxLimitsActive;
+    os_unfair_lock_unlock(&g_papzAxLock);
+    return active;
+}
+
+BOOL papz_install_ax_snapshot_limits(NSInteger defaultMaxDepth, NSInteger defaultMaxChildren) {
+    papz_set_ax_snapshot_limits(defaultMaxDepth, defaultMaxChildren);
+
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @try {
+            Class axClientClass = NSClassFromString(@"XCAXClient_iOS");
+            if (axClientClass == Nil) {
+                return;
+            }
+            SEL sel = NSSelectorFromString(@"defaultParameters");
+            Method method = class_getInstanceMethod(axClientClass, sel);
+            if (method == NULL) {
+                return;
+            }
+            // Verify the method returns an Objective-C object (`@`) before swizzling.
+            char retType[8] = {0};
+            method_getReturnType(method, retType, sizeof(retType));
+            if (retType[0] != '@') {
+                return;
+            }
+
+            g_origDefaultParametersIMP = method_getImplementation(method);
+            id (^replacement)(id) = ^id(id selfObj) {
+                typedef id (*OrigDefaultParamsFn)(id, SEL);
+                OrigDefaultParamsFn orig = (OrigDefaultParamsFn)g_origDefaultParametersIMP;
+                id baseResult = orig ? orig(selfObj, sel) : nil;
+                if (![baseResult isKindOfClass:[NSDictionary class]]) {
+                    return baseResult;
+                }
+
+                NSInteger maxDepth = 0;
+                NSInteger maxChildren = 0;
+                os_unfair_lock_lock(&g_papzAxLock);
+                maxDepth = g_papzMaxDepth;
+                maxChildren = g_papzMaxChildren;
+                os_unfair_lock_unlock(&g_papzAxLock);
+
+                if (maxDepth <= 0 && maxChildren <= 0) {
+                    return baseResult;
+                }
+
+                NSMutableDictionary *merged = [(NSDictionary *)baseResult mutableCopy];
+                if (maxDepth > 0) {
+                    merged[@"maxDepth"] = @(maxDepth);
+                }
+                if (maxChildren > 0) {
+                    merged[@"maxChildren"] = @(maxChildren);
+                }
+                return [merged copy];
+            };
+
+            IMP newIMP = imp_implementationWithBlock(replacement);
+            method_setImplementation(method, newIMP);
+
+            os_unfair_lock_lock(&g_papzAxLock);
+            g_papzAxLimitsActive = YES;
+            os_unfair_lock_unlock(&g_papzAxLock);
+        } @catch (NSException *ignored) {
+            (void)ignored;
+        }
+    });
+
+    return papz_ax_snapshot_limits_active();
+}
+
+// MARK: - WebKit Quiescence Skip Guard
+
+static BOOL papz_is_webkit_process(id procObj) {
+    if (procObj == nil) {
+        return NO;
+    }
+    NSString *bid = nil;
+    if ([procObj respondsToSelector:@selector(bundleID)]) {
+        id raw = [procObj bundleID];
+        if ([raw isKindOfClass:[NSString class]]) {
+            bid = (NSString *)raw;
+        }
+    } else if ([procObj respondsToSelector:@selector(bundleIdentifier)]) {
+        id raw = [procObj bundleIdentifier];
+        if ([raw isKindOfClass:[NSString class]]) {
+            bid = (NSString *)raw;
+        }
+    }
+    return bid != nil && [bid hasPrefix:@"com.apple.WebKit."];
+}
+
+BOOL papz_install_webkit_quiescence_guard(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @try {
+            Class procClass = NSClassFromString(@"XCUIApplicationProcess");
+            if (procClass == Nil) {
+                return;
+            }
+            BOOL installed = NO;
+
+            // 1. Guard waitForQuiescenceIncludingAnimationsIdle:
+            SEL sel1 = NSSelectorFromString(@"waitForQuiescenceIncludingAnimationsIdle:");
+            Method m1 = class_getInstanceMethod(procClass, sel1);
+            if (m1 != NULL) {
+                char ret1[8] = {0};
+                method_getReturnType(m1, ret1, sizeof(ret1));
+                if (ret1[0] == 'v') {
+                    g_origWaitQuiescence1IMP = method_getImplementation(m1);
+                    void (^repl1)(id, BOOL) = ^(id selfObj, BOOL waitForAnimations) {
+                        if (papz_is_webkit_process(selfObj)) {
+                            return;
+                        }
+                        typedef void (*OrigFn1)(id, SEL, BOOL);
+                        OrigFn1 orig = (OrigFn1)g_origWaitQuiescence1IMP;
+                        if (orig) {
+                            orig(selfObj, sel1, waitForAnimations);
+                        }
+                    };
+                    method_setImplementation(m1, imp_implementationWithBlock(repl1));
+                    installed = YES;
+                }
+            }
+
+            // 2. Guard waitForQuiescenceIncludingAnimationsIdle:isPreEvent:
+            SEL sel2 = NSSelectorFromString(@"waitForQuiescenceIncludingAnimationsIdle:isPreEvent:");
+            Method m2 = class_getInstanceMethod(procClass, sel2);
+            if (m2 != NULL) {
+                char ret2[8] = {0};
+                method_getReturnType(m2, ret2, sizeof(ret2));
+                if (ret2[0] == 'v') {
+                    g_origWaitQuiescence2IMP = method_getImplementation(m2);
+                    void (^repl2)(id, BOOL, BOOL) = ^(id selfObj, BOOL waitForAnimations, BOOL isPreEvent) {
+                        if (papz_is_webkit_process(selfObj)) {
+                            return;
+                        }
+                        typedef void (*OrigFn2)(id, SEL, BOOL, BOOL);
+                        OrigFn2 orig = (OrigFn2)g_origWaitQuiescence2IMP;
+                        if (orig) {
+                            orig(selfObj, sel2, waitForAnimations, isPreEvent);
+                        }
+                    };
+                    method_setImplementation(m2, imp_implementationWithBlock(repl2));
+                    installed = YES;
+                }
+            }
+
+            g_papzWebKitGuardActive = installed;
+        } @catch (NSException *ignored) {
+            (void)ignored;
+        }
+    });
+
+    return g_papzWebKitGuardActive;
+}
+
+// MARK: - Foreground Application Discovery
+
+static NSString * _Nullable papz_resolve_bundle_id_for_pid(int pid) {
+    if (pid <= 0) {
+        return nil;
+    }
+    @try {
+        Class sessionClass = NSClassFromString(@"XCTRunnerDaemonSession");
+        if (sessionClass == Nil || ![sessionClass respondsToSelector:@selector(sharedSession)]) {
+            return nil;
+        }
+        id session = [sessionClass sharedSession];
+        if (session == nil || ![session respondsToSelector:@selector(daemonProxy)]) {
+            return nil;
+        }
+        id proxy = [session daemonProxy];
+        if (proxy == nil || ![proxy respondsToSelector:@selector(_XCT_requestBundleIDForPID:reply:)]) {
+            return nil;
+        }
+
+        __block NSString *resolved = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [proxy _XCT_requestBundleIDForPID:pid reply:^(NSString * _Nullable bundleID, NSError * _Nullable error) {
+            (void)error;
+            if ([bundleID isKindOfClass:[NSString class]] && bundleID.length > 0) {
+                resolved = [bundleID copy];
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_time_t waitUntil = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC));
+        (void)dispatch_semaphore_wait(sem, waitUntil);
+        return resolved;
+    } @catch (NSException *ignored) {
+        (void)ignored;
+        return nil;
+    }
+}
+
+NSArray<NSString *> *papz_active_foreground_bundle_ids(void) {
+    NSMutableArray<NSString *> *results = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    @try {
+        Class axClientClass = NSClassFromString(@"XCAXClient_iOS");
+        if (axClientClass == Nil || ![axClientClass respondsToSelector:@selector(sharedClient)]) {
+            return results;
+        }
+        id client = [axClientClass sharedClient];
+        if (client == nil || ![client respondsToSelector:@selector(activeApplications)]) {
+            return results;
+        }
+        id rawApps = [client activeApplications];
+        if (![rawApps isKindOfClass:[NSArray class]]) {
+            return results;
+        }
+
+        for (id elem in (NSArray *)rawApps) {
+            @autoreleasepool {
+                NSString *bid = nil;
+                if ([elem respondsToSelector:@selector(bundleIdentifier)]) {
+                    id raw = [elem bundleIdentifier];
+                    if ([raw isKindOfClass:[NSString class]] && ((NSString *)raw).length > 0) {
+                        bid = (NSString *)raw;
+                    }
+                }
+                if (bid == nil && [elem respondsToSelector:@selector(bundleID)]) {
+                    id raw = [elem bundleID];
+                    if ([raw isKindOfClass:[NSString class]] && ((NSString *)raw).length > 0) {
+                        bid = (NSString *)raw;
+                    }
+                }
+                if (bid == nil && [elem respondsToSelector:@selector(processIdentifier)]) {
+                    int pid = [elem processIdentifier];
+                    bid = papz_resolve_bundle_id_for_pid(pid);
+                }
+                if (bid.length > 0 && ![seen containsObject:bid]) {
+                    [seen addObject:bid];
+                    [results addObject:bid];
+                }
+            }
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+    return [results copy];
+}
+
+// MARK: - Test Case & Element Runtime Helpers
+
+void papz_disable_halt_on_control(id testCase) {
+    @try {
+        if ([testCase respondsToSelector:@selector(setShouldHaltWhenReceivesControl:)]) {
+            [testCase setShouldHaltWhenReceivesControl:NO];
+        }
+        if ([testCase respondsToSelector:@selector(setShouldSetShouldHaltWhenReceivesControl:)]) {
+            [testCase setShouldSetShouldHaltWhenReceivesControl:NO];
+        }
+        Class configClass = NSClassFromString(@"XCTestConfiguration");
+        if (configClass != Nil && [configClass respondsToSelector:@selector(activeTestConfiguration)]) {
+            id config = [configClass activeTestConfiguration];
+            if (config != nil && [config respondsToSelector:@selector(setShouldHaltWhenReceivesControl:)]) {
+                [config setShouldHaltWhenReceivesControl:NO];
+            }
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+}
+
+NSString * _Nullable papz_application_bundle_id(id application) {
+    @try {
+        if ([application respondsToSelector:@selector(bundleID)]) {
+            id val = [application bundleID];
+            if ([val isKindOfClass:[NSString class]] && ((NSString *)val).length > 0) {
+                return (NSString *)val;
+            }
+        }
+        if ([application respondsToSelector:@selector(bundleIdentifier)]) {
+            id val = [application bundleIdentifier];
+            if ([val isKindOfClass:[NSString class]] && ((NSString *)val).length > 0) {
+                return (NSString *)val;
+            }
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+    return nil;
+}
+
+NSInteger papz_application_interface_orientation(id application) {
+    @try {
+        if ([application respondsToSelector:@selector(interfaceOrientation)]) {
+            return [application interfaceOrientation];
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+    return 0;
+}
+
+NSInteger papz_snapshot_cached_bool_attribute(id snapshot, NSString *key) {
+    @try {
+        if ([snapshot respondsToSelector:@selector(additionalAttributes)]) {
+            id attrs = [snapshot additionalAttributes];
+            if ([attrs isKindOfClass:[NSDictionary class]]) {
+                id val = [(NSDictionary *)attrs objectForKey:key];
+                if ([val isKindOfClass:[NSNumber class]]) {
+                    return [(NSNumber *)val boolValue] ? 1 : 0;
+                }
+            }
+        }
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+    return -1;
+}
+
+// MARK: - Coordinate-Centered Two-Finger Pinch
+
+BOOL papz_perform_two_finger_pinch(
+    double cx,
+    double cy,
+    double scale,
+    double velocity,
+    NSInteger interfaceOrientation
+) {
+    if (!isfinite(cx) || !isfinite(cy) || !isfinite(scale) || !isfinite(velocity) || scale <= 0.0) {
+        return NO;
+    }
+
+    @try {
+        Class pathClass = NSClassFromString(@"XCPointerEventPath");
+        Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
+        Class sessionClass = NSClassFromString(@"XCTRunnerDaemonSession");
+        if (pathClass == Nil || recordClass == Nil || sessionClass == Nil) {
+            return NO;
+        }
+        if (![sessionClass respondsToSelector:@selector(sharedSession)]) {
+            return NO;
+        }
+        id session = [sessionClass sharedSession];
+        if (session == nil || ![session respondsToSelector:@selector(daemonProxy)]) {
+            return NO;
+        }
+        id proxy = [session daemonProxy];
+        if (proxy == nil || ![proxy respondsToSelector:@selector(_XCT_synthesizeEvent:completion:)]) {
+            return NO;
+        }
+
+        // Compute symmetric start/end finger offsets around (cx, cy).
+        double clampedScale = fmax(0.1, fmin(scale, 10.0));
+        double startRadius = clampedScale >= 1.0 ? 36.0 : 110.0;
+        double endRadius = clampedScale >= 1.0
+            ? fmin(startRadius * clampedScale, 180.0)
+            : fmax(startRadius * clampedScale, 18.0);
+        if (fabs(endRadius - startRadius) < 12.0) {
+            endRadius = clampedScale >= 1.0 ? (startRadius + 24.0) : fmax(12.0, startRadius - 24.0);
+        }
+
+        double speed = fmax(fabs(velocity), 0.25);
+        NSTimeInterval duration = fmax(0.15, fmin(fabs(clampedScale - 1.0) / speed, 2.0));
+
+        CGPoint p1Start = CGPointMake(fmax(1.0, cx - startRadius), cy);
+        CGPoint p2Start = CGPointMake(cx + startRadius, cy);
+        CGPoint p1End = CGPointMake(fmax(1.0, cx - endRadius), cy);
+        CGPoint p2End = CGPointMake(cx + endRadius, cy);
+
+        if (![pathClass instancesRespondToSelector:@selector(initForTouchAtPoint:offset:)] ||
+            ![pathClass instancesRespondToSelector:@selector(moveToPoint:atOffset:)] ||
+            ![pathClass instancesRespondToSelector:@selector(liftUpAtOffset:)] ||
+            ![recordClass instancesRespondToSelector:@selector(initWithName:interfaceOrientation:)] ||
+            ![recordClass instancesRespondToSelector:@selector(addPointerEventPath:)]) {
+            return NO;
+        }
+
+        id path1 = [[pathClass alloc] initForTouchAtPoint:p1Start offset:0.0];
+        if (path1 == nil) {
+            return NO;
+        }
+        [path1 moveToPoint:p1End atOffset:duration];
+        [path1 liftUpAtOffset:duration + 0.02];
+
+        id path2 = [[pathClass alloc] initForTouchAtPoint:p2Start offset:0.0];
+        if (path2 == nil) {
+            return NO;
+        }
+        [path2 moveToPoint:p2End atOffset:duration];
+        [path2 liftUpAtOffset:duration + 0.02];
+
+        NSInteger safeOrientation = interfaceOrientation > 0 ? interfaceOrientation : 1;
+        id record = [[recordClass alloc] initWithName:@"PapzTwoFingerPinch" interfaceOrientation:safeOrientation];
+        if (record == nil) {
+            return NO;
+        }
+        [record addPointerEventPath:path1];
+        [record addPointerEventPath:path2];
+
+        __block BOOL succeeded = NO;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [proxy _XCT_synthesizeEvent:record completion:^(NSError * _Nullable error) {
+            succeeded = (error == nil);
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_time_t waitUntil = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC));
+        long waited = dispatch_semaphore_wait(sem, waitUntil);
+        return (waited == 0) && succeeded;
+    } @catch (NSException *ignored) {
+        (void)ignored;
+        return NO;
+    }
+}

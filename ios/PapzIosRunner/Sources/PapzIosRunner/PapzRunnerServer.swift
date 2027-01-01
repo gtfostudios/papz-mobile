@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import PapzIosRunnerObjC
 
 #if canImport(XCTest)
 import XCTest
@@ -12,42 +13,63 @@ import UIKit
 ///
 /// Binds strictly to loopback (`127.0.0.1:8468`, overridable via `PAPZ_RUNNER_PORT`) so physical
 /// devices are accessed over USB via `usbmuxd` port forwarding (never exposing an unauthenticated
-/// LAN port). Supports iOS/iPadOS 15–26+ (including 2 GiB A10 iPads via bounded AX traversal):
-/// - `GET  /health`
-/// - `GET  /snapshot[?bundle_id=...&max_depth=...&max_nodes=...]`
-/// - `GET  /screenshot`
-/// - `POST /tap`
-/// - `POST /double_tap`
-/// - `POST /long_press`
-/// - `POST /drag`
-/// - `POST /pinch`
-/// - `POST /swipe`
-/// - `POST /type` (`{text, clear?}`)
-/// - `POST /hide_keyboard`
-/// - `POST /key`
-/// - `POST /alert`
-/// - `GET|POST /clipboard`
-/// - `POST /orientation`
-/// - `POST /app/launch`
-/// - `POST /app/terminate`
-/// - `POST /app/open_url`
-/// - `POST /voice/tts`
-/// - `POST /voice/stt`
+/// LAN port). Hardened for memory-constrained 2 GiB A10 iPads (iPadOS 17+) through iOS 26+:
+/// - Objective-C `@try/@catch` boundary (`papz_try_objc`) around XCTest calls
+/// - Runtime-capped `XCAXClient_iOS` `maxDepth` / `maxChildren` + per-node `autoreleasepool`
+/// - Non-deadlocking iOS 16–26+ `UIPasteboard` reader with main `RunLoop` pump
+/// - Interface-orientation-aware bounds, window-anchored gestures, and `{x, y}` pinch support
+/// - Contract: mirrors `crates/papz-mobile-ios/src/xctest.rs`
 public final class PapzRunnerServer {
     public static let defaultPort: UInt16 = 8468
     public static let defaultSpringboardBundleId = "com.apple.springboard"
 
+    private static let limitedAccessPromptBundleId = "com.apple.ContactsUI.LimitedAccessPromptView"
+    private static let webkitBundlePrefix = "com.apple.WebKit."
+    private static let maxRequestHeaderBytes = 64 * 1024
+    private static let maxRequestBodyBytes = 4 * 1024 * 1024 // 4 MiB cap prevents OOM on 2 GiB iPads
+    private static let connectionReadTimeoutSeconds: TimeInterval = 30.0
+    private static let minSwipeDistancePt: Double = 20.0
+    private static let maxSwipeVelocityPtPerSec: Double = 2500.0
+    private static let maxDragVelocityPtPerSec: Double = 2000.0
+
     private let port: UInt16
     private let queue = DispatchQueue(label: "com.gtfostudios.papz.ios.runner")
     private let voice = PapzNativeVoice()
+    private let defaultSnapshotMaxDepth: Int
+    private let defaultSnapshotMaxNodes: Int
+    private let defaultSnapshotMaxChildren: Int
     private var listener: NWListener?
     private var activeBundleId: String?
 
     public init(port: UInt16 = PapzRunnerServer.defaultPort) {
         self.port = port
+        // Tighten default AX bounds on <= 2.5 GiB RAM hardware (e.g. 2 GiB 6th-gen iPad A10).
+        let isLowRam = ProcessInfo.processInfo.physicalMemory <= (2_500 * 1024 * 1024)
+        self.defaultSnapshotMaxDepth = isLowRam ? 32 : 48
+        self.defaultSnapshotMaxNodes = isLowRam ? 400 : 800
+        self.defaultSnapshotMaxChildren = isLowRam ? 64 : 128
+    }
+
+    /// Configures XCTest `UserDefaults` flags to suppress automatic diagnostic screenshots,
+    /// screen recordings, and remote query evaluation that bloat RAM on 2 GiB iPads.
+    public static func configureRunnerDefaults() {
+        let defaults = UserDefaults.standard
+        defaults.set(true, forKey: "DisableScreenshots")
+        defaults.set(true, forKey: "DisableDiagnosticScreenRecordings")
+        defaults.set(true, forKey: "XCTDisableRemoteQueryEvaluation")
+    }
+
+    /// Disables `shouldHaltWhenReceivesControl` on the test case and active `XCTestConfiguration`.
+    public static func disableHaltOnControl(for testCase: AnyObject) {
+        papz_disable_halt_on_control(testCase)
     }
 
     public func start() throws {
+        // 1. Install runtime-guarded XCTest memory and WebKit quiescence guards before accepting traffic.
+        _ = papz_install_ax_snapshot_limits(defaultSnapshotMaxDepth, defaultSnapshotMaxChildren)
+        _ = papz_install_webkit_quiescence_guard()
+
+        // 2. Bind strictly to 127.0.0.1 loopback.
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(
@@ -68,12 +90,23 @@ public final class PapzRunnerServer {
         listener = nil
     }
 
+    // MARK: - HTTP/1.1 Connection Handling
+
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
-        readRequest(connection: connection, buffer: Data())
+        let deadline = Date(timeIntervalSinceNow: Self.connectionReadTimeoutSeconds)
+        readRequest(connection: connection, buffer: Data(), deadline: deadline)
     }
 
-    private func readRequest(connection: NWConnection, buffer: Data) {
+    private func readRequest(connection: NWConnection, buffer: Data, deadline: Date) {
+        if Date() > deadline {
+            let timeoutResp = httpJsonResponse(status: 408, payload: ["error": "HTTP request read timed out"])
+            connection.send(content: timeoutResp, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
+
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             guard let self = self else { return }
             if error != nil {
@@ -83,27 +116,53 @@ public final class PapzRunnerServer {
 
             var acc = buffer
             if let chunk = data {
+                // Guard buffer growth before header/body parsing finishes.
+                if acc.count + chunk.count > Self.maxRequestHeaderBytes + Self.maxRequestBodyBytes {
+                    let tooLarge = self.httpJsonResponse(
+                        status: 413,
+                        payload: ["error": "request exceeds \(Self.maxRequestBodyBytes) byte limit"]
+                    )
+                    connection.send(content: tooLarge, completion: .contentProcessed { _ in
+                        connection.cancel()
+                    })
+                    return
+                }
                 acc.append(chunk)
             }
 
-            if let parsed = self.tryParseHttpRequest(acc) {
+            switch self.tryParseHttpRequest(acc) {
+            case .complete(let parsed):
                 self.dispatch(parsed) { responseData in
                     connection.send(content: responseData, completion: .contentProcessed { _ in
                         connection.cancel()
                     })
                 }
                 return
-            }
-
-            if isComplete {
-                let bad = self.httpJsonResponse(status: 400, payload: ["error": "incomplete HTTP request"])
+            case .payloadTooLarge:
+                let tooLarge = self.httpJsonResponse(
+                    status: 413,
+                    payload: ["error": "Content-Length exceeds \(Self.maxRequestBodyBytes) byte limit"]
+                )
+                connection.send(content: tooLarge, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            case .badRequest(let reason):
+                let bad = self.httpJsonResponse(status: 400, payload: ["error": reason])
                 connection.send(content: bad, completion: .contentProcessed { _ in
                     connection.cancel()
                 })
                 return
+            case .incomplete:
+                if isComplete {
+                    let bad = self.httpJsonResponse(status: 400, payload: ["error": "incomplete HTTP request"])
+                    connection.send(content: bad, completion: .contentProcessed { _ in
+                        connection.cancel()
+                    })
+                    return
+                }
+                self.readRequest(connection: connection, buffer: acc, deadline: deadline)
             }
-
-            self.readRequest(connection: connection, buffer: acc)
         }
     }
 
@@ -114,15 +173,32 @@ public final class PapzRunnerServer {
         let body: Data
     }
 
-    private func tryParseHttpRequest(_ data: Data) -> HttpRequest? {
+    private enum ParseResult {
+        case incomplete
+        case complete(HttpRequest)
+        case payloadTooLarge
+        case badRequest(String)
+    }
+
+    private func tryParseHttpRequest(_ data: Data) -> ParseResult {
         let sep = Data("\r\n\r\n".utf8)
-        guard let range = data.range(of: sep) else { return nil }
-        guard let headStr = String(data: data[..<range.lowerBound], encoding: .utf8) else { return nil }
+        guard let range = data.range(of: sep) else {
+            if data.count > Self.maxRequestHeaderBytes {
+                return .badRequest("HTTP headers exceed maximum size")
+            }
+            return .incomplete
+        }
+        guard range.lowerBound <= Self.maxRequestHeaderBytes else {
+            return .badRequest("HTTP headers exceed maximum size")
+        }
+        guard let headStr = String(data: data[..<range.lowerBound], encoding: .utf8) else {
+            return .badRequest("malformed UTF-8 HTTP headers")
+        }
 
         let lines = headStr.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard let requestLine = lines.first else { return .badRequest("empty HTTP request line") }
         let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
+        guard parts.count >= 2 else { return .badRequest("malformed HTTP request line") }
 
         var contentLength = 0
         for line in lines.dropFirst() {
@@ -130,14 +206,20 @@ public final class PapzRunnerServer {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 if key == "content-length" {
                     let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    contentLength = Int(val) ?? 0
+                    guard let parsedLen = Int(val), parsedLen >= 0 else {
+                        return .badRequest("invalid Content-Length header")
+                    }
+                    if parsedLen > Self.maxRequestBodyBytes {
+                        return .payloadTooLarge
+                    }
+                    contentLength = parsedLen
                 }
             }
         }
 
         let bodyStart = range.upperBound
         let available = data.count - bodyStart
-        guard available >= contentLength else { return nil }
+        guard available >= contentLength else { return .incomplete }
 
         let body = Data(data[bodyStart..<(bodyStart + contentLength)])
         let rawTarget = String(parts[1])
@@ -156,7 +238,7 @@ public final class PapzRunnerServer {
                 }
             }
         }
-        return HttpRequest(method: String(parts[0]), path: cleanPath, query: query, body: body)
+        return .complete(HttpRequest(method: String(parts[0]), path: cleanPath, query: query, body: body))
     }
 
     private func dispatch(_ req: HttpRequest, reply: @escaping (Data) -> Void) {
@@ -208,97 +290,335 @@ public final class PapzRunnerServer {
         }
     }
 
-    // MARK: - Target App Resolution
+    // MARK: - Objective-C Exception-Safe Main Thread Bridge
 
-    #if canImport(XCTest)
-    /// Resolves the XCTest application handle: explicit `bundle_id` -> last launched bundle ->
-    /// SpringBoard fallback (so standalone runners work on real iPads without a fixed host app).
-    private func resolveTargetApp(bundleId: String? = nil) -> XCUIApplication {
+    /// Runs `work` on the main queue inside an `autoreleasepool` and Objective-C `@try/@catch`
+    /// boundary so XCTest `NSException`s return structured HTTP 500 JSON instead of crashing.
+    private func runOnMainCatching(_ work: () -> Data) -> Data {
+        var response = httpJsonResponse(status: 500, payload: ["error": "internal runner error"])
+        DispatchQueue.main.sync {
+            autoreleasepool {
+                if let exceptionMessage = papz_try_objc({
+                    response = work()
+                }) {
+                    response = self.httpJsonResponse(status: 500, payload: [
+                        "error": "XCTest exception: \(exceptionMessage)",
+                    ])
+                }
+            }
+        }
+        return response
+    }
+
+    // MARK: - Target App & Orientation Resolution
+
+    #if canImport(XCTest) && canImport(UIKit)
+    /// Resolves the true active foreground application without falsely pinning to `.runningBackground`.
+    ///
+    /// Priority:
+    /// 1. Explicit `bundle_id` query/body override
+    /// 2. Active iOS 18+ limited-access prompt (`com.apple.ContactsUI.LimitedAccessPromptView`)
+    ///    or SpringBoard blocking alert / transient overlay (`SBTransientOverlayWindow` / `NotificationShortLookView`)
+    /// 3. Last launched `activeBundleId` ONLY if `.runningForeground`
+    /// 4. Runtime foreground discovery via `XCAXClient_iOS.activeApplications`
+    /// 5. SpringBoard fallback
+    private func resolveTargetApp(bundleId: String? = nil, respectSystemOverlays: Bool = true) -> XCUIApplication {
+        // 1. Explicit caller-selected bundle ID always wins.
         if let explicit = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
             activeBundleId = explicit
             return XCUIApplication(bundleIdentifier: explicit)
         }
+
+        // 2. Check active iOS 18+ limited-access prompt or SpringBoard system alert / transient overlay.
+        if respectSystemOverlays {
+            let limitedPrompt = XCUIApplication(bundleIdentifier: Self.limitedAccessPromptBundleId)
+            if limitedPrompt.state == .runningForeground {
+                return limitedPrompt
+            }
+            let springboard = XCUIApplication(bundleIdentifier: Self.defaultSpringboardBundleId)
+            if hasActiveSpringBoardOverlay(springboard) {
+                return springboard
+            }
+        }
+
+        // 3. Reuse tracked activeBundleId ONLY while it is actually foreground (never `.runningBackground`).
         if let active = activeBundleId, !active.isEmpty {
             let app = XCUIApplication(bundleIdentifier: active)
-            if app.state == .runningForeground || app.state == .runningBackground {
+            if app.state == .runningForeground {
+                return app
+            }
+            activeBundleId = nil
+        }
+
+        // 4. Discover the real foreground app dynamically (ignoring SpringBoard and the runner itself).
+        let runnerBundleId = Bundle.main.bundleIdentifier ?? ""
+        let discovered = papz_active_foreground_bundle_ids()
+        for candidate in discovered {
+            if candidate == Self.defaultSpringboardBundleId || candidate == runnerBundleId {
+                continue
+            }
+            if candidate.hasSuffix(".xctrunner") {
+                continue
+            }
+            let app = XCUIApplication(bundleIdentifier: candidate)
+            if app.state == .runningForeground {
+                activeBundleId = candidate
                 return app
             }
         }
+
+        // 5. Fallback to SpringBoard.
         return XCUIApplication(bundleIdentifier: Self.defaultSpringboardBundleId)
+    }
+
+    private func hasActiveSpringBoardOverlay(_ springboard: XCUIApplication) -> Bool {
+        if springboard.alerts.firstMatch.exists {
+            return true
+        }
+        if springboard.windows.matching(identifier: "SBTransientOverlayWindow").firstMatch.exists {
+            return true
+        }
+        if springboard.otherElements["SBTransientOverlayWindow"].exists {
+            return true
+        }
+        if springboard.otherElements["NotificationShortLookView"].exists {
+            return true
+        }
+        return false
+    }
+
+    private func resolvedBundleId(for app: XCUIApplication, explicit: String? = nil) -> String {
+        if let req = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !req.isEmpty {
+            return req
+        }
+        if let runtimeId = papz_application_bundle_id(app), !runtimeId.isEmpty {
+            return runtimeId
+        }
+        if let tracked = activeBundleId, !tracked.isEmpty {
+            return tracked
+        }
+        return Self.defaultSpringboardBundleId
+    }
+
+    private func isWebKitTarget(_ bundleId: String) -> Bool {
+        bundleId.hasPrefix(Self.webkitBundlePrefix)
+    }
+
+    private struct LogicalScreenMetrics {
+        let width: Double
+        let height: Double
+        let scale: Double
+        let orientationName: String
+        let interfaceOrientationRaw: Int
+    }
+
+    /// Computes logical screen dimensions normalized against `interfaceOrientation` rather than
+    /// `UIDevice.current.orientation` (which reports `.faceUp`/`.unknown` when an iPad lies flat)
+    /// and swaps transposed native panel bounds on landscape-native iPad displays.
+    private func logicalScreenMetrics(for app: XCUIApplication) -> LogicalScreenMetrics {
+        let rawBounds = UIScreen.main.bounds
+        let rawScale = Double(UIScreen.main.scale)
+        let safeScale = (rawScale.isFinite && rawScale > 0.0) ? rawScale : 1.0
+
+        var w = Double(rawBounds.size.width)
+        var h = Double(rawBounds.size.height)
+        if !w.isFinite || w < 0 { w = 0 }
+        if !h.isFinite || h < 0 { h = 0 }
+
+        var ifaceRaw = papz_application_interface_orientation(app)
+        var iface = UIInterfaceOrientation(rawValue: ifaceRaw) ?? .unknown
+
+        if iface == .unknown {
+            // Fall back to active UIWindowScene orientation if available, then UIDevice orientation.
+            for scene in UIApplication.shared.connectedScenes {
+                if let windowScene = scene as? UIWindowScene, windowScene.interfaceOrientation != .unknown {
+                    iface = windowScene.interfaceOrientation
+                    ifaceRaw = iface.rawValue
+                    break
+                }
+            }
+        }
+
+        let orientLabel: String
+        if iface != .unknown {
+            orientLabel = interfaceOrientationName(iface)
+            if iface.isPortrait && w > h {
+                swap(&w, &h)
+            } else if iface.isLandscape && h > w {
+                swap(&w, &h)
+            }
+        } else {
+            let devOrient = UIDevice.current.orientation
+            orientLabel = deviceOrientationName(devOrient)
+            if devOrient.isPortrait && w > h {
+                swap(&w, &h)
+            } else if devOrient.isLandscape && h > w {
+                swap(&w, &h)
+            }
+        }
+
+        return LogicalScreenMetrics(
+            width: w,
+            height: h,
+            scale: safeScale,
+            orientationName: orientLabel,
+            interfaceOrientationRaw: ifaceRaw
+        )
+    }
+
+    /// Anchors logical screen coordinates `(x, y)` to a resolved non-empty window frame rather
+    /// than raw `XCUIApplication` root (avoids iPad compatibility-mode scaling and rotation traps).
+    private func anchoredCoordinate(in app: XCUIApplication, x: Double, y: Double) -> XCUICoordinate {
+        let windows = app.windows.allElementsBoundByIndex
+        for win in windows {
+            let frame = win.frame
+            if frame.origin.x.isFinite && frame.origin.y.isFinite &&
+                frame.size.width.isFinite && frame.size.height.isFinite &&
+                frame.size.width > 0 && frame.size.height > 0 {
+                let localDx = x - Double(frame.origin.x)
+                let localDy = y - Double(frame.origin.y)
+                return win
+                    .coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+                    .withOffset(CGVector(dx: localDx, dy: localDy))
+            }
+        }
+        return app
+            .coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            .withOffset(CGVector(dx: x, dy: y))
     }
     #endif
 
     // MARK: - Core Control Endpoints
 
     private func handleHealth() -> Data {
+        var capabilities = [
+            "snapshot_bounded",
+            "double_tap",
+            "long_press",
+            "drag",
+            "pinch",
+            "hide_keyboard",
+            "app_lifecycle",
+            "voice_tts",
+            "voice_stt",
+            "objc_exception_guard",
+            "clipboard_nonblocking",
+        ]
+        if papz_ax_snapshot_limits_active() {
+            capabilities.append("ax_depth_cap")
+        }
+
         var payload: [String: Any] = [
             "ok": true,
             "service": "papz-ios-runner",
-            "version": "0.2.0",
-            "capabilities": [
-                "snapshot_bounded",
-                "double_tap",
-                "long_press",
-                "drag",
-                "pinch",
-                "hide_keyboard",
-                "app_lifecycle",
-                "voice_tts",
-                "voice_stt",
-            ],
+            "version": "0.2.1",
+            "capabilities": capabilities,
         ]
         if let active = activeBundleId {
             payload["bundle_id"] = active
         }
-        #if canImport(UIKit)
-        DispatchQueue.main.sync {
-            let bounds = UIScreen.main.bounds
+
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp(respectSystemOverlays: false)
+            let metrics = self.logicalScreenMetrics(for: app)
             let device = UIDevice.current
-            payload["screen_width"] = Int(bounds.width.rounded())
-            payload["screen_height"] = Int(bounds.height.rounded())
-            payload["scale_factor"] = Double(UIScreen.main.scale)
+            payload["bundle_id"] = self.resolvedBundleId(for: app)
+            payload["screen_width"] = Int(metrics.width.rounded())
+            payload["screen_height"] = Int(metrics.height.rounded())
+            payload["scale_factor"] = metrics.scale
             payload["os_version"] = device.systemVersion
             payload["device_model"] = device.model
-            payload["orientation"] = orientationName(device.orientation)
+            payload["orientation"] = metrics.orientationName
+            return self.httpJsonResponse(status: 200, payload: payload)
         }
-        #endif
+        #elseif canImport(UIKit)
+        return runOnMainCatching {
+            let bounds = UIScreen.main.bounds
+            let device = UIDevice.current
+            let w = bounds.width.isFinite ? Double(bounds.width) : 0.0
+            let h = bounds.height.isFinite ? Double(bounds.height) : 0.0
+            let scale = UIScreen.main.scale.isFinite ? Double(UIScreen.main.scale) : 1.0
+            payload["screen_width"] = Int(w.rounded())
+            payload["screen_height"] = Int(h.rounded())
+            payload["scale_factor"] = scale
+            payload["os_version"] = device.systemVersion
+            payload["device_model"] = device.model
+            payload["orientation"] = self.deviceOrientationName(device.orientation)
+            return self.httpJsonResponse(status: 200, payload: payload)
+        }
+        #else
         return httpJsonResponse(status: 200, payload: payload)
+        #endif
     }
 
     private func handleSnapshot(_ query: [String: String]) -> Data {
         #if canImport(XCTest) && canImport(UIKit)
         let requestedBundle = query["bundle_id"]
-        let maxDepth = Int(query["max_depth"] ?? "") ?? 48
-        let maxNodes = Int(query["max_nodes"] ?? "") ?? 800
-        var result: [String: Any] = [:]
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp(bundleId: requestedBundle)
-            let bounds = UIScreen.main.bounds
-            var remainingBudget = max(32, min(maxNodes, 4000))
-            let depthCap = max(4, min(maxDepth, 128))
-            let snapDict = (try? app.snapshot())
-                .map { serializeSnapshot($0, depth: 0, maxDepth: depthCap, remainingNodes: &remainingBudget) } ?? [:]
-            result = [
-                "bundle_id": requestedBundle ?? activeBundleId ?? app.bundleID,
-                "screen_width": Int(bounds.width.rounded()),
-                "screen_height": Int(bounds.height.rounded()),
-                "scale_factor": Double(UIScreen.main.scale),
+        let maxDepth = Int(query["max_depth"] ?? "") ?? defaultSnapshotMaxDepth
+        let maxNodes = Int(query["max_nodes"] ?? "") ?? defaultSnapshotMaxNodes
+        let maxChildren = Int(query["max_children"] ?? "") ?? defaultSnapshotMaxChildren
+        let depthCap = max(4, min(maxDepth, 128))
+        let nodeCap = max(32, min(maxNodes, 4000))
+        let childCap = max(8, min(maxChildren, 512))
+
+        return runOnMainCatching {
+            // 1. Apply per-request depth/children caps in XCAXClient_iOS before testmanagerd walks the tree.
+            papz_set_ax_snapshot_limits(depthCap, childCap)
+            defer {
+                papz_set_ax_snapshot_limits(self.defaultSnapshotMaxDepth, self.defaultSnapshotMaxChildren)
+            }
+
+            let app = self.resolveTargetApp(bundleId: requestedBundle)
+            let metrics = self.logicalScreenMetrics(for: app)
+            let viewport = CGRect(x: 0, y: 0, width: metrics.width, height: metrics.height)
+            let effectiveBundle = self.resolvedBundleId(for: app, explicit: requestedBundle)
+
+            // 2. Capture snapshot and fail cleanly with HTTP 500 instead of silently returning empty root.
+            let rootSnap: XCUIElementSnapshot
+            do {
+                rootSnap = try app.snapshot()
+            } catch {
+                return self.httpJsonResponse(status: 500, payload: [
+                    "error": "snapshot failed for \(effectiveBundle): \(error.localizedDescription)",
+                ])
+            }
+
+            // 3. Serialize bounded tree with per-node autorelease pools and finite-rect validation.
+            var remainingBudget = nodeCap
+            let snapDict = self.serializeSnapshot(
+                rootSnap,
+                depth: 0,
+                maxDepth: depthCap,
+                viewport: viewport,
+                remainingNodes: &remainingBudget
+            )
+            let result: [String: Any] = [
+                "bundle_id": effectiveBundle,
+                "screen_width": Int(metrics.width.rounded()),
+                "screen_height": Int(metrics.height.rounded()),
+                "scale_factor": metrics.scale,
+                "interface_orientation": metrics.orientationName,
                 "root": snapDict,
             ]
+            return self.httpJsonResponse(status: 200, payload: result)
         }
-        return httpJsonResponse(status: 200, payload: result)
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest snapshot requires an iOS UI test target"])
         #endif
     }
 
     private func handleScreenshot() -> Data {
-        #if canImport(XCTest)
-        var pngData = Data()
-        DispatchQueue.main.sync {
-            pngData = XCUIScreen.main.screenshot().pngRepresentation
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let pngData: Data = autoreleasepool {
+                XCUIScreen.main.screenshot().pngRepresentation
+            }
+            guard !pngData.isEmpty else {
+                return self.httpJsonResponse(status: 500, payload: ["error": "screenshot capture returned empty PNG"])
+            }
+            return self.httpBinaryResponse(status: 200, contentType: "image/png", body: pngData)
         }
-        return httpBinaryResponse(status: 200, contentType: "image/png", body: pngData)
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCUIScreen screenshot requires an iOS UI test target"])
         #endif
@@ -306,18 +626,17 @@ public final class PapzRunnerServer {
 
     private func handleTap(_ body: Data) -> Data {
         guard let obj = decodeJsonObject(body),
-              let x = obj["x"] as? Double,
-              let y = obj["y"] as? Double else {
-            return httpJsonResponse(status: 400, payload: ["error": "expected JSON {x, y}"])
+              let x = finiteDouble(obj["x"]),
+              let y = finiteDouble(obj["y"]) else {
+            return httpJsonResponse(status: 400, payload: ["error": "expected JSON with finite {x, y}"])
         }
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
-            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            let target = origin.withOffset(CGVector(dx: x, dy: y))
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
+            let target = self.anchoredCoordinate(in: app, x: x, y: y)
             target.tap()
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest tap requires an iOS UI test target"])
         #endif
@@ -325,18 +644,17 @@ public final class PapzRunnerServer {
 
     private func handleDoubleTap(_ body: Data) -> Data {
         guard let obj = decodeJsonObject(body),
-              let x = obj["x"] as? Double,
-              let y = obj["y"] as? Double else {
-            return httpJsonResponse(status: 400, payload: ["error": "expected JSON {x, y}"])
+              let x = finiteDouble(obj["x"]),
+              let y = finiteDouble(obj["y"]) else {
+            return httpJsonResponse(status: 400, payload: ["error": "expected JSON with finite {x, y}"])
         }
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
-            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            let target = origin.withOffset(CGVector(dx: x, dy: y))
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
+            let target = self.anchoredCoordinate(in: app, x: x, y: y)
             target.doubleTap()
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest double_tap requires an iOS UI test target"])
         #endif
@@ -344,19 +662,18 @@ public final class PapzRunnerServer {
 
     private func handleLongPress(_ body: Data) -> Data {
         guard let obj = decodeJsonObject(body),
-              let x = obj["x"] as? Double,
-              let y = obj["y"] as? Double else {
-            return httpJsonResponse(status: 400, payload: ["error": "expected JSON {x, y, duration_ms?}"])
+              let x = finiteDouble(obj["x"]),
+              let y = finiteDouble(obj["y"]) else {
+            return httpJsonResponse(status: 400, payload: ["error": "expected JSON with finite {x, y, duration_ms?}"])
         }
-        let durationMs = (obj["duration_ms"] as? Double) ?? 800.0
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
-            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            let target = origin.withOffset(CGVector(dx: x, dy: y))
+        let durationMs = finiteDouble(obj["duration_ms"]) ?? 800.0
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
+            let target = self.anchoredCoordinate(in: app, x: x, y: y)
             target.press(forDuration: max(0.25, min(durationMs / 1000.0, 5.0)))
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest long_press requires an iOS UI test target"])
         #endif
@@ -364,25 +681,27 @@ public final class PapzRunnerServer {
 
     private func handleDrag(_ body: Data) -> Data {
         guard let obj = decodeJsonObject(body),
-              let x1 = obj["x1"] as? Double,
-              let y1 = obj["y1"] as? Double,
-              let x2 = obj["x2"] as? Double,
-              let y2 = obj["y2"] as? Double else {
-            return httpJsonResponse(status: 400, payload: ["error": "expected JSON {x1, y1, x2, y2}"])
+              let x1 = finiteDouble(obj["x1"]),
+              let y1 = finiteDouble(obj["y1"]),
+              let x2 = finiteDouble(obj["x2"]),
+              let y2 = finiteDouble(obj["y2"]) else {
+            return httpJsonResponse(status: 400, payload: ["error": "expected JSON with finite {x1, y1, x2, y2}"])
         }
-        let durationMs = (obj["duration_ms"] as? Double) ?? 500.0
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
-            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            let start = origin.withOffset(CGVector(dx: x1, dy: y1))
-            let end = origin.withOffset(CGVector(dx: x2, dy: y2))
+        let rawDurationMs = finiteDouble(obj["duration_ms"]) ?? 500.0
+        let durationMs = max(100.0, min(rawDurationMs, 10_000.0))
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
+            let start = self.anchoredCoordinate(in: app, x: x1, y: y1)
+            let end = self.anchoredCoordinate(in: app, x: x2, y: y2)
             let dist = hypot(x2 - x1, y2 - y1)
             let secs = max(durationMs / 1000.0, 0.1)
-            let velocity = XCUIGestureVelocity(rawValue: CGFloat(max(dist / secs, 50.0)))
+            let rawVel = dist / secs
+            let clampedVel = max(50.0, min(rawVel, Self.maxDragVelocityPtPerSec))
+            let velocity = XCUIGestureVelocity(rawValue: CGFloat(clampedVel))
             start.press(forDuration: 0.35, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.05)
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest drag requires an iOS UI test target"])
         #endif
@@ -390,16 +709,55 @@ public final class PapzRunnerServer {
 
     private func handlePinch(_ body: Data) -> Data {
         guard let obj = decodeJsonObject(body),
-              let scale = obj["scale"] as? Double else {
-            return httpJsonResponse(status: 400, payload: ["error": "expected JSON {x?, y?, scale, velocity?}"])
+              let rawScale = finiteDouble(obj["scale"]),
+              rawScale > 0.0 else {
+            return httpJsonResponse(status: 400, payload: ["error": "expected JSON {x?, y?, scale (>0), velocity?}"])
         }
-        let velocity = (obj["velocity"] as? Double) ?? (scale < 1.0 ? -1.0 : 1.0)
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
-            app.pinch(withScale: CGFloat(max(0.1, min(scale, 10.0))), velocity: CGFloat(velocity))
+        let scale = max(0.1, min(rawScale, 10.0))
+        let defaultVelocity = scale < 1.0 ? -1.0 : 1.0
+        let rawVelocity = finiteDouble(obj["velocity"]) ?? defaultVelocity
+        let velocity = max(-10.0, min(rawVelocity == 0.0 ? defaultVelocity : rawVelocity, 10.0))
+        let hasX = obj["x"] != nil
+        let hasY = obj["y"] != nil
+        let xOpt = finiteDouble(obj["x"])
+        let yOpt = finiteDouble(obj["y"])
+        if (hasX && xOpt == nil) || (hasY && yOpt == nil) {
+            return httpJsonResponse(status: 400, payload: ["error": "pinch {x, y} must be finite numbers"])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
+
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
+            let metrics = self.logicalScreenMetrics(for: app)
+
+            // 1. Honor explicit {x, y} coordinates via 2-finger XCPointerEventPath synthesis first.
+            if let cx = xOpt, let cy = yOpt {
+                if papz_perform_two_finger_pinch(cx, cy, scale, velocity, metrics.interfaceOrientationRaw) {
+                    return self.httpJsonResponse(status: 200, payload: ["ok": true])
+                }
+                // 2. Public XCTest fallback: anchor pinch to the scrollView or window containing (cx, cy).
+                let point = CGPoint(x: cx, y: cy)
+                if let scrollTarget = self.findContainingElement(in: app.scrollViews, point: point) {
+                    scrollTarget.pinch(withScale: CGFloat(scale), velocity: CGFloat(velocity))
+                    return self.httpJsonResponse(status: 200, payload: ["ok": true])
+                }
+                if let winTarget = self.findContainingElement(in: app.windows, point: point) {
+                    winTarget.pinch(withScale: CGFloat(scale), velocity: CGFloat(velocity))
+                    return self.httpJsonResponse(status: 200, payload: ["ok": true])
+                }
+            }
+
+            // 3. Default center pinch anchored to active window when available.
+            if let win = app.windows.allElementsBoundByIndex.first(where: {
+                $0.frame.size.width.isFinite && $0.frame.size.height.isFinite &&
+                $0.frame.size.width > 0 && $0.frame.size.height > 0
+            }) {
+                win.pinch(withScale: CGFloat(scale), velocity: CGFloat(velocity))
+            } else {
+                app.pinch(withScale: CGFloat(scale), velocity: CGFloat(velocity))
+            }
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
+        }
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest pinch requires an iOS UI test target"])
         #endif
@@ -407,25 +765,41 @@ public final class PapzRunnerServer {
 
     private func handleSwipe(_ body: Data) -> Data {
         guard let obj = decodeJsonObject(body),
-              let x1 = obj["x1"] as? Double,
-              let y1 = obj["y1"] as? Double,
-              let x2 = obj["x2"] as? Double,
-              let y2 = obj["y2"] as? Double else {
-            return httpJsonResponse(status: 400, payload: ["error": "expected JSON {x1, y1, x2, y2}"])
+              let x1 = finiteDouble(obj["x1"]),
+              let y1 = finiteDouble(obj["y1"]),
+              let x2 = finiteDouble(obj["x2"]),
+              let y2 = finiteDouble(obj["y2"]) else {
+            return httpJsonResponse(status: 400, payload: ["error": "expected JSON with finite {x1, y1, x2, y2}"])
         }
-        let durationMs = (obj["duration_ms"] as? Double) ?? 300.0
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
-            let origin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
-            let start = origin.withOffset(CGVector(dx: x1, dy: y1))
-            let end = origin.withOffset(CGVector(dx: x2, dy: y2))
-            let dist = hypot(x2 - x1, y2 - y1)
+        let rawDurationMs = finiteDouble(obj["duration_ms"]) ?? 300.0
+        let durationMs = max(50.0, min(rawDurationMs, 5_000.0))
+
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
+            let dx = x2 - x1
+            let dy = y2 - y1
+            let rawDist = hypot(dx, dy)
+
+            // Enforce UIKit minimum pan gesture threshold (20pt) when a directional swipe is too short.
+            var targetX2 = x2
+            var targetY2 = y2
+            var effectiveDist = rawDist
+            if rawDist > 0.0 && rawDist < Self.minSwipeDistancePt {
+                let scale = Self.minSwipeDistancePt / rawDist
+                targetX2 = x1 + dx * scale
+                targetY2 = y1 + dy * scale
+                effectiveDist = Self.minSwipeDistancePt
+            }
+
+            let start = self.anchoredCoordinate(in: app, x: x1, y: y1)
+            let end = self.anchoredCoordinate(in: app, x: targetX2, y: targetY2)
             let secs = max(durationMs / 1000.0, 0.05)
-            let velocity = XCUIGestureVelocity(rawValue: CGFloat(max(dist / secs, 50.0)))
+            let clampedVel = max(50.0, min(effectiveDist / secs, Self.maxSwipeVelocityPtPerSec))
+            let velocity = XCUIGestureVelocity(rawValue: CGFloat(clampedVel))
             start.press(forDuration: 0.02, thenDragTo: end, withVelocity: velocity, thenHoldForDuration: 0.0)
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest swipe requires an iOS UI test target"])
         #endif
@@ -437,46 +811,79 @@ public final class PapzRunnerServer {
             return httpJsonResponse(status: 400, payload: ["error": "expected JSON {text}"])
         }
         let clear = (obj["clear"] as? Bool) ?? false
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
             let focused = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "hasKeyboardFocus == true"))
                 .firstMatch
             let target: XCUIElement = focused.exists ? focused : app
+
             if clear {
-                // Select existing text via Cmd+A or delete existing characters when value is readable.
-                if let existing = target.value as? String, !existing.isEmpty {
-                    let deletes = String(repeating: XCUIKeyboardKey.delete.rawValue, count: min(existing.count + 4, 256))
-                    target.typeText(deletes)
-                }
+                self.clearTextElement(target)
             }
-            target.typeText(text)
+            if !text.isEmpty {
+                target.typeText(text)
+            }
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest typeText requires an iOS UI test target"])
         #endif
     }
 
     private func handleHideKeyboard() -> Data {
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
-            guard app.keyboards.count > 0 else { return }
-            let hideBtn = app.keyboards.buttons["Hide keyboard"]
-            if hideBtn.exists {
-                hideBtn.tap()
-                return
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
+
+            // 1. Check whether any keyboard key/button is actually visible & hittable (minimized
+            // iPad floating keyboards can still report `app.keyboards.count > 0`).
+            guard self.isKeyboardHittable(in: app) else {
+                return self.httpJsonResponse(status: 200, payload: ["ok": true])
             }
-            let doneBtn = app.toolbars.buttons["Done"]
-            if doneBtn.exists {
-                doneBtn.tap()
-                return
+
+            // 2. Try standard keyboard and accessory toolbar dismiss controls first.
+            let candidateKeyboardButtons = ["Hide keyboard", "Dismiss", "Done"]
+            for label in candidateKeyboardButtons {
+                let btn = app.keyboards.buttons[label]
+                if btn.exists && btn.isHittable {
+                    btn.tap()
+                    return self.httpJsonResponse(status: 200, payload: ["ok": true])
+                }
             }
+            let candidateToolbarButtons = ["Done", "Dismiss", "Hide", "OK"]
+            for label in candidateToolbarButtons {
+                let btn = app.toolbars.buttons[label]
+                if btn.exists && btn.isHittable {
+                    btn.tap()
+                    return self.httpJsonResponse(status: 200, payload: ["ok": true])
+                }
+            }
+
+            // 3. iPad fallback: tap the bottom-right dismiss key/button on the software keyboard.
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                let keyboard = app.keyboards.firstMatch
+                let buttons = keyboard.buttons.allElementsBoundByIndex
+                if let dismissBtn = buttons.last(where: { $0.exists && $0.isHittable }) {
+                    dismissBtn.tap()
+                    if !self.isKeyboardHittable(in: app) {
+                        return self.httpJsonResponse(status: 200, payload: ["ok": true])
+                    }
+                }
+                let keys = keyboard.keys.allElementsBoundByIndex
+                if let dismissKey = keys.last(where: { $0.exists && $0.isHittable }) {
+                    dismissKey.tap()
+                    if !self.isKeyboardHittable(in: app) {
+                        return self.httpJsonResponse(status: 200, payload: ["ok": true])
+                    }
+                }
+            }
+
+            // 4. Final Escape fallback for hardware/software keyboards.
             app.typeText(XCUIKeyboardKey.escape.rawValue)
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest hide_keyboard requires an iOS UI test target"])
         #endif
@@ -487,9 +894,9 @@ public final class PapzRunnerServer {
               let key = obj["key"] as? String else {
             return httpJsonResponse(status: 400, payload: ["error": "expected JSON {key}"])
         }
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
-            let app = resolveTargetApp()
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            let app = self.resolveTargetApp()
             switch key.lowercased() {
             case "home":
                 XCUIDevice.shared.press(.home)
@@ -506,15 +913,19 @@ public final class PapzRunnerServer {
             case "escape":
                 app.typeText(XCUIKeyboardKey.escape.rawValue)
             case "back":
-                let navBack = app.navigationBars.buttons.element(boundBy: 0)
-                if navBack.exists {
-                    navBack.tap()
+                self.performBackNavigation(in: app)
+            case "lock":
+                let lockSel = NSSelectorFromString("pressLockButton")
+                if XCUIDevice.shared.responds(to: lockSel) {
+                    _ = XCUIDevice.shared.perform(lockSel)
                 }
+            case "wake":
+                XCUIDevice.shared.press(.home)
             default:
                 break
             }
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest key press requires an iOS UI test target"])
         #endif
@@ -525,34 +936,60 @@ public final class PapzRunnerServer {
               let action = obj["action"] as? String else {
             return httpJsonResponse(status: 400, payload: ["error": "expected JSON {action}"])
         }
-        let buttonLabel = obj["button_label"] as? String
-        #if canImport(XCTest)
-        var payload: [String: Any] = ["handled": false]
-        DispatchQueue.main.sync {
+        let buttonLabel = (obj["button_label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
+            // 1. Inspect SpringBoard alerts/sheets, iOS 18+ limited-access prompt, then foreground app.
             let springboard = XCUIApplication(bundleIdentifier: Self.defaultSpringboardBundleId)
-            let app = resolveTargetApp()
-            let alert = springboard.alerts.firstMatch.exists
-                ? springboard.alerts.firstMatch
-                : app.alerts.firstMatch
-            guard alert.exists else { return }
+            let limitedPrompt = XCUIApplication(bundleIdentifier: Self.limitedAccessPromptBundleId)
+            let app = self.resolveTargetApp(respectSystemOverlays: false)
+
+            var activeAlert: XCUIElement? = self.findActiveAlertOrSheet(in: springboard)
+            if activeAlert == nil && limitedPrompt.state == .runningForeground {
+                activeAlert = self.findActiveAlertOrSheet(in: limitedPrompt) ?? limitedPrompt
+            }
+            if activeAlert == nil {
+                activeAlert = self.findActiveAlertOrSheet(in: app)
+            }
+
+            guard let alert = activeAlert, alert.exists else {
+                return self.httpJsonResponse(status: 200, payload: ["handled": false])
+            }
 
             let title = alert.label
+            // Use live allElementsBoundByIndex to avoid snapshot-order bugs (e.g. iOS 17.5 location prompt).
+            let allButtons = alert.buttons.allElementsBoundByIndex.filter { $0.exists }
             let targetButton: XCUIElement?
+
             if let label = buttonLabel, !label.isEmpty {
-                targetButton = alert.buttons[label]
-            } else if action == "dismiss" {
-                targetButton = alert.buttons.firstMatch
+                targetButton = allButtons.first(where: { $0.label == label })
+                    ?? allButtons.first(where: { $0.label.caseInsensitiveCompare(label) == .orderedSame })
+                    ?? alert.buttons[label]
             } else {
-                let count = alert.buttons.count
-                targetButton = count > 0 ? alert.buttons.element(boundBy: count - 1) : nil
+                // Skip non-dismissing iOS 17.5+ "Precise: On/Off" location toggles when auto-selecting.
+                let actionButtons = allButtons.filter {
+                    !$0.label.localizedCaseInsensitiveContains("Precise:")
+                }
+                let pool = actionButtons.isEmpty ? allButtons : actionButtons
+                if action.lowercased() == "dismiss" {
+                    targetButton = pool.first
+                } else {
+                    targetButton = pool.last
+                }
             }
+
             if let btn = targetButton, btn.exists {
                 let tapped = btn.label
                 btn.tap()
-                payload = ["handled": true, "title": title, "button": tapped]
+                return self.httpJsonResponse(status: 200, payload: [
+                    "handled": true,
+                    "title": title,
+                    "button": tapped,
+                ])
             }
+            return self.httpJsonResponse(status: 200, payload: ["handled": false])
         }
-        return httpJsonResponse(status: 200, payload: payload)
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest alert handling requires an iOS UI test target"])
         #endif
@@ -560,11 +997,101 @@ public final class PapzRunnerServer {
 
     private func handleGetClipboard() -> Data {
         #if canImport(UIKit)
-        var text = ""
-        DispatchQueue.main.sync {
-            text = UIPasteboard.general.string ?? ""
+        // 1. Check `hasStrings` first (does not trigger the iOS 16+ "Allow Paste" prompt).
+        var hasStrings = false
+        let probeError = DispatchQueue.main.sync { () -> String? in
+            var err: String?
+            autoreleasepool {
+                err = papz_try_objc {
+                    hasStrings = UIPasteboard.general.hasStrings
+                }
+            }
+            return err
         }
-        return httpJsonResponse(status: 200, payload: ["text": text])
+        if let err = probeError {
+            return httpJsonResponse(status: 500, payload: ["error": "clipboard probe exception: \(err)"])
+        }
+        if !hasStrings {
+            return httpJsonResponse(status: 200, payload: ["text": ""])
+        }
+
+        // 2. Read `UIPasteboard.general.string` on a background queue while pumping the main RunLoop
+        // so the iOS 16–26+ "Allow Paste" system alert can present and be accepted without deadlocking.
+        let lock = NSLock()
+        var done = false
+        var clipText = ""
+        var readException: String?
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            autoreleasepool {
+                var value = ""
+                let exc = papz_try_objc {
+                    value = UIPasteboard.general.string ?? ""
+                }
+                lock.lock()
+                clipText = value
+                readException = exc
+                done = true
+                lock.unlock()
+            }
+        }
+
+        let deadline = Date(timeIntervalSinceNow: 15.0)
+        #if canImport(XCTest)
+        var lastAlertCheck = Date.distantPast
+        #endif
+        var completed = false
+
+        DispatchQueue.main.sync {
+            while Date() < deadline {
+                lock.lock()
+                let isDone = done
+                lock.unlock()
+                if isDone {
+                    completed = true
+                    break
+                }
+
+                // Pump main RunLoop briefly so UIKit can render/present the system paste alert.
+                autoreleasepool {
+                    _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.08))
+                }
+
+                #if canImport(XCTest)
+                if Date().timeIntervalSince(lastAlertCheck) >= 0.8 {
+                    lastAlertCheck = Date()
+                    autoreleasepool {
+                        _ = papz_try_objc {
+                            let springboard = XCUIApplication(bundleIdentifier: Self.defaultSpringboardBundleId)
+                            let alert = springboard.alerts.firstMatch
+                            if alert.exists {
+                                let allowBtn = alert.buttons["Allow Paste"]
+                                if allowBtn.exists && allowBtn.isHittable {
+                                    allowBtn.tap()
+                                }
+                            }
+                        }
+                    }
+                }
+                #endif
+            }
+        }
+
+        lock.lock()
+        let finalDone = completed || done
+        let finalText = clipText
+        let finalExc = readException
+        lock.unlock()
+
+        if let exc = finalExc {
+            return httpJsonResponse(status: 500, payload: ["error": "clipboard read exception: \(exc)"])
+        }
+        guard finalDone else {
+            return httpJsonResponse(status: 504, payload: [
+                "error": "clipboard read timed out waiting for iOS paste confirmation",
+            ])
+        }
+        return httpJsonResponse(status: 200, payload: ["text": finalText])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "UIPasteboard requires UIKit"])
         #endif
@@ -576,10 +1103,10 @@ public final class PapzRunnerServer {
             return httpJsonResponse(status: 400, payload: ["error": "expected JSON {text}"])
         }
         #if canImport(UIKit)
-        DispatchQueue.main.sync {
+        return runOnMainCatching {
             UIPasteboard.general.string = text
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "UIPasteboard requires UIKit"])
         #endif
@@ -591,21 +1118,50 @@ public final class PapzRunnerServer {
             return httpJsonResponse(status: 400, payload: ["error": "expected JSON {orientation}"])
         }
         #if canImport(XCTest) && canImport(UIKit)
-        DispatchQueue.main.sync {
-            switch orientation.lowercased() {
-            case "portrait":
-                XCUIDevice.shared.orientation = .portrait
-            case "landscape_left":
-                XCUIDevice.shared.orientation = .landscapeLeft
-            case "landscape_right":
-                XCUIDevice.shared.orientation = .landscapeRight
-            case "portrait_upside_down":
-                XCUIDevice.shared.orientation = .portraitUpsideDown
-            default:
-                break
-            }
+        let targetDevice: UIDeviceOrientation
+        let expectedInterface: UIInterfaceOrientation
+        switch orientation.lowercased() {
+        case "portrait":
+            targetDevice = .portrait
+            expectedInterface = .portrait
+        case "portrait_upside_down":
+            targetDevice = .portraitUpsideDown
+            expectedInterface = .portraitUpsideDown
+        case "landscape_left":
+            // UIDeviceOrientation.landscapeLeft corresponds to UIInterfaceOrientation.landscapeRight.
+            targetDevice = .landscapeLeft
+            expectedInterface = .landscapeRight
+        case "landscape_right":
+            targetDevice = .landscapeRight
+            expectedInterface = .landscapeLeft
+        default:
+            return httpJsonResponse(status: 400, payload: [
+                "error": "unsupported orientation '\(orientation)'; expected portrait, portrait_upside_down, landscape_left, or landscape_right",
+            ])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true])
+
+        return runOnMainCatching {
+            let app = self.resolveTargetApp(respectSystemOverlays: false)
+            let bundleId = self.resolvedBundleId(for: app)
+            XCUIDevice.shared.orientation = targetDevice
+
+            // Wait briefly for interfaceOrientation and rotated element frames to settle
+            // (skip quiescence settle wait for WebKit targets).
+            if !self.isWebKitTarget(bundleId) {
+                let deadline = Date(timeIntervalSinceNow: 2.0)
+                while Date() < deadline {
+                    let currentRaw = papz_application_interface_orientation(app)
+                    if currentRaw == expectedInterface.rawValue {
+                        break
+                    }
+                    _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+                }
+                // Post-rotation animation settle cool-off so touches are not dropped on iPad.
+                _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.35))
+            }
+
+            return self.httpJsonResponse(status: 200, payload: ["ok": true])
+        }
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCUIDevice orientation requires iOS XCTest"])
         #endif
@@ -618,13 +1174,13 @@ public final class PapzRunnerServer {
             return httpJsonResponse(status: 400, payload: ["error": "expected JSON {bundle_id}"])
         }
         let trimmed = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
             let app = XCUIApplication(bundleIdentifier: trimmed)
             app.activate()
-            activeBundleId = trimmed
+            self.activeBundleId = trimmed
+            return self.httpJsonResponse(status: 200, payload: ["ok": true, "bundle_id": trimmed])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true, "bundle_id": trimmed])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest app launch requires an iOS UI test target"])
         #endif
@@ -637,15 +1193,15 @@ public final class PapzRunnerServer {
             return httpJsonResponse(status: 400, payload: ["error": "expected JSON {bundle_id}"])
         }
         let trimmed = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
-        #if canImport(XCTest)
-        DispatchQueue.main.sync {
+        #if canImport(XCTest) && canImport(UIKit)
+        return runOnMainCatching {
             let app = XCUIApplication(bundleIdentifier: trimmed)
             app.terminate()
-            if activeBundleId == trimmed {
-                activeBundleId = nil
+            if self.activeBundleId == trimmed {
+                self.activeBundleId = nil
             }
+            return self.httpJsonResponse(status: 200, payload: ["ok": true, "bundle_id": trimmed])
         }
-        return httpJsonResponse(status: 200, payload: ["ok": true, "bundle_id": trimmed])
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCTest app terminate requires an iOS UI test target"])
         #endif
@@ -657,12 +1213,12 @@ public final class PapzRunnerServer {
               let url = URL(string: rawUrl) else {
             return httpJsonResponse(status: 400, payload: ["error": "expected JSON {url}"])
         }
-        #if canImport(XCTest)
+        #if canImport(XCTest) && canImport(UIKit)
         if #available(iOS 16.4, *) {
-            DispatchQueue.main.sync {
+            return runOnMainCatching {
                 XCUIDevice.shared.system.open(url)
+                return self.httpJsonResponse(status: 200, payload: ["ok": true, "url": rawUrl])
             }
-            return httpJsonResponse(status: 200, payload: ["ok": true, "url": rawUrl])
         } else {
             return httpJsonResponse(status: 501, payload: ["error": "XCUIDevice.system.open requires iOS 16.4+"])
         }
@@ -680,7 +1236,7 @@ public final class PapzRunnerServer {
             return
         }
         let language = obj["language"] as? String
-        let rate = (obj["rate"] as? Double).map(Float.init)
+        let rate = finiteDouble(obj["rate"]).map(Float.init)
         voice.synthesizeWav(text: text, language: language, rate: rate) { result in
             switch result {
             case .success(let tts):
@@ -711,7 +1267,7 @@ public final class PapzRunnerServer {
                     "transcript": stt.transcript,
                     "engine": stt.engine,
                 ]
-                if let conf = stt.confidence {
+                if let conf = stt.confidence, conf.isFinite {
                     payload["confidence"] = Double(conf)
                 }
                 reply(self.httpJsonResponse(status: 200, payload: payload))
@@ -721,10 +1277,125 @@ public final class PapzRunnerServer {
         }
     }
 
+    // MARK: - Element Interaction & Alert Helpers
+
+    #if canImport(XCTest) && canImport(UIKit)
+    private func findContainingElement(in query: XCUIElementQuery, point: CGPoint) -> XCUIElement? {
+        var best: XCUIElement?
+        var bestArea = Double.greatestFiniteMagnitude
+        for elem in query.allElementsBoundByIndex {
+            let f = elem.frame
+            guard f.origin.x.isFinite && f.origin.y.isFinite &&
+                  f.size.width.isFinite && f.size.height.isFinite &&
+                  f.size.width > 0 && f.size.height > 0 else {
+                continue
+            }
+            if f.contains(point) {
+                let area = Double(f.size.width * f.size.height)
+                if area < bestArea {
+                    bestArea = area
+                    best = elem
+                }
+            }
+        }
+        return best
+    }
+
+    private func findActiveAlertOrSheet(in app: XCUIApplication) -> XCUIElement? {
+        let alert = app.alerts.firstMatch
+        if alert.exists {
+            return alert
+        }
+        let sheets = app.sheets.allElementsBoundByIndex
+        if sheets.isEmpty {
+            return nil
+        }
+        // On iPad, skip popover sheets backed by `PopoverDismissRegion` so popovers are not
+        // misidentified as modal alerts.
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let hasPopoverDismiss = isPad && app.otherElements["PopoverDismissRegion"].exists
+        for sheet in sheets {
+            guard sheet.exists else { continue }
+            if isPad && (hasPopoverDismiss || sheet.otherElements["PopoverDismissRegion"].exists) {
+                continue
+            }
+            return sheet
+        }
+        return nil
+    }
+
+    private func clearTextElement(_ target: XCUIElement) {
+        let placeholder = target.placeholderValue ?? ""
+        for attempt in 0..<3 {
+            guard let existing = target.value as? String, !existing.isEmpty else {
+                return
+            }
+            // Empty iOS text fields often expose `placeholderValue` as their `value`.
+            if !placeholder.isEmpty && existing == placeholder {
+                return
+            }
+
+            if attempt == 0 {
+                // Pass 1: chunked backspace + forward-delete based on UTF-16 length (no 256-char cap).
+                let totalChars = min(existing.utf16.count + 4, 4096)
+                var remaining = totalChars
+                while remaining > 0 {
+                    let chunk = min(remaining, 128)
+                    let deletes = String(repeating: "\u{0008}\u{007F}", count: chunk)
+                    target.typeText(deletes)
+                    remaining -= chunk
+                }
+            } else {
+                // Fallback passes: triple-tap to select all text in the field, then delete.
+                if target.exists && target.isHittable {
+                    target.tap(withNumberOfTaps: 3, numberOfTouches: 1)
+                }
+                target.typeText(XCUIKeyboardKey.delete.rawValue)
+            }
+        }
+    }
+
+    private func isKeyboardHittable(in app: XCUIApplication) -> Bool {
+        let keyboard = app.keyboards.firstMatch
+        guard keyboard.exists else { return false }
+        if keyboard.keys.allElementsBoundByIndex.contains(where: { $0.exists && $0.isHittable }) {
+            return true
+        }
+        if keyboard.buttons.allElementsBoundByIndex.contains(where: { $0.exists && $0.isHittable }) {
+            return true
+        }
+        return false
+    }
+
+    private func performBackNavigation(in app: XCUIApplication) {
+        let navButtons = app.navigationBars.buttons.allElementsBoundByIndex
+        if let backBtn = navButtons.first(where: {
+            $0.exists && $0.isHittable &&
+            ($0.identifier == "Back" || $0.label.localizedCaseInsensitiveContains("Back"))
+        }) {
+            backBtn.tap()
+            return
+        }
+        if let firstHittable = navButtons.first(where: { $0.exists && $0.isHittable }) {
+            firstHittable.tap()
+        }
+    }
+    #endif
+
     // MARK: - Snapshot & HTTP Helpers
 
     #if canImport(UIKit)
-    private func orientationName(_ orientation: UIDeviceOrientation) -> String {
+    private func interfaceOrientationName(_ orientation: UIInterfaceOrientation) -> String {
+        switch orientation {
+        case .portrait: return "portrait"
+        case .portraitUpsideDown: return "portrait_upside_down"
+        case .landscapeLeft: return "landscape_left"
+        case .landscapeRight: return "landscape_right"
+        default: return "unknown"
+        }
+    }
+
+    private func deviceOrientationName(_ orientation: UIDeviceOrientation) -> String {
         switch orientation {
         case .portrait: return "portrait"
         case .portraitUpsideDown: return "portrait_upside_down"
@@ -735,24 +1406,103 @@ public final class PapzRunnerServer {
     }
     #endif
 
-    #if canImport(XCTest)
+    #if canImport(XCTest) && canImport(UIKit)
+    private struct SanitizedFrame {
+        let x: Double
+        let y: Double
+        let width: Double
+        let height: Double
+        let isNonEmpty: Bool
+    }
+
+    private func sanitizeFrame(_ rect: CGRect) -> SanitizedFrame {
+        let x = Double(rect.origin.x)
+        let y = Double(rect.origin.y)
+        let w = Double(rect.size.width)
+        let h = Double(rect.size.height)
+        guard x.isFinite, y.isFinite, w.isFinite, h.isFinite, w >= 0.0, h >= 0.0 else {
+            return SanitizedFrame(x: -1.0, y: -1.0, width: 0.0, height: 0.0, isNonEmpty: false)
+        }
+        return SanitizedFrame(x: x, y: y, width: w, height: h, isNonEmpty: w > 0.0 && h > 0.0)
+    }
+
+    private func isTappableElementType(_ type: XCUIElement.ElementType, hasSemanticText: Bool) -> Bool {
+        switch type {
+        case .button, .textField, .secureTextField, .searchField, .textView,
+             .switch, .checkBox, .radioButton, .cell, .link, .tab, .slider,
+             .stepper, .key, .menuItem, .popUpButton, .menuButton, .toggle:
+            return true
+        case .image, .icon:
+            return hasSemanticText
+        default:
+            return false
+        }
+    }
+
     private func serializeSnapshot(
         _ snap: XCUIElementSnapshot,
         depth: Int,
         maxDepth: Int,
+        viewport: CGRect,
         remainingNodes: inout Int
     ) -> [String: Any] {
         remainingNodes = max(0, remainingNodes - 1)
+        let children = snap.children
         var serializedChildren: [[String: Any]] = []
         if depth < maxDepth && remainingNodes > 0 {
-            serializedChildren.reserveCapacity(min(snap.children.count, remainingNodes))
-            for child in snap.children {
+            serializedChildren.reserveCapacity(min(children.count, remainingNodes))
+            for child in children {
                 if remainingNodes <= 0 { break }
-                serializedChildren.append(
-                    serializeSnapshot(child, depth: depth + 1, maxDepth: maxDepth, remainingNodes: &remainingNodes)
-                )
+                // Drain transient Obj-C snapshots/strings per child to prevent Jetsam OOM on 2 GiB iPads.
+                let childDict: [String: Any] = autoreleasepool {
+                    self.serializeSnapshot(
+                        child,
+                        depth: depth + 1,
+                        maxDepth: maxDepth,
+                        viewport: viewport,
+                        remainingNodes: &remainingNodes
+                    )
+                }
+                serializedChildren.append(childDict)
             }
         }
+
+        let safeFrame = sanitizeFrame(snap.frame)
+        let elementRect = CGRect(x: safeFrame.x, y: safeFrame.y, width: safeFrame.width, height: safeFrame.height)
+        let intersectsViewport = safeFrame.isNonEmpty && (viewport.isEmpty || viewport.intersects(elementRect))
+
+        let snapObj = snap as AnyObject
+        var cachedVisible = papz_snapshot_cached_bool_attribute(snapObj, "XC_kAXXCAttributeIsVisible")
+        if cachedVisible < 0 {
+            cachedVisible = papz_snapshot_cached_bool_attribute(snapObj, "isVisible")
+        }
+        var cachedHittable = papz_snapshot_cached_bool_attribute(snapObj, "XC_kAXXCAttributeIsHittable")
+        if cachedHittable < 0 {
+            cachedHittable = papz_snapshot_cached_bool_attribute(snapObj, "isHittable")
+        }
+
+        // Only mark leaf elements invisible on empty/off-screen frames so containers with visible
+        // descendants are never pruned prematurely by `crates/papz-mobile-ios/src/xctest.rs`.
+        let isVisible: Bool
+        if cachedVisible == 0 {
+            isVisible = false
+        } else if children.isEmpty && !intersectsViewport {
+            isVisible = false
+        } else {
+            isVisible = true
+        }
+
+        // Never alias `hittable` directly to `snap.isEnabled`; combine visibility, viewport bounds,
+        // cached AX signal, and element interactivity safely without per-node remote hit-test IPC.
+        let hasSemanticText = !snap.label.isEmpty || !snap.identifier.isEmpty || !snap.title.isEmpty
+        let isHittable: Bool
+        if cachedHittable >= 0 {
+            isHittable = (cachedHittable == 1) && isVisible && intersectsViewport && snap.isEnabled
+        } else {
+            isHittable = isVisible && intersectsViewport && snap.isEnabled &&
+                isTappableElementType(snap.elementType, hasSemanticText: hasSemanticText)
+        }
+
         var node: [String: Any] = [
             "element_type": elementTypeName(snap.elementType),
             "identifier": snap.identifier,
@@ -762,19 +1512,23 @@ public final class PapzRunnerServer {
             "enabled": snap.isEnabled,
             "selected": snap.isSelected,
             "focused": snap.hasFocus,
-            "hittable": snap.isEnabled,
+            "hittable": isHittable,
+            "visible": isVisible,
             "frame": [
-                "x": Double(snap.frame.origin.x),
-                "y": Double(snap.frame.origin.y),
-                "width": Double(snap.frame.size.width),
-                "height": Double(snap.frame.size.height),
+                "x": safeFrame.x,
+                "y": safeFrame.y,
+                "width": safeFrame.width,
+                "height": safeFrame.height,
             ],
             "children": serializedChildren,
         ]
         if let val = snap.value as? String {
             node["value"] = val
         } else if let num = snap.value as? NSNumber {
-            node["value"] = num
+            let d = num.doubleValue
+            if d.isFinite {
+                node["value"] = num
+            }
         }
         return node
     }
@@ -790,8 +1544,11 @@ public final class PapzRunnerServer {
         case .searchField: return "XCUIElementTypeSearchField"
         case .textView: return "XCUIElementTypeTextView"
         case .switch: return "XCUIElementTypeSwitch"
+        case .toggle: return "XCUIElementTypeToggle"
         case .checkBox: return "XCUIElementTypeCheckBox"
+        case .radioButton: return "XCUIElementTypeRadioButton"
         case .image: return "XCUIElementTypeImage"
+        case .icon: return "XCUIElementTypeIcon"
         case .table: return "XCUIElementTypeTable"
         case .collectionView: return "XCUIElementTypeCollectionView"
         case .scrollView: return "XCUIElementTypeScrollView"
@@ -799,9 +1556,11 @@ public final class PapzRunnerServer {
         case .link: return "XCUIElementTypeLink"
         case .tab: return "XCUIElementTypeTab"
         case .slider: return "XCUIElementTypeSlider"
+        case .stepper: return "XCUIElementTypeStepper"
         case .alert: return "XCUIElementTypeAlert"
         case .sheet: return "XCUIElementTypeSheet"
         case .keyboard: return "XCUIElementTypeKeyboard"
+        case .key: return "XCUIElementTypeKey"
         case .navigationBar: return "XCUIElementTypeNavigationBar"
         case .toolbar: return "XCUIElementTypeToolbar"
         default: return "XCUIElementTypeOther"
@@ -809,12 +1568,37 @@ public final class PapzRunnerServer {
     }
     #endif
 
+    private func finiteDouble(_ value: Any?) -> Double? {
+        guard let raw = value else { return nil }
+        if raw is Bool { return nil }
+        if let d = raw as? Double {
+            return d.isFinite ? d : nil
+        }
+        if let n = raw as? NSNumber {
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        return nil
+    }
+
     private func decodeJsonObject(_ data: Data) -> [String: Any]? {
         (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
     private func httpJsonResponse(status: Int, payload: [String: Any]) -> Data {
-        let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+        var body = Data("{}".utf8)
+        let exc = papz_try_objc {
+            if JSONSerialization.isValidJSONObject(payload),
+               let encoded = try? JSONSerialization.data(withJSONObject: payload) {
+                body = encoded
+            }
+        }
+        if let exc = exc {
+            let safeExc = exc.replacingOccurrences(of: "\"", with: "'")
+            let fallback = "{\"error\":\"JSON encoding exception: \(safeExc)\"}"
+            body = Data(fallback.utf8)
+            return httpBinaryResponse(status: 500, contentType: "application/json", body: body)
+        }
         return httpBinaryResponse(status: status, contentType: "application/json", body: body)
     }
 
@@ -824,7 +1608,10 @@ public final class PapzRunnerServer {
         case 200: reason = "OK"
         case 400: reason = "Bad Request"
         case 404: reason = "Not Found"
+        case 408: reason = "Request Timeout"
+        case 413: reason = "Payload Too Large"
         case 501: reason = "Not Implemented"
+        case 504: reason = "Gateway Timeout"
         default: reason = "Internal Server Error"
         }
         let header = "HTTP/1.1 \(status) \(reason)\r\n" +

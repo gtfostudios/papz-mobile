@@ -21,6 +21,7 @@ public struct PapzSttResult {
 
 public enum PapzVoiceError: LocalizedError {
     case emptyInput
+    case inputTooLong(Int)
     case audioEncodingFailed(String)
     case recognizerUnavailable(String)
     case transcriptionFailed(String)
@@ -29,6 +30,8 @@ public enum PapzVoiceError: LocalizedError {
         switch self {
         case .emptyInput:
             return "input text or audio buffer is empty"
+        case .inputTooLong(let limit):
+            return "input text exceeds maximum length of \(limit) characters"
         case .audioEncodingFailed(let msg):
             return "offline WAV encoding failed: \(msg)"
         case .recognizerUnavailable(let msg):
@@ -43,12 +46,17 @@ public enum PapzVoiceError: LocalizedError {
 ///
 /// Key invariants:
 /// - **Offline TTS (zero microphone permission):** Uses `AVSpeechSynthesizer.write(_:toBufferCallback:)`
-///   to capture synthesized PCM buffers directly in memory and pack a 16-bit PCM RIFF/WAVE payload.
+///   serialized on a dedicated queue so concurrent requests never race on the shared synthesizer,
+///   capturing synthesized PCM buffers directly in memory into a 16-bit PCM RIFF/WAVE payload.
 /// - **Offline STT (zero microphone permission):** Uses `@available(iOS 26.0, *)` `SpeechAnalyzer`
 ///   with `SpeechTranscriber` on iOS 26+, falling back cleanly to iOS 13–25
 ///   `SFSpeechURLRecognitionRequest` with `requiresOnDeviceRecognition = true`.
 public final class PapzNativeVoice {
+    private static let maxTtsCharacters = 4096
+    private static let ttsTimeoutSeconds: TimeInterval = 30.0
+
     private let synthesizer = AVSpeechSynthesizer()
+    private let ttsQueue = DispatchQueue(label: "com.gtfostudios.papz.ios.voice.tts")
 
     public init() {}
 
@@ -64,50 +72,93 @@ public final class PapzNativeVoice {
             completion(.failure(PapzVoiceError.emptyInput))
             return
         }
-
-        let utterance = AVSpeechUtterance(string: trimmed)
-        if let lang = language, !lang.isEmpty, let voice = AVSpeechSynthesisVoice(language: lang) {
-            utterance.voice = voice
-        }
-        if let customRate = rate {
-            utterance.rate = customRate
+        guard trimmed.count <= Self.maxTtsCharacters else {
+            completion(.failure(PapzVoiceError.inputTooLong(Self.maxTtsCharacters)))
+            return
         }
 
-        var pcm16Samples = Data()
-        var detectedSampleRate = 22_050
-        var detectedChannels = 1
-        var finished = false
-        let lock = NSLock()
-
-        // `AVSpeechSynthesizer.write(_:toBufferCallback:)` renders buffers offline with zero playback
-        // and zero microphone entitlement. An empty buffer (frameLength == 0) signals completion.
-        synthesizer.write(utterance) { buffer in
-            lock.lock()
-            defer { lock.unlock() }
-            if finished { return }
-
-            guard let pcmBuffer = buffer as? AVAudioPCMBuffer else { return }
-            if pcmBuffer.frameLength == 0 {
-                finished = true
-                let wav = Self.wrapPcm16AsWav(
-                    pcmData: pcm16Samples,
-                    sampleRate: detectedSampleRate,
-                    channels: detectedChannels
-                )
-                let frameCount = pcm16Samples.count / max(detectedChannels * 2, 2)
-                let durationMs = detectedSampleRate > 0 ? (frameCount * 1000) / detectedSampleRate : 0
-                completion(.success(PapzTtsResult(
-                    wavData: wav,
-                    sampleRate: detectedSampleRate,
-                    durationMs: durationMs,
-                    engine: "AVSpeechSynthesizer.write"
-                )))
+        // Serialize AVSpeechSynthesizer.write calls so overlapping HTTP requests cannot race.
+        ttsQueue.async { [weak self] in
+            guard let self = self else {
+                completion(.failure(PapzVoiceError.audioEncodingFailed("voice engine deallocated")))
                 return
             }
 
-            detectedSampleRate = Int(pcmBuffer.format.sampleRate.rounded())
-            detectedChannels = Int(pcmBuffer.format.channelCount)
-            Self.appendPcm16(from: pcmBuffer, into: &pcm16Samples)
+            let utterance = AVSpeechUtterance(string: trimmed)
+            if let lang = language, !lang.isEmpty, let voice = AVSpeechSynthesisVoice(language: lang) {
+                utterance.voice = voice
+            }
+            if let customRate = rate, customRate.isFinite {
+                utterance.rate = max(AVSpeechUtteranceMinimumSpeechRate, min(customRate, AVSpeechUtteranceMaximumSpeechRate))
+            }
+
+            var pcm16Samples = Data()
+            var detectedSampleRate = 22_050
+            var detectedChannels = 1
+            var finished = false
+            let stateLock = NSLock()
+            let doneSem = DispatchSemaphore(value: 0)
+
+            // `AVSpeechSynthesizer.write(_:toBufferCallback:)` renders buffers offline with zero
+            // playback and zero microphone entitlement. An empty buffer (frameLength == 0) signals completion.
+            self.synthesizer.write(utterance) { buffer in
+                autoreleasepool {
+                    stateLock.lock()
+                    if finished {
+                        stateLock.unlock()
+                        return
+                    }
+
+                    guard let pcmBuffer = buffer as? AVAudioPCMBuffer else {
+                        stateLock.unlock()
+                        return
+                    }
+
+                    if pcmBuffer.frameLength == 0 {
+                        finished = true
+                        let finalPcm = pcm16Samples
+                        let finalRate = detectedSampleRate
+                        let finalChannels = detectedChannels
+                        stateLock.unlock()
+
+                        let wav = Self.wrapPcm16AsWav(
+                            pcmData: finalPcm,
+                            sampleRate: finalRate,
+                            channels: finalChannels
+                        )
+                        let frameCount = finalPcm.count / max(finalChannels * 2, 2)
+                        let durationMs = finalRate > 0 ? (frameCount * 1000) / finalRate : 0
+                        completion(.success(PapzTtsResult(
+                            wavData: wav,
+                            sampleRate: finalRate,
+                            durationMs: durationMs,
+                            engine: "AVSpeechSynthesizer.write"
+                        )))
+                        doneSem.signal()
+                        return
+                    }
+
+                    detectedSampleRate = Int(pcmBuffer.format.sampleRate.rounded())
+                    detectedChannels = Int(pcmBuffer.format.channelCount)
+                    Self.appendPcm16(from: pcmBuffer, into: &pcm16Samples)
+                    stateLock.unlock()
+                }
+            }
+
+            let waitResult = doneSem.wait(timeout: .now() + Self.ttsTimeoutSeconds)
+            if waitResult == .timedOut {
+                var shouldReportTimeout = false
+                stateLock.lock()
+                if !finished {
+                    finished = true
+                    shouldReportTimeout = true
+                }
+                stateLock.unlock()
+                if shouldReportTimeout {
+                    self.synthesizer.stopSpeaking(at: .immediate)
+                    completion(.failure(PapzVoiceError.audioEncodingFailed("AVSpeechSynthesizer.write timed out")))
+                }
+            }
         }
     }
 
@@ -211,15 +262,22 @@ public final class PapzNativeVoice {
         request.shouldReportPartialResults = false
 
         var completed = false
+        let completionLock = NSLock()
         recognizer.recognitionTask(with: request) { result, error in
-            if completed { return }
+            completionLock.lock()
+            if completed {
+                completionLock.unlock()
+                return
+            }
             if let err = error {
                 completed = true
+                completionLock.unlock()
                 completion(.failure(PapzVoiceError.transcriptionFailed(err.localizedDescription)))
                 return
             }
             if let res = result, res.isFinal {
                 completed = true
+                completionLock.unlock()
                 let text = res.bestTranscription.formattedString
                 let conf = res.bestTranscription.segments.last?.confidence
                 completion(.success(PapzSttResult(
@@ -227,7 +285,9 @@ public final class PapzNativeVoice {
                     engine: "SFSpeechURLRecognitionRequest(on-device)",
                     confidence: conf
                 )))
+                return
             }
+            completionLock.unlock()
         }
     }
     #endif

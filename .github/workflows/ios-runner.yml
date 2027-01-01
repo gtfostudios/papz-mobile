@@ -39,13 +39,60 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/iphoneos \
+            ARCHS=arm64 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
+      - name: Verify built .xctrunner.app bundle structure
+        working-directory: ios/PapzIosRunner
+        run: |
+          set -euo pipefail
+          RUNNER_APP=$(find build/iphoneos/Build/Products/Debug-iphoneos -maxdepth 1 -name "*UITests-Runner.app" | head -n 1)
+          if [ -z "$RUNNER_APP" ] || [ ! -d "$RUNNER_APP" ]; then
+            echo "ERROR: Runner .app not found under build/iphoneos/Build/Products/Debug-iphoneos"
+            exit 1
+          fi
+
+          echo "Inspecting runner bundle: $RUNNER_APP"
+          find "$RUNNER_APP" -maxdepth 3
+
+          # 1. Verify Info.plist and CFBundleIdentifier
+          if [ ! -f "$RUNNER_APP/Info.plist" ]; then
+            echo "ERROR: Missing Info.plist in $RUNNER_APP"
+            exit 1
+          fi
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$RUNNER_APP/Info.plist")
+          if [ -z "$BUNDLE_ID" ]; then
+            echo "ERROR: Empty CFBundleIdentifier in $RUNNER_APP/Info.plist"
+            exit 1
+          fi
+          echo "Verified CFBundleIdentifier: $BUNDLE_ID"
+
+          # 2. Verify embedded PlugIns/*.xctest bundle
+          XCTEST_BUNDLE=$(find "$RUNNER_APP/PlugIns" -maxdepth 1 -name "*.xctest" 2>/dev/null | head -n 1 || true)
+          if [ -z "$XCTEST_BUNDLE" ]; then
+            echo "ERROR: Missing PlugIns/*.xctest inside $RUNNER_APP"
+            exit 1
+          fi
+          echo "Verified embedded test bundle: $XCTEST_BUNDLE"
+
+          # 3. Verify Frameworks directory and embedded framework/dylib payload
+          if [ ! -d "$RUNNER_APP/Frameworks" ]; then
+            echo "ERROR: Missing Frameworks/ directory inside $RUNNER_APP"
+            exit 1
+          fi
+          FRAMEWORK_COUNT=$(find "$RUNNER_APP/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) | wc -l | tr -d ' ')
+          if [ "$FRAMEWORK_COUNT" -eq 0 ]; then
+            echo "ERROR: No *.framework or *.dylib found inside $RUNNER_APP/Frameworks"
+            exit 1
+          fi
+          echo "Verified Frameworks entries: $FRAMEWORK_COUNT"
+
       - name: Package unsigned runner bundle (.ipa + .xctestrun)
         working-directory: ios/PapzIosRunner
         run: |
+          set -euo pipefail
           mkdir -p dist/Payload
           RUNNER_APP=$(find build/iphoneos/Build/Products/Debug-iphoneos -maxdepth 1 -name "*UITests-Runner.app" | head -n 1)
           if [ -z "$RUNNER_APP" ]; then
@@ -53,7 +100,8 @@ jobs:
             exit 1
           fi
           cp -R "$RUNNER_APP" dist/Payload/
-          (cd dist && zip -qr PapzIosRunnerUITests-Runner-unsigned.ipa Payload)
+          # Preserve symlinks (-y) inside embedded Frameworks / PlugIns bundles.
+          (cd dist && zip -qry PapzIosRunnerUITests-Runner-unsigned.ipa Payload)
           cp build/iphoneos/Build/Products/*.xctestrun dist/ || true
           ls -lh dist/
 

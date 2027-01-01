@@ -14,9 +14,8 @@ settings:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     TARGETED_DEVICE_FAMILY: "1,2"
+    ARCHS: "arm64"
     ENABLE_BITCODE: "NO"
-    CODE_SIGNING_ALLOWED: "NO"
-    CODE_SIGNING_REQUIRED: "NO"
 
 targets:
   PapzRunnerHost:
@@ -44,6 +43,7 @@ targets:
       path: UITests/Info.plist
     dependencies:
       - target: PapzRunnerHost
+      # Links PapzIosRunner and its transitive PapzIosRunnerObjC runtime shim target.
       - package: PapzIosRunnerPkg
         product: PapzIosRunner
     settings:
@@ -51,6 +51,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.gtfostudios.papzmobile.runneruitests
         TEST_TARGET_NAME: PapzRunnerHost
         GENERATE_INFOPLIST_FILE: "NO"
+        OTHER_LDFLAGS: "$(inherited) -ObjC"
 
 schemes:
   PapzIosRunnerUITests:
