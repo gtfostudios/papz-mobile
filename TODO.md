@@ -72,7 +72,10 @@
 
 ## Remaining Roadmap (Upcoming)
 - [ ] **iOS 18 / 26 / 27 Simulator and Modern OLED iPhone Hardware Soak:** Verify native CoreDevice 26/27+ HID (`universalhidservice`) and display (`displayservice`) dispatch end-to-end on modern iOS/iPadOS hardware and macOS Simulators once hardware is available
-- [ ] **Cut `v0.2.0` Release:** Tag and publish `v0.2.0` after cross-platform iOS + LAN Device Farm hardware soak
+- [ ] **iOS Orientation and Accessibility Tree Polish:** Fix 180° upside-down portrait (`PortraitUpsideDown`) coordinate mapping between SpringBoard accessibility bounds and touch coordinates in `papz-mobile-ios`, and add visible-first element prioritization in `PapzIosRunnerObjC` when `maxChildren` caps long `UITableView` lists
+- [ ] **Live Safari WebKit CDP End-to-End Verification:** Run full `ios webviews` + `ios webkit-bridge` + `papz` CDP handoff against a live `https://` page on physical iOS/iPadOS hardware
+- [ ] **iOS Device Provisioning and Farm Reboot Resilience Helpers:** Add a public `scripts/provision-ios-dev.sh` helper encoding verified iOS/iPadOS QA tuning and DDI/signing health checks, plus a Windows WSL2 `usbipd` + `portproxy` auto-rebind guide/helper for LAN Device Farm reboot resilience
+- [ ] **Cut `v0.2.0` Release:** Refresh the released unsigned `PapzIosRunner` `.ipa` (including runner `/key wake` improvements), tag, and publish `v0.2.0` after cross-platform iOS + LAN Device Farm hardware soak
 - [ ] **Google Play Internal Testing Release:** Publish the `play` `.aab` signed with the release upload key
 - [ ] **Workstation Passkey / WebAuthn Fallback:** Optional local biometric approval fallback + MCP lease tools
 - [ ] **Local Run History and Baseline Store:** Persistent run history and visual-regression baseline indexing
