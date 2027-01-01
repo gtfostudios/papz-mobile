@@ -7,9 +7,10 @@
 use crate::broker::build_tab_virtual_display_spec;
 use crate::session::{
     empty_devices_hint, empty_devices_hints, inspect_ios_ddi_status, inspect_ios_device_info,
-    inspect_managed_ios_runners, run_fleet_suites, stop_managed_ios_runners,
-    summarize_ios_runner_health, AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction,
-    FleetRunMode, FleetRunOptions, MobileSession, TabState, VoiceSpeakRequest, DEFAULT_TAB_NAME,
+    inspect_ios_webviews, inspect_managed_ios_runners, run_fleet_suites, run_ios_sign_check,
+    stop_managed_ios_runners, summarize_ios_runner_health, AudioCaptureRequest, AudioRouteKind,
+    DeviceSimulateAction, FleetRunMode, FleetRunOptions, MobileSession, TabState,
+    VoiceSpeakRequest, WebviewsReport, DEFAULT_TAB_NAME,
 };
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
@@ -1033,7 +1034,7 @@ fn device_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_ios_control",
-            "Inspect and control iOS Simulators, USB usbmuxd/lockdownd devices, local Personalized DDI caches, managed background runner daemons, installed apps, and PapzIosRunner XCTest/telemetry endpoints.",
+            "Inspect and control iOS Simulators, USB usbmuxd/lockdownd devices, local Personalized DDI caches, managed background runner daemons, installed apps, WebKit Web Inspector webviews, .ipa/.mobileprovision signing checks, and PapzIosRunner XCTest/telemetry endpoints.",
             json!({
                 "type": "object",
                 "required": ["action"],
@@ -1045,6 +1046,8 @@ fn device_tool_defs() -> Vec<Value> {
                             "ddi_status",
                             "info",
                             "apps",
+                            "webviews",
+                            "sign_check",
                             "sim_boot",
                             "sim_shutdown",
                             "sim_demo_bar",
@@ -1055,11 +1058,13 @@ fn device_tool_defs() -> Vec<Value> {
                             "runner_stop"
                         ]
                     },
-                    "udid": { "type": "string", "description": "iOS Simulator or physical USB device UDID (required for info/sim_boot/sim_shutdown/sim_demo_bar; optional filter for apps/runner_status/runner_stop)" },
+                    "udid": { "type": "string", "description": "iOS Simulator or physical USB device UDID (required for info/sim_boot/sim_shutdown/sim_demo_bar; optional filter for apps/webviews/runner_status/runner_stop)" },
                     "runner_addr": { "type": "string", "default": "127.0.0.1:8468", "description": "PapzIosRunner endpoint (127.0.0.1:<port> or usb:<device_id>[:<port>])" },
                     "scale_factor": { "type": "number", "default": 3.0, "description": "Logical-point scale factor for action=runner_snap" },
                     "package": { "type": "string", "description": "Optional iOS bundle ID hint for action=runner_telemetry" },
                     "app_type": { "type": "string", "enum": ["user", "system", "all"], "default": "user", "description": "Application filter for action=apps" },
+                    "ipa_path": { "type": "string", "description": "Optional signed .ipa archive path to inspect embedded.mobileprovision expiry (action=sign_check)" },
+                    "profile_path": { "type": "string", "description": "Optional raw .mobileprovision profile path to inspect expiry (action=sign_check)" },
                     "all": { "type": "boolean", "default": false, "description": "Stop all managed iOS runner daemons (action=runner_stop)" }
                 }
             }),
@@ -1146,12 +1151,12 @@ fn flutter_tool_defs() -> Vec<Value> {
     vec![
         tool_def(
             "mobile_flutter_tree",
-            "Inspect a running Flutter app's live Widget summary tree via Dart VM Service over ADB.",
+            "Inspect a running Flutter app's live Widget summary tree via Dart VM Service (Android ADB or iOS Simulator/USB).",
             json!({
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "ws_uri": { "type": "string", "description": "Optional explicit Dart VM WebSocket URI (auto-discovered from logcat if omitted)" },
+                    "ws_uri": { "type": "string", "description": "Optional explicit Dart VM WebSocket URI (auto-discovered from Android logcat or iOS USB syslog if omitted)" },
                     "max_depth": { "type": "integer", "default": 16 },
                     "max_nodes": { "type": "integer", "default": 150 }
                 }
@@ -1159,12 +1164,12 @@ fn flutter_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_flutter_reload",
-            "Trigger Flutter Hot Reload (reloadSources) or Hot Reassemble via Dart VM Service.",
+            "Trigger Flutter Hot Reload (reloadSources) or Hot Reassemble via Dart VM Service (Android ADB or iOS Simulator/USB).",
             json!({
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "ws_uri": { "type": "string" },
+                    "ws_uri": { "type": "string", "description": "Optional explicit Dart VM WebSocket URI (auto-discovered from Android logcat or iOS USB syslog if omitted)" },
                     "restart": { "type": "boolean", "default": false, "description": "Use ext.flutter.reassemble instead of reloadSources" },
                     "force": { "type": "boolean", "default": false }
                 }
@@ -1737,7 +1742,7 @@ fn classify_mcp_tool_slot(tool_name: &str, args: &Value) -> Option<SlotMode> {
         "mobile_ios_control" => {
             if matches!(
                 args.get("action").and_then(Value::as_str),
-                Some("devices" | "ddi_status" | "runner_status")
+                Some("devices" | "ddi_status" | "runner_status" | "sign_check")
             ) {
                 return None;
             }
@@ -1784,7 +1789,24 @@ fn classify_mcp_tool_slot(tool_name: &str, args: &Value) -> Option<SlotMode> {
         "uninstall" => "uninstall",
         "permissions" => "permissions",
         "device-state" | "device-simulate" | "network" | "display" | "files"
-        | "camera-inject" | "select" | "connect" | "ios-control" | "companion" => "settings",
+        | "camera-inject" | "select" | "connect" | "companion" => "settings",
+        "ios-control" => {
+            if matches!(
+                args.get("action").and_then(Value::as_str),
+                Some(
+                    "info"
+                        | "apps"
+                        | "webviews"
+                        | "runner_health"
+                        | "runner_snap"
+                        | "runner_telemetry"
+                )
+            ) {
+                "info"
+            } else {
+                "settings"
+            }
+        }
         "device-ctl" => {
             if args.get("action").and_then(Value::as_str) == Some("notifications") {
                 "notifications"
@@ -4387,11 +4409,28 @@ async fn dispatch_ext_tool(
                 lines.push(format!("Applied: {}", applied.join(", ")));
             }
             if list_wv {
-                let sockets = sess.list_webview_sockets(serial).await?;
-                lines.push(format!(
-                    "WebView DevTools sockets: {}",
-                    serde_json::to_string(&sockets)?
-                ));
+                match sess.list_webviews(serial).await? {
+                    WebviewsReport::Android { sockets, .. } => {
+                        lines.push(format!(
+                            "WebView DevTools sockets: {}",
+                            serde_json::to_string(&sockets)?
+                        ));
+                    }
+                    WebviewsReport::Ios {
+                        udid,
+                        targets,
+                        hint,
+                    } => {
+                        lines.push(format!(
+                            "iOS Web Inspector targets ({udid}): {}",
+                            serde_json::to_string(&json!({
+                                "count": targets.len(),
+                                "targets": targets,
+                                "hint": hint,
+                            }))?
+                        ));
+                    }
+                }
             }
             if lines.is_empty() {
                 lines.push(
@@ -4942,6 +4981,37 @@ async fn dispatch_ios_control(
                 "apps": apps
             }))?)])
         }
+        "webviews" => {
+            if !host_stack_enabled() {
+                bail!(
+                    "mobile_ios_control action=webviews requires the `idevice-host` Cargo feature (`cargo build -p papz-mobile --features idevice-host`)"
+                );
+            }
+            let host_cfg = {
+                let sess = session.lock().await;
+                sess.ios_host_provider_config()?
+            };
+            let report = inspect_ios_webviews(udid, &host_cfg).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
+        }
+        "sign_check" => {
+            let ipa_path = args
+                .get("ipa_path")
+                .or_else(|| args.get("ipa"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
+            let profile_path = args
+                .get("profile_path")
+                .or_else(|| args.get("profile"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
+            let report = run_ios_sign_check(ipa_path, profile_path)?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
+        }
         "runner_telemetry" => {
             let client = {
                 let sess = session.lock().await;
@@ -4987,7 +5057,7 @@ async fn dispatch_ios_control(
             }))?)])
         }
         other => Err(anyhow!(
-            "unknown mobile_ios_control action '{other}' (expected devices, ddi_status, info, apps, sim_boot, sim_shutdown, sim_demo_bar, runner_health, runner_snap, runner_telemetry, runner_status, or runner_stop)"
+            "unknown mobile_ios_control action '{other}' (expected devices, ddi_status, info, apps, webviews, sign_check, sim_boot, sim_shutdown, sim_demo_bar, runner_health, runner_snap, runner_telemetry, runner_status, or runner_stop)"
         )),
     }
 }
@@ -7362,5 +7432,127 @@ mod tests {
             .contains("ios apps"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ios_control_sign_check_and_webviews_preserve_tool_count_invariants() {
+        // 1. Exact MCP tool count invariants remain unchanged (20 core, 8 device, 47 all, 2 code).
+        assert_eq!(tool_defs_for_caps(McpCapabilities::default()).len(), 20);
+        let device_tools = tool_defs_for_caps(McpCapabilities::parse("device").unwrap());
+        assert_eq!(device_tools.len(), 8);
+        assert_eq!(tool_defs_for_caps(McpCapabilities::all()).len(), 47);
+
+        let ios_ctl = device_tools
+            .iter()
+            .find(|t| t["name"] == "mobile_ios_control")
+            .expect("mobile_ios_control schema");
+        let actions: Vec<&str> = ios_ctl["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(actions.contains(&"webviews"));
+        assert!(actions.contains(&"sign_check"));
+        assert!(ios_ctl["inputSchema"]["properties"]["ipa_path"].is_object());
+        assert!(ios_ctl["inputSchema"]["properties"]["profile_path"].is_object());
+
+        // 2. sign_check is a local offline inspection and bypasses Clearing House leases,
+        //    while webviews is read-only (ReadOnlyShared).
+        assert_eq!(
+            classify_mcp_tool_slot("mobile_ios_control", &json!({ "action": "sign_check" })),
+            None
+        );
+        assert_eq!(
+            classify_mcp_tool_slot("mobile_ios_control", &json!({ "action": "webviews" })),
+            Some(SlotMode::ReadOnlyShared)
+        );
+
+        let mut cfg = MobileConfig::default();
+        cfg.clearinghouse.enabled = false;
+        let sess = Arc::new(Mutex::new(
+            MobileSession::new(cfg, None).expect("session"),
+        ));
+
+        // 3. Host-only mobile_ios_control(action="sign_check") succeeds cleanly.
+        let host_reply = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":701,"method":"tools/call","params":{"name":"mobile_ios_control","arguments":{"action":"sign_check"}}}"#,
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::all(),
+        )
+        .await
+        .expect("sign_check host reply");
+        let host_res = host_reply.result.expect("sign_check result");
+        assert_eq!(host_res["isError"], false);
+        let host_json: Value =
+            serde_json::from_str(host_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(host_json["ok"], true);
+        assert_eq!(host_json["guidance"]["profile_health"], "unknown");
+        assert!(host_json["tools"]["host_os"].is_string());
+
+        // 4. Synthetic .mobileprovision check via mobile_ios_control(action="sign_check").
+        let profile_path = std::env::temp_dir().join(format!(
+            "papz-mcp-sign-check-{}.mobileprovision",
+            std::process::id()
+        ));
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>AppIDName</key><string>MCP Test Runner</string>
+  <key>TeamIdentifier</key><array><string>MCPTEAM123</string></array>
+  <key>CreationDate</key><date>2036-06-01T00:00:00Z</date>
+  <key>ExpirationDate</key><date>2036-06-08T00:00:00Z</date>
+</dict>
+</plist>"#;
+        std::fs::write(&profile_path, xml.as_bytes()).expect("write synthetic profile");
+
+        let prof_req = json!({
+            "jsonrpc": "2.0",
+            "id": 702,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_ios_control",
+                "arguments": {
+                    "action": "sign_check",
+                    "profile_path": profile_path.to_string_lossy()
+                }
+            }
+        });
+        let prof_reply = handle_raw_frame(
+            &prof_req.to_string(),
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::all(),
+        )
+        .await
+        .expect("sign_check profile reply");
+        let prof_res = prof_reply.result.expect("sign_check profile result");
+        assert_eq!(prof_res["isError"], false);
+        let prof_json: Value =
+            serde_json::from_str(prof_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(prof_json["ok"], true);
+        assert_eq!(prof_json["profile"]["team_identifier"], "MCPTEAM123");
+        assert_eq!(prof_json["guidance"]["profile_health"], "valid");
+        let _ = std::fs::remove_file(&profile_path);
+
+        // 5. Without idevice-host, action=webviews surfaces a clean feature-required error.
+        #[cfg(not(feature = "idevice-host"))]
+        {
+            let wv_reply = handle_raw_frame(
+                r#"{"jsonrpc":"2.0","id":703,"method":"tools/call","params":{"name":"mobile_ios_control","arguments":{"action":"webviews"}}}"#,
+                &sess,
+                McpMode::Standard,
+                McpCapabilities::all(),
+            )
+            .await
+            .expect("webviews reply");
+            let wv_res = wv_reply.result.expect("webviews result");
+            assert_eq!(wv_res["isError"], true);
+            assert!(wv_res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("idevice-host"));
+        }
     }
 }

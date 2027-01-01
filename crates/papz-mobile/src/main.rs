@@ -39,8 +39,10 @@ use papz_mobile_ios::{
         xctest_host::{is_valid_bundle_id, launch_xctest_runner, XctestLaunchOptions},
         HostConnectionKind, HostProviderConfig,
     },
-    simctl as ios_simctl, DdiTrain, IosTarget, IosVoiceSttRequest, IosVoiceTtsRequest,
-    PapzIosRunnerClient, PrivacyAction, SimAppearance, DEFAULT_RUNNER_PORT,
+    simctl as ios_simctl, start_webinspector_cdp_bridge_usb, DdiTrain, IosTarget,
+    IosVoiceSttRequest, IosVoiceTtsRequest, PapzIosRunnerClient, PrivacyAction,
+    ProvisioningHealth, SimAppearance, WebInspectorTarget, DEFAULT_RUNNER_PORT,
+    WEBINSPECTOR_ENABLE_HINT,
 };
 use papz_mobile_media::{
     inspect_lmirec, run_watch_server_with_config, serve_watch_backend, start_watch_server,
@@ -58,13 +60,13 @@ use papz_mobile_ui::{format_snapshot, UiSelector};
 use serde_json::json;
 use session::{
     empty_devices_hint, empty_devices_hints, inspect_ios_ddi_status, inspect_ios_device_info,
-    inspect_managed_ios_runners, ios_runner_log_path, ios_runner_state_path,
+    inspect_ios_webviews, inspect_managed_ios_runners, ios_runner_log_path, ios_runner_state_path,
     parse_ios_runner_client, parse_virtual_display_spec, read_ios_runner_state,
-    read_live_ios_runner_state, remove_ios_runner_state, run_fleet_suites, save_output_bytes,
-    stop_managed_ios_runners, terminate_managed_pid, ActiveDriver, AudioCaptureRequest,
-    AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions, IosDoctorReport,
-    IosRunnerState, IosRunnerStateGuard, MobileSession, VoiceSpeakRequest,
-    PAPZ_MOBILE_IOS_AUTO_START_ENV,
+    read_live_ios_runner_state, remove_ios_runner_state, run_fleet_suites, run_ios_sign_check,
+    save_output_bytes, stop_managed_ios_runners, terminate_managed_pid, ActiveDriver,
+    AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions,
+    IosDoctorReport, IosRunnerState, IosRunnerStateGuard, MobileSession, VoiceSpeakRequest,
+    WebviewsReport, PAPZ_FLUTTER_URI_ENV, PAPZ_MOBILE_IOS_AUTO_START_ENV,
 };
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -768,7 +770,7 @@ enum Commands {
         #[command(subcommand)]
         action: TakeoverAction,
     },
-    /// List debuggable Android WebView / Chrome DevTools sockets for papz CDP handoff
+    /// List debuggable WebViews (Android DevTools sockets or iOS WebKit Web Inspector targets)
     Webviews,
     /// Forward an Android WebView DevTools socket to a local TCP port for papz CDP inspection
     WebviewForward {
@@ -777,18 +779,18 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         local_port: u16,
     },
-    /// Inspect a running Flutter app's live Widget tree via Dart VM Service
+    /// Inspect a running Flutter app's live Widget tree via Dart VM Service (Android ADB or iOS)
     FlutterTree {
-        #[arg(long)]
+        #[arg(long, env = PAPZ_FLUTTER_URI_ENV)]
         ws_uri: Option<String>,
         #[arg(long, default_value_t = 16)]
         max_depth: u16,
         #[arg(long, default_value_t = 150)]
         max_nodes: usize,
     },
-    /// Trigger Flutter Hot Reload (or --restart reassemble) via Dart VM Service
+    /// Trigger Flutter Hot Reload (or --restart reassemble) via Dart VM Service (Android ADB or iOS)
     FlutterReload {
-        #[arg(long)]
+        #[arg(long, env = PAPZ_FLUTTER_URI_ENV)]
         ws_uri: Option<String>,
         #[arg(long)]
         restart: bool,
@@ -1458,6 +1460,30 @@ enum IosAction {
         /// Target physical iOS device UDID (auto-selects first USB device if omitted)
         #[arg(long)]
         udid: Option<String>,
+    },
+    /// List inspectable Mobile Safari tabs and WKWebView pages via USB Web Inspector
+    Webviews {
+        /// Target physical iOS device UDID (auto-selects first USB device if omitted)
+        #[arg(long)]
+        udid: Option<String>,
+    },
+    /// Start a local Chrome DevTools Protocol (CDP) bridge for iOS Safari/WKWebView (`papz` handoff)
+    WebkitBridge {
+        /// Target physical iOS device UDID (auto-selects first USB device if omitted)
+        #[arg(long)]
+        udid: Option<String>,
+        /// Local bind address for HTTP `/json/list` & WebSocket CDP bridge
+        #[arg(long, default_value = "127.0.0.1:9222")]
+        bind: String,
+    },
+    /// Inspect host iOS signing tools and optional `.ipa` / `.mobileprovision` certificate expiry
+    SignCheck {
+        /// Path to a signed `.ipa` archive containing `Payload/*.app/embedded.mobileprovision`
+        #[arg(long, conflicts_with = "profile")]
+        ipa: Option<PathBuf>,
+        /// Path to a raw `.mobileprovision` provisioning profile
+        #[arg(long, conflicts_with = "ipa")]
+        profile: Option<PathBuf>,
     },
     /// Pass-through controls for macOS `xcrun simctl` iOS Simulators
     Simctl {
@@ -3963,9 +3989,8 @@ async fn run_cli_command(
                 }
             }
         },
-        Commands::Webviews => {
-            let sockets = sess.list_webview_sockets(None).await?;
-            match mode {
+        Commands::Webviews => match sess.list_webviews(None).await? {
+            WebviewsReport::Android { sockets, .. } => match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&sockets)?),
                 OutputMode::Ai => {
                     println!("@papz-mobile cmd=webviews total={}", sockets.len());
@@ -3983,8 +4008,15 @@ async fn run_cli_command(
                         }
                     }
                 }
+            },
+            WebviewsReport::Ios {
+                udid,
+                targets,
+                hint,
+            } => {
+                print_ios_webviews(mode, "webviews", Some(&udid), &targets, hint.as_deref())?;
             }
-        }
+        },
         Commands::WebviewForward { socket, local_port } => {
             let info = sess
                 .forward_webview_cdp(None, socket.as_deref(), local_port)
@@ -6995,6 +7027,15 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
         IosAction::DvtShot { out, udid } => {
             Box::pin(run_ios_dvt_shot(sess, out, udid, mode)).await?;
         }
+        IosAction::Webviews { udid } => {
+            Box::pin(run_ios_webviews(sess, udid, mode)).await?;
+        }
+        IosAction::WebkitBridge { udid, bind } => {
+            Box::pin(run_ios_webkit_bridge(sess, udid, &bind, mode)).await?;
+        }
+        IosAction::SignCheck { ipa, profile } => {
+            run_ios_sign_check_cmd(ipa.as_deref(), profile.as_deref(), mode)?;
+        }
         IosAction::Simctl { action: sim_act } => {
             if sess.policy.read_only {
                 bail!("read-only mode blocks mutating `ios simctl` commands");
@@ -8110,6 +8151,286 @@ async fn run_ios_dvt_shot(
             out.display(),
             png.len()
         ),
+    }
+    Ok(())
+}
+
+fn print_ios_webviews(
+    mode: OutputMode,
+    cmd_tag: &str,
+    udid: Option<&str>,
+    targets: &[WebInspectorTarget],
+    hint: Option<&str>,
+) -> Result<()> {
+    let effective_hint = hint.or_else(|| targets.is_empty().then_some(WEBINSPECTOR_ENABLE_HINT));
+    match mode {
+        OutputMode::Json => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".to_string(), json!(true));
+            obj.insert("platform".to_string(), json!("ios"));
+            if let Some(id) = udid {
+                obj.insert("udid".to_string(), json!(id));
+            }
+            obj.insert("count".to_string(), json!(targets.len()));
+            obj.insert("targets".to_string(), serde_json::to_value(targets)?);
+            if let Some(h) = effective_hint {
+                obj.insert("hint".to_string(), json!(h));
+            }
+            println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(obj))?);
+        }
+        OutputMode::Ai => {
+            println!(
+                "@papz-mobile cmd={cmd_tag} platform=ios udid={} total={}",
+                sanitize_field(udid.unwrap_or("-")),
+                targets.len()
+            );
+            println!(
+                "#webviews[{}/{}]\ttarget_id\tapp\tbundle_id\ttype\ttitle\turl",
+                targets.len(),
+                targets.len()
+            );
+            for t in targets {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    sanitize_field(&t.target_id()),
+                    sanitize_field(&t.app.name),
+                    sanitize_field(&t.app.bundle_id),
+                    sanitize_field(t.page.page_type.as_cdp_type()),
+                    sanitize_field(&t.page.title),
+                    sanitize_field(&t.page.url)
+                );
+            }
+            if let Some(h) = effective_hint {
+                println!("@hint {}", sanitize_field(h));
+            }
+        }
+        OutputMode::Human => {
+            if targets.is_empty() {
+                println!("No inspectable iOS WebKit WebView or Mobile Safari targets found.");
+                if let Some(h) = effective_hint {
+                    println!("Hint: {h}");
+                }
+            } else {
+                println!("Inspectable iOS WebKit targets ({}):", targets.len());
+                for t in targets {
+                    let title = if t.page.title.is_empty() {
+                        "(untitled)"
+                    } else {
+                        t.page.title.as_str()
+                    };
+                    let url = if t.page.url.is_empty() {
+                        "-"
+                    } else {
+                        t.page.url.as_str()
+                    };
+                    println!(
+                        "  [{}] {} ({}) — {} <{}> [{}]",
+                        t.target_id(),
+                        t.app.name,
+                        t.app.bundle_id,
+                        title,
+                        url,
+                        t.page.page_type.as_cdp_type()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_ios_webviews(
+    sess: &MobileSession,
+    udid: Option<String>,
+    mode: OutputMode,
+) -> Result<()> {
+    ensure_idevice_host_enabled("ios webviews")?;
+    let host_cfg = resolve_ios_host_provider_config(sess)?;
+    let effective_udid = udid.as_deref().or(sess.active_serial());
+    let report = inspect_ios_webviews(effective_udid, &host_cfg).await?;
+    print_ios_webviews(
+        mode,
+        "ios-webviews",
+        report.udid.as_deref(),
+        &report.targets,
+        report.hint.as_deref(),
+    )
+}
+
+async fn run_ios_webkit_bridge(
+    sess: &MobileSession,
+    udid: Option<String>,
+    bind: &str,
+    mode: OutputMode,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let bind_addr: std::net::SocketAddr = bind.trim().parse().map_err(|e| {
+        anyhow::anyhow!("invalid --bind socket address '{bind}' (expected host:port, e.g. 127.0.0.1:9222): {e}")
+    })?;
+    ensure_idevice_host_enabled("ios webkit-bridge")?;
+    let host_cfg = resolve_ios_host_provider_config(sess)?;
+    let effective_udid = udid.as_deref().or(sess.active_serial());
+
+    let bridge = start_webinspector_cdp_bridge_usb(effective_udid, &host_cfg, bind_addr).await?;
+    let local_addr = bridge.local_addr();
+    let json_list_url = bridge.json_list_url();
+    let json_version_url = bridge.json_version_url();
+
+    match mode {
+        OutputMode::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "udid": effective_udid,
+                "bind": local_addr.to_string(),
+                "json_list_url": json_list_url,
+                "json_version_url": json_version_url,
+                "hint": "Connect papz CDP to json_list_url or json_version_url; send SIGINT/SIGTERM to stop."
+            }))?
+        ),
+        OutputMode::Ai => println!(
+            "@papz-mobile cmd=ios-webkit-bridge ok=true udid={} bind={} json_list={} json_version={}",
+            sanitize_field(effective_udid.unwrap_or("-")),
+            local_addr,
+            json_list_url,
+            json_version_url
+        ),
+        OutputMode::Human => {
+            println!("iOS WebKit Web Inspector -> CDP bridge listening on http://{local_addr}");
+            println!("  /json/list:    {json_list_url}");
+            println!("  /json/version: {json_version_url}");
+            println!("  Handoff:       point `papz` CDP at http://{local_addr} (press Ctrl-C to stop)");
+        }
+    }
+    let _ = std::io::stdout().flush();
+
+    wait_shutdown_signal().await;
+    bridge.shutdown().await;
+    if mode == OutputMode::Human {
+        eprintln!("Stopped iOS WebKit CDP bridge.");
+    }
+    Ok(())
+}
+
+fn run_ios_sign_check_cmd(
+    ipa: Option<&std::path::Path>,
+    profile: Option<&std::path::Path>,
+    mode: OutputMode,
+) -> Result<()> {
+    let report = run_ios_sign_check(ipa, profile)?;
+    let health_label = match report.guidance.profile_health {
+        ProvisioningHealth::Unknown => "unknown",
+        ProvisioningHealth::Valid => "valid",
+        ProvisioningHealth::ExpiringSoon => "expiring_soon",
+        ProvisioningHealth::Expired => "expired",
+    };
+
+    match mode {
+        OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        OutputMode::Ai => {
+            let days_str = report
+                .profile
+                .as_ref()
+                .map(|p| p.days_remaining.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "@papz-mobile cmd=ios-sign-check ok={} health={health_label} days_remaining={days_str} free_apple_id={} has_signer={} host_os={}",
+                report.ok,
+                report.guidance.likely_free_apple_id_profile,
+                report.tools.has_any_signer(),
+                sanitize_field(&report.tools.host_os)
+            );
+            let tool_list = [
+                &report.tools.plumesign,
+                &report.tools.zsign,
+                &report.tools.codesign,
+                &report.tools.ideviceinstaller,
+            ];
+            println!("#tools[4/4]\tname\tavailable\tpath");
+            for t in tool_list {
+                let path = t
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                println!(
+                    "{}\t{}\t{}",
+                    sanitize_field(&t.name),
+                    t.available,
+                    sanitize_field(&path)
+                );
+            }
+            if let Some(ref prof) = report.profile {
+                println!(
+                    "#profile[1/1]\tapp_id\tteam_id\tteam_name\tdays_remaining\texpired\texpiring_soon"
+                );
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    sanitize_field(prof.app_id_name.as_deref().unwrap_or("-")),
+                    sanitize_field(prof.team_identifier.as_deref().unwrap_or("-")),
+                    sanitize_field(prof.team_name.as_deref().unwrap_or("-")),
+                    prof.days_remaining,
+                    prof.is_expired,
+                    prof.is_expiring_soon
+                );
+            }
+            if !report.guidance.warnings.is_empty() {
+                println!(
+                    "#warnings[{}/{}]\tmessage",
+                    report.guidance.warnings.len(),
+                    report.guidance.warnings.len()
+                );
+                for w in &report.guidance.warnings {
+                    println!("{}", sanitize_field(w));
+                }
+            }
+            let total_steps = report.guidance.free_apple_id_workflow.len()
+                + report.guidance.paid_developer_workflow.len();
+            println!("#guidance[{total_steps}/{total_steps}]\tworkflow\tstep");
+            for step in &report.guidance.free_apple_id_workflow {
+                println!("free_apple_id\t{}", sanitize_field(step));
+            }
+            for step in &report.guidance.paid_developer_workflow {
+                println!("paid_developer\t{}", sanitize_field(step));
+            }
+        }
+        OutputMode::Human => {
+            println!("iOS Signing & Provisioning Check ({})", report.tools.host_os);
+            println!("  Signing tools:");
+            for t in [
+                &report.tools.plumesign,
+                &report.tools.zsign,
+                &report.tools.codesign,
+                &report.tools.ideviceinstaller,
+            ] {
+                if t.available {
+                    let path = t
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "found".to_string());
+                    println!("    {:<18} OK ({path})", t.name);
+                } else {
+                    println!("    {:<18} missing", t.name);
+                }
+            }
+            if let Some(ref prof) = report.profile {
+                println!("  Provisioning profile ({health_label}):");
+                if let Some(ref app) = prof.app_id_name {
+                    println!("    App ID:          {app}");
+                }
+                if let Some(ref tid) = prof.team_identifier {
+                    println!("    Team ID:         {tid}");
+                }
+                if let Some(ref tname) = prof.team_name {
+                    println!("    Team Name:       {tname}");
+                }
+                println!("    Days remaining:  {}", prof.days_remaining);
+            }
+            println!();
+            print!("{}", report.guidance);
+        }
     }
     Ok(())
 }
@@ -10463,5 +10784,122 @@ mod tests {
             resolved,
             Some(("ios-runner:127.0.0.1:8468".to_string(), Some(Platform::Ios)))
         );
+    }
+
+    #[test]
+    fn cli_parses_ios_webviews_webkit_bridge_and_sign_check() {
+        match parse_cli_on_large_stack(&["papz-mobile", "ios", "webviews", "--ai"]) {
+            Commands::Ios {
+                action: IosAction::Webviews { udid },
+            } => assert_eq!(udid, None),
+            other => panic!("unexpected ios webviews parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "webviews",
+            "--udid",
+            "UDID-WEB-1",
+            "--json",
+        ]) {
+            Commands::Ios {
+                action: IosAction::Webviews { udid },
+            } => assert_eq!(udid.as_deref(), Some("UDID-WEB-1")),
+            other => panic!("unexpected ios webviews --udid parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&["papz-mobile", "ios", "webkit-bridge"]) {
+            Commands::Ios {
+                action: IosAction::WebkitBridge { udid, bind },
+            } => {
+                assert_eq!(udid, None);
+                assert_eq!(bind, "127.0.0.1:9222");
+            }
+            other => panic!("unexpected ios webkit-bridge default parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "webkit-bridge",
+            "--udid",
+            "UDID-BR-1",
+            "--bind",
+            "127.0.0.1:9333",
+            "--json",
+        ]) {
+            Commands::Ios {
+                action: IosAction::WebkitBridge { udid, bind },
+            } => {
+                assert_eq!(udid.as_deref(), Some("UDID-BR-1"));
+                assert_eq!(bind, "127.0.0.1:9333");
+            }
+            other => panic!("unexpected ios webkit-bridge custom parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&["papz-mobile", "ios", "sign-check"]) {
+            Commands::Ios {
+                action: IosAction::SignCheck { ipa, profile },
+            } => {
+                assert_eq!(ipa, None);
+                assert_eq!(profile, None);
+            }
+            other => panic!("unexpected ios sign-check default parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "sign-check",
+            "--ipa",
+            "/tmp/Runner.ipa",
+            "--json",
+        ]) {
+            Commands::Ios {
+                action: IosAction::SignCheck { ipa, profile },
+            } => {
+                assert_eq!(ipa, Some(PathBuf::from("/tmp/Runner.ipa")));
+                assert_eq!(profile, None);
+            }
+            other => panic!("unexpected ios sign-check --ipa parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "sign-check",
+            "--profile",
+            "/tmp/dev.mobileprovision",
+            "--ai",
+        ]) {
+            Commands::Ios {
+                action: IosAction::SignCheck { ipa, profile },
+            } => {
+                assert_eq!(ipa, None);
+                assert_eq!(profile, Some(PathBuf::from("/tmp/dev.mobileprovision")));
+            }
+            other => panic!("unexpected ios sign-check --profile parse: {other:?}"),
+        }
+
+        // `--ipa` and `--profile` are mutually exclusive.
+        let conflict = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                Cli::try_parse_from([
+                    "papz-mobile",
+                    "ios",
+                    "sign-check",
+                    "--ipa",
+                    "a.ipa",
+                    "--profile",
+                    "b.mobileprovision",
+                ])
+                .is_err()
+            })
+            .expect("spawn conflict parse")
+            .join()
+            .expect("join conflict parse");
+        assert!(conflict, "--ipa and --profile must conflict");
     }
 }

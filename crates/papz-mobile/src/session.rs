@@ -23,23 +23,27 @@ use papz_mobile_core::{
 };
 use papz_mobile_emu::{v4l2_camera_hint, EmulatorClient, EmulatorSensor};
 use papz_mobile_flutter::{
-    connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
+    connect_via_adb, discover_vm_service_from_logs, format_widget_tree, parse_vm_service_uri,
+    FlutterVmClient, FlutterVmSummary, FlutterWidgetNode, HotReloadReport, DEFAULT_RPC_TIMEOUT,
 };
 use papz_mobile_ios::{
-    detect_ddi_train, discover_ios_devices,
+    build_signing_guidance, detect_ddi_train, detect_signing_tools, discover_ios_devices,
+    extract_mobileprovision_from_ipa_file,
     host::{
         host_stack_enabled,
         installer::{list_installed_apps, AppFilter},
         parse_usbmuxd_target, HostProviderConfig,
     },
-    inspect_local_ddi_cache, is_memory_constrained_product, negotiate_ios_capabilities,
-    parse_mobileprovision_expiry, parse_mobileprovision_expiry_at, product_type_default_scale,
-    scale_rect_pt_to_px, simctl as ios_simctl, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain,
-    IosCapabilities, IosDevice, IosDeviceDetails, IosDisplayBackend, IosInputBackend, IosSimulator,
-    IosTarget, IosVoiceSttBackend, LockdownClient, NativeUiStyle, PapzIosRunnerClient,
-    PrivacyAction, RunnerHealth, SimAppearance, UsbmuxEndpoint, DDI_TRAIN_IOS17_18_BUILD,
-    DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT, LOCKDOWN_PORT, PAPZ_IOS_DDI_DIR_ENV,
-    USBMUXD_ADDR_ENV,
+    inspect_local_ddi_cache, is_memory_constrained_product, list_webinspector_targets_usb,
+    negotiate_ios_capabilities, parse_mobileprovision_expiry, parse_mobileprovision_expiry_at,
+    product_type_default_scale, scale_rect_pt_to_px, simctl as ios_simctl,
+    start_tcp_port_forward, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain, IosCapabilities,
+    IosDevice, IosDeviceDetails, IosDisplayBackend, IosError, IosInputBackend, IosSigningGuidance,
+    IosSigningToolStatus, IosSimulator, IosTarget, IosVoiceSttBackend, LockdownClient,
+    NativeUiStyle, OsTraceFilter, PapzIosRunnerClient, PrivacyAction, ProvisioningHealth,
+    ProvisioningProfileInfo, RunnerHealth, SimAppearance, UsbmuxEndpoint, UsbmuxTcpForwardHandle,
+    WebInspectorTarget, DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT,
+    LOCKDOWN_PORT, PAPZ_IOS_DDI_DIR_ENV, USBMUXD_ADDR_ENV, WEBINSPECTOR_ENABLE_HINT,
 };
 use papz_mobile_media::watch::{
     default_takeover_state_path, read_takeover_state, request_takeover_file, resolve_takeover_file,
@@ -3711,16 +3715,49 @@ impl MobileSession {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn list_webview_sockets(&mut self, serial_override: Option<&str>) -> Result<Vec<String>> {
         let dev = self
             .android_only_device(
                 serial_override,
                 "Android WebView DevTools socket discovery",
-                "use Safari Web Inspector for iOS WKWebView debugging",
+                "use `papz-mobile webviews` or `papz-mobile ios webviews` for iOS Web Inspector targets",
             )
             .await?;
         self.enforce_read_policy("webviews", &dev).await?;
         Ok(dev.list_webview_sockets().await?)
+    }
+
+    /// Lists inspectable WebView targets across both Android (abstract DevTools Unix sockets)
+    /// and iOS (USB `com.apple.webinspector` Mobile Safari tabs & `WKWebView` pages).
+    pub async fn list_webviews(&mut self, serial_override: Option<&str>) -> Result<WebviewsReport> {
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("webviews", &driver).await?;
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                let sockets = dev.list_webview_sockets().await?;
+                Ok(WebviewsReport::Android {
+                    serial: dev.serial().to_string(),
+                    sockets,
+                })
+            }
+            ActiveDriver::Ios(ios) => match ios.target() {
+                IosTarget::PhysicalUsb { udid, .. } => {
+                    let host_cfg = self.ios_host_provider_config()?;
+                    let report = inspect_ios_webviews(Some(udid), &host_cfg).await?;
+                    Ok(WebviewsReport::Ios {
+                        udid: udid.clone(),
+                        targets: report.targets,
+                        hint: report.hint,
+                    })
+                }
+                IosTarget::Simulator { udid } | IosTarget::DirectRunner { id: udid, .. } => {
+                    bail!(
+                        "iOS Web Inspector discovery via `com.apple.webinspector` requires a physical USB iOS device (active target '{udid}' is not physical USB; use `papz-mobile ios webviews --udid <usb-udid>` for USB targets or Safari Develop menu on macOS Simulators)"
+                    )
+                }
+            },
+        }
     }
 
     /// Forwards an Android WebView / Chrome DevTools abstract Unix socket to a local TCP port
@@ -3735,7 +3772,7 @@ impl MobileSession {
             .android_only_device(
                 serial_override,
                 "Android WebView CDP port forwarding",
-                "use Safari Web Inspector for iOS WKWebView debugging",
+                "use `papz-mobile ios webkit-bridge` (or `mobile_ios_control action=webviews`) for iOS Safari/WKWebView CDP bridging",
             )
             .await?;
         // CDP exposes DOM/JS evaluation, so enforce mutation policy & package fence.
@@ -3760,7 +3797,42 @@ impl MobileSession {
         })
     }
 
-    /// Inspects the live Flutter Widget summary tree via Dart VM Service over ADB port forwarding.
+    /// Connects to a Dart VM Service across both Android (ADB port forward + logcat discovery)
+    /// and iOS (direct WS on Simulator/DirectRunner or `os_trace_relay` + `usbmuxd` TCP forward
+    /// on physical USB devices).
+    async fn connect_flutter_vm_for_driver(
+        &self,
+        driver: &ActiveDriver,
+        explicit_ws_uri: Option<&str>,
+    ) -> Result<(FlutterVmClient, FlutterConnectionGuard)> {
+        match driver {
+            ActiveDriver::Android(dev) => {
+                let serial = dev.serial().to_string();
+                let (vm, forwarded_port) =
+                    connect_via_adb(&self.adb, &serial, explicit_ws_uri).await?;
+                let guard = match forwarded_port {
+                    Some(local_port) => FlutterConnectionGuard::Adb { serial, local_port },
+                    None => FlutterConnectionGuard::None,
+                };
+                Ok((vm, guard))
+            }
+            ActiveDriver::Ios(ios) => connect_flutter_vm_ios(ios, explicit_ws_uri).await,
+        }
+    }
+
+    async fn cleanup_flutter_guard(&self, guard: FlutterConnectionGuard) {
+        match guard {
+            FlutterConnectionGuard::None => {}
+            FlutterConnectionGuard::Adb { serial, local_port } => {
+                let _ = self.adb.remove_forward(&serial, local_port).await;
+            }
+            FlutterConnectionGuard::IosUsb(handle) => {
+                handle.shutdown().await;
+            }
+        }
+    }
+
+    /// Inspects the live Flutter Widget summary tree via Dart VM Service (Android ADB or iOS).
     pub async fn flutter_tree(
         &mut self,
         serial_override: Option<&str>,
@@ -3768,21 +3840,21 @@ impl MobileSession {
         max_depth: u16,
         max_nodes: usize,
     ) -> Result<(FlutterVmSummary, Vec<FlutterWidgetNode>, String)> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("flutter_tree", &dev).await?;
-        let serial = dev.serial().to_string();
-        let (mut vm, forwarded_port) =
-            connect_via_adb(&self.adb, &serial, explicit_ws_uri).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("flutter_tree", &driver)
+            .await?;
+        let (mut vm, guard) = self
+            .connect_flutter_vm_for_driver(&driver, explicit_ws_uri)
+            .await?;
         let res = vm.widget_tree(&self.policy, max_depth, max_nodes).await;
-        if let Some(port) = forwarded_port {
-            let _ = self.adb.remove_forward(&serial, port).await;
-        }
+        self.cleanup_flutter_guard(guard).await;
         let (summary, nodes) = res?;
         let formatted = format_widget_tree(&summary, &nodes);
         Ok((summary, nodes, formatted))
     }
 
-    /// Triggers Flutter `reloadSources` hot reload or `ext.flutter.reassemble` rebuild.
+    /// Triggers Flutter `reloadSources` hot reload or `ext.flutter.reassemble` rebuild
+    /// (Android ADB or iOS).
     pub async fn flutter_reload(
         &mut self,
         serial_override: Option<&str>,
@@ -3790,15 +3862,14 @@ impl MobileSession {
         restart: bool,
         force: bool,
     ) -> Result<HotReloadReport> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("flutter_reload", &dev).await?;
-        let serial = dev.serial().to_string();
-        let (mut vm, forwarded_port) =
-            connect_via_adb(&self.adb, &serial, explicit_ws_uri).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("flutter_reload", &driver)
+            .await?;
+        let (mut vm, guard) = self
+            .connect_flutter_vm_for_driver(&driver, explicit_ws_uri)
+            .await?;
         let res = vm.reload(restart, force).await;
-        if let Some(port) = forwarded_port {
-            let _ = self.adb.remove_forward(&serial, port).await;
-        }
+        self.cleanup_flutter_guard(guard).await;
         Ok(res?)
     }
 
@@ -6379,6 +6450,9 @@ fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 pub const PAPZ_MOBILE_IOS_AUTO_START_ENV: &str = "PAPZ_MOBILE_IOS_AUTO_START";
 /// Environment variable pointing to an optional Apple `.mobileprovision` profile for `doctor`.
 pub const PAPZ_IOS_MOBILEPROVISION_ENV: &str = "PAPZ_IOS_MOBILEPROVISION";
+/// Environment variable supplying an explicit Dart VM Service URI (`ws://` or `http://`)
+/// for Flutter inspection on iOS or pre-forwarded endpoints (outside `PAPZ_MOBILE_*` strict config).
+pub const PAPZ_FLUTTER_URI_ENV: &str = "PAPZ_FLUTTER_URI";
 
 /// Resolves the per-user `papz-mobile` cache directory (`$XDG_CACHE_HOME/papz-mobile`,
 /// `$HOME/.cache/papz-mobile`, or `<temp_dir>/papz-mobile`).
@@ -7599,6 +7673,245 @@ pub async fn inspect_ios_device_info(udid: &str) -> Result<IosDeviceInfoReport> 
     }
 
     bail!("iOS device or simulator '{trimmed}' not found (checked usbmuxd USB devices and macOS simctl)")
+}
+
+/// Optional cleanup handle for an active Dart VM Service transport tunnel.
+enum FlutterConnectionGuard {
+    None,
+    Adb { serial: String, local_port: u16 },
+    IosUsb(UsbmuxTcpForwardHandle),
+}
+
+/// Connects to a Dart VM Service on an iOS target:
+/// 1. Explicit `ws_uri` argument or `PAPZ_FLUTTER_URI` environment variable:
+///    - On `Simulator` / `DirectRunner`, connects directly via [`FlutterVmClient::connect_discovered`].
+///    - On `PhysicalUsb`, tries direct connection first (for already-forwarded host endpoints) and
+///      falls back to `usbmuxd` TCP port forwarding via [`start_tcp_port_forward`].
+/// 2. Auto-discovery on `PhysicalUsb`: captures bounded iOS syslog via `com.apple.os_trace_relay`,
+///    extracts the latest Dart VM Service URI with [`discover_vm_service_from_logs`], forwards the
+///    on-device port over USB via [`start_tcp_port_forward`], and connects via
+///    [`FlutterVmClient::connect_direct`].
+async fn connect_flutter_vm_ios(
+    ios: &IosDevice,
+    explicit_ws_uri: Option<&str>,
+) -> Result<(FlutterVmClient, FlutterConnectionGuard)> {
+    let resolved_uri = explicit_ws_uri
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var(PAPZ_FLUTTER_URI_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(raw_uri) = resolved_uri {
+        let discovered = parse_vm_service_uri(&raw_uri)
+            .with_context(|| format!("invalid Dart VM Service URI '{raw_uri}'"))?;
+        match ios.target() {
+            IosTarget::Simulator { .. } | IosTarget::DirectRunner { .. } => {
+                let vm =
+                    FlutterVmClient::connect_discovered(&discovered, None, DEFAULT_RPC_TIMEOUT)
+                        .await?;
+                return Ok((vm, FlutterConnectionGuard::None));
+            }
+            IosTarget::PhysicalUsb { device_id, .. } => {
+                if let Ok(vm) =
+                    FlutterVmClient::connect_discovered(&discovered, None, DEFAULT_RPC_TIMEOUT)
+                        .await
+                {
+                    return Ok((vm, FlutterConnectionGuard::None));
+                }
+                let fwd = start_tcp_port_forward(*device_id, discovered.device_port, 0).await?;
+                let local_port = fwd.local_addr().port();
+                return match FlutterVmClient::connect_direct(
+                    "127.0.0.1",
+                    local_port,
+                    &discovered.path_token,
+                )
+                .await
+                {
+                    Ok(vm) => Ok((vm, FlutterConnectionGuard::IosUsb(fwd))),
+                    Err(err) => {
+                        fwd.shutdown().await;
+                        Err(err.into())
+                    }
+                };
+            }
+        }
+    }
+
+    match ios.target() {
+        IosTarget::PhysicalUsb { udid, device_id } => {
+            let filter = OsTraceFilter {
+                pid: None,
+                subsystem_prefix: None,
+                message_contains: None,
+                max_entries: 500,
+            };
+            let entries = ios
+                .capture_syslog(&filter, Duration::from_secs(3))
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to capture iOS syslog on USB device '{udid}' for Dart VM Service discovery (pass --ws-uri <uri>, set {PAPZ_FLUTTER_URI_ENV}, or rebuild with `--features idevice-host`)"
+                    )
+                })?;
+            let lines: Vec<String> = entries
+                .iter()
+                .map(|e| format!("{} {}", e.image_name, e.message))
+                .collect();
+            let discovered = discover_vm_service_from_logs(lines.iter().map(String::as_str))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "no Dart VM Service URI found in recent iOS syslog for '{udid}' (ensure the Flutter app is running in debug/profile mode, or pass --ws-uri <uri> / set {PAPZ_FLUTTER_URI_ENV})"
+                    )
+                })?;
+            let fwd = start_tcp_port_forward(*device_id, discovered.device_port, 0).await?;
+            let local_port = fwd.local_addr().port();
+            match FlutterVmClient::connect_direct("127.0.0.1", local_port, &discovered.path_token)
+                .await
+            {
+                Ok(vm) => Ok((vm, FlutterConnectionGuard::IosUsb(fwd))),
+                Err(err) => {
+                    fwd.shutdown().await;
+                    Err(err.into())
+                }
+            }
+        }
+        IosTarget::Simulator { udid } | IosTarget::DirectRunner { id: udid, .. } => {
+            bail!(
+                "no Dart VM Service URI provided for iOS target '{udid}'; pass --ws-uri <ws://127.0.0.1:PORT/TOKEN/ws> (or set {PAPZ_FLUTTER_URI_ENV}) from `flutter run` or Xcode console"
+            )
+        }
+    }
+}
+
+/// Inspectable iOS WebKit Web Inspector target report (`ios webviews` and
+/// `mobile_ios_control action=webviews`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosWebviewsReport {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udid: Option<String>,
+    pub count: usize,
+    pub targets: Vec<WebInspectorTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Cross-platform WebView discovery report returned by [`MobileSession::list_webviews`].
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "platform", rename_all = "snake_case")]
+pub enum WebviewsReport {
+    Android {
+        serial: String,
+        sockets: Vec<String>,
+    },
+    Ios {
+        udid: String,
+        targets: Vec<WebInspectorTarget>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
+}
+
+/// Queries inspectable Mobile Safari tabs and `WKWebView` pages over USB `com.apple.webinspector`.
+///
+/// Requires `--features idevice-host`; returns an empty target list with [`WEBINSPECTOR_ENABLE_HINT`]
+/// when no inspectable apps or pages respond before timeout.
+pub async fn inspect_ios_webviews(
+    udid: Option<&str>,
+    host_cfg: &HostProviderConfig,
+) -> Result<IosWebviewsReport> {
+    if !host_stack_enabled() {
+        bail!(
+            "iOS Web Inspector target discovery requires the `idevice-host` Cargo feature (`cargo build -p papz-mobile --features idevice-host`)"
+        );
+    }
+
+    match list_webinspector_targets_usb(udid, host_cfg).await {
+        Ok(targets) => {
+            let hint = targets
+                .is_empty()
+                .then(|| WEBINSPECTOR_ENABLE_HINT.to_string());
+            Ok(IosWebviewsReport {
+                ok: true,
+                udid: udid.map(ToString::to_string),
+                count: targets.len(),
+                targets,
+                hint,
+            })
+        }
+        Err(IosError::Timeout(msg)) if msg.contains("Web Inspector") => Ok(IosWebviewsReport {
+            ok: true,
+            udid: udid.map(ToString::to_string),
+            count: 0,
+            targets: Vec::new(),
+            hint: Some(WEBINSPECTOR_ENABLE_HINT.to_string()),
+        }),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Structured report returned by `ios sign-check` and `mobile_ios_control action=sign_check`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosSignCheckReport {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<PathBuf>,
+    pub tools: IosSigningToolStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProvisioningProfileInfo>,
+    pub guidance: IosSigningGuidance,
+}
+
+/// Inspects local iOS signing tools (`plumesign`, `zsign`, `codesign`, `ideviceinstaller`) and
+/// an optional signed `.ipa` or raw `.mobileprovision` file for 7-day / paid certificate expiry
+/// and actionable renewal commands.
+pub fn run_ios_sign_check(
+    ipa_path: Option<&Path>,
+    profile_path: Option<&Path>,
+) -> Result<IosSignCheckReport> {
+    if ipa_path.is_some() && profile_path.is_some() {
+        bail!("specify either --ipa or --profile, not both");
+    }
+
+    let tools = detect_signing_tools();
+    let (source, source_path, profile) = if let Some(ipa) = ipa_path {
+        let info = extract_mobileprovision_from_ipa_file(ipa).with_context(|| {
+            format!(
+                "failed to extract embedded.mobileprovision from '{}'",
+                ipa.display()
+            )
+        })?;
+        (Some("ipa"), Some(ipa.to_path_buf()), Some(info))
+    } else if let Some(prof) = profile_path {
+        let bytes = std::fs::read(prof).with_context(|| {
+            format!("failed to read provisioning profile '{}'", prof.display())
+        })?;
+        let info = parse_mobileprovision_expiry(&bytes).with_context(|| {
+            format!("failed to parse provisioning profile '{}'", prof.display())
+        })?;
+        (Some("profile"), Some(prof.to_path_buf()), Some(info))
+    } else {
+        (None, None, None)
+    };
+
+    let guidance = build_signing_guidance(&tools, profile.as_ref());
+    let ok = !matches!(guidance.profile_health, ProvisioningHealth::Expired);
+
+    Ok(IosSignCheckReport {
+        ok,
+        source,
+        source_path,
+        tools,
+        profile,
+        guidance,
+    })
 }
 
 /// Parses an `--addr` specification for `PapzIosRunnerClient`.
@@ -9713,5 +10026,450 @@ mod tests {
         mock_adb.abort();
         mock_ios.abort();
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    fn build_test_mobileprovision_blob(creation: &str, expiration: &str) -> Vec<u8> {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>AppIDName</key>
+  <string>Papz Runner Test</string>
+  <key>TeamIdentifier</key>
+  <array><string>TEAM987654</string></array>
+  <key>TeamName</key>
+  <string>Example QA Team</string>
+  <key>CreationDate</key>
+  <date>{creation}</date>
+  <key>ExpirationDate</key>
+  <date>{expiration}</date>
+</dict>
+</plist>"#
+        );
+        let mut blob = vec![0x30, 0x82, 0x05, 0x00, 0x06, 0x09, 0x2a, 0x86];
+        blob.extend_from_slice(xml.as_bytes());
+        blob.extend_from_slice(&[0x31, 0x82, 0x01, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+        blob
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        let mut cd: Vec<(Vec<u8>, u32, u32)> = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = archive.len() as u32;
+            let nb = name.as_bytes();
+            let len = data.len() as u32;
+            archive.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            archive.extend_from_slice(&20u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes()); // Stored
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&len.to_le_bytes());
+            archive.extend_from_slice(&len.to_le_bytes());
+            archive.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(nb);
+            archive.extend_from_slice(data);
+            cd.push((nb.to_vec(), len, local_offset));
+        }
+        let cd_offset = archive.len() as u32;
+        for (nb, len, local_offset) in &cd {
+            archive.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            archive.extend_from_slice(&20u16.to_le_bytes());
+            archive.extend_from_slice(&20u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&len.to_le_bytes());
+            archive.extend_from_slice(&len.to_le_bytes());
+            archive.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&local_offset.to_le_bytes());
+            archive.extend_from_slice(nb);
+        }
+        let cd_size = (archive.len() as u32) - cd_offset;
+        archive.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&(cd.len() as u16).to_le_bytes());
+        archive.extend_from_slice(&(cd.len() as u16).to_le_bytes());
+        archive.extend_from_slice(&cd_size.to_le_bytes());
+        archive.extend_from_slice(&cd_offset.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive
+    }
+
+    #[test]
+    fn ios_sign_check_handles_host_only_synthetic_profile_and_synthetic_ipa() {
+        let dir = std::env::temp_dir().join(format!(
+            "papz-mobile-sign-check-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. Host-only check without profile or .ipa.
+        let host_only = run_ios_sign_check(None, None).expect("host-only sign check");
+        assert!(host_only.ok);
+        assert!(host_only.profile.is_none());
+        assert_eq!(host_only.guidance.profile_health, ProvisioningHealth::Unknown);
+        assert!(!host_only.guidance.free_apple_id_workflow.is_empty());
+        assert!(!host_only.guidance.paid_developer_workflow.is_empty());
+
+        // 2. Valid synthetic 7-day free Apple ID .mobileprovision (expires well in the future).
+        let valid_blob =
+            build_test_mobileprovision_blob("2036-06-01T00:00:00Z", "2036-06-08T00:00:00Z");
+        let valid_path = dir.join("valid.mobileprovision");
+        std::fs::write(&valid_path, &valid_blob).expect("write valid profile");
+        let valid_rep =
+            run_ios_sign_check(None, Some(&valid_path)).expect("valid profile sign check");
+        assert!(valid_rep.ok);
+        assert_eq!(valid_rep.source, Some("profile"));
+        assert_eq!(valid_rep.guidance.profile_health, ProvisioningHealth::Valid);
+        assert!(valid_rep.guidance.likely_free_apple_id_profile);
+        let prof = valid_rep.profile.as_ref().expect("parsed profile");
+        assert_eq!(prof.app_id_name.as_deref(), Some("Papz Runner Test"));
+        assert_eq!(prof.team_identifier.as_deref(), Some("TEAM987654"));
+        assert!(prof.days_remaining > 0);
+
+        // 3. Expired synthetic .mobileprovision flags ok=false and ProvisioningHealth::Expired.
+        let expired_blob =
+            build_test_mobileprovision_blob("2020-01-01T00:00:00Z", "2020-01-08T00:00:00Z");
+        let expired_path = dir.join("expired.mobileprovision");
+        std::fs::write(&expired_path, &expired_blob).expect("write expired profile");
+        let expired_rep =
+            run_ios_sign_check(None, Some(&expired_path)).expect("expired profile sign check");
+        assert!(!expired_rep.ok);
+        assert_eq!(
+            expired_rep.guidance.profile_health,
+            ProvisioningHealth::Expired
+        );
+        assert!(expired_rep.profile.as_ref().unwrap().is_expired);
+        assert!(!expired_rep.guidance.warnings.is_empty());
+
+        // 4. Synthetic .ipa archive containing Payload/PapzIosRunner.app/embedded.mobileprovision.
+        let ipa_bytes = build_stored_zip(&[(
+            "Payload/PapzIosRunner.app/embedded.mobileprovision",
+            &valid_blob,
+        )]);
+        let ipa_path = dir.join("PapzIosRunner.ipa");
+        std::fs::write(&ipa_path, &ipa_bytes).expect("write synthetic ipa");
+        let ipa_rep = run_ios_sign_check(Some(&ipa_path), None).expect("ipa sign check");
+        assert!(ipa_rep.ok);
+        assert_eq!(ipa_rep.source, Some("ipa"));
+        assert_eq!(ipa_rep.guidance.profile_health, ProvisioningHealth::Valid);
+        assert_eq!(
+            ipa_rep
+                .profile
+                .as_ref()
+                .and_then(|p| p.team_identifier.as_deref()),
+            Some("TEAM987654")
+        );
+
+        // 5. Reject specifying both --ipa and --profile.
+        let both_err = run_ios_sign_check(Some(&ipa_path), Some(&valid_path)).unwrap_err();
+        assert!(both_err.to_string().contains("not both"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sha1_digest(input: &[u8]) -> [u8; 20] {
+        let mut msg = input.to_vec();
+        let bit_len = (msg.len() as u64).wrapping_mul(8);
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 80];
+            for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_be_bytes(word);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    async fn read_ws_client_text_frame(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<String> {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).await.ok()?;
+        let opcode = hdr[0] & 0x0f;
+        if opcode == 0x8 {
+            return None;
+        }
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = hdr[1] & 0x7f;
+        let payload_len = match len_code {
+            0..=125 => usize::from(len_code),
+            126 => {
+                let mut ext = [0u8; 2];
+                sock.read_exact(&mut ext).await.ok()?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                sock.read_exact(&mut ext).await.ok()?;
+                usize::try_from(u64::from_be_bytes(ext)).ok()?
+            }
+            _ => return None,
+        };
+        let mut mask = [0u8; 4];
+        if masked {
+            sock.read_exact(&mut mask).await.ok()?;
+        }
+        let mut payload = vec![0u8; payload_len];
+        sock.read_exact(&mut payload).await.ok()?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        String::from_utf8(payload).ok()
+    }
+
+    async fn write_ws_server_text_frame(
+        sock: &mut tokio::net::TcpStream,
+        text: &str,
+    ) -> std::io::Result<()> {
+        let payload = text.as_bytes();
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        sock.write_all(&frame).await?;
+        sock.flush().await
+    }
+
+    #[tokio::test]
+    async fn ios_flutter_tree_and_reload_connect_directly_without_touching_adb() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. Mock ADB listener that MUST receive zero hits for iOS Flutter and webview ops.
+        let adb_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock adb");
+        let adb_addr = adb_listener.local_addr().expect("adb addr");
+        let adb_hits = Arc::new(AtomicUsize::new(0));
+        let adb_hits_srv = Arc::clone(&adb_hits);
+        let mock_adb = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = adb_listener.accept().await {
+                adb_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 32];
+                let _ = sock.read(&mut buf).await;
+            }
+        });
+
+        // 2. Minimal pure-Rust RFC 6455 mock Dart VM Service WebSocket server.
+        let vm_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock dart vm");
+        let vm_port = vm_listener.local_addr().expect("vm addr").port();
+        let mock_vm = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = vm_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let ws_key = req_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .expect("sec-websocket-key header");
+                    let accept_input =
+                        format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                    let accept = base64::engine::general_purpose::STANDARD
+                        .encode(sha1_digest(accept_input.as_bytes()));
+                    let handshake = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\n\
+                         Upgrade: websocket\r\n\
+                         Connection: Upgrade\r\n\
+                         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if sock.write_all(handshake.as_bytes()).await.is_err() {
+                        return;
+                    }
+
+                    while let Some(txt) = read_ws_client_text_frame(&mut sock).await {
+                        let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "getVM" => serde_json::json!({
+                                "version": "3.27.0 (ios-mock)",
+                                "pid": 4242,
+                                "isolates": [{ "id": "isolates/1", "name": "main" }]
+                            }),
+                            "getIsolate" => serde_json::json!({
+                                "extensionRPCs": [
+                                    "ext.flutter.reassemble",
+                                    "ext.flutter.inspector.getRootWidgetTree"
+                                ]
+                            }),
+                            "ext.flutter.inspector.getRootWidgetTree"
+                            | "ext.flutter.inspector.getRootWidgetSummaryTreeWithPreviews" => {
+                                serde_json::json!({
+                                    "result": {
+                                        "widgetRuntimeType": "MaterialApp",
+                                        "description": "DemoApp",
+                                        "children": [
+                                            {
+                                                "widgetRuntimeType": "Scaffold",
+                                                "description": "HomeScreen",
+                                                "children": []
+                                            }
+                                        ]
+                                    }
+                                })
+                            }
+                            "reloadSources" => serde_json::json!({
+                                "success": true,
+                                "details": {
+                                    "loadedLibraryCount": 3,
+                                    "finalLibraryCount": 42
+                                }
+                            }),
+                            "ext.flutter.reassemble" => serde_json::json!({ "type": "Success" }),
+                            other => panic!("unexpected mock Dart VM RPC: {other}"),
+                        };
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result
+                        });
+                        if write_ws_server_text_frame(&mut sock, &resp.to_string())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = MobileConfig::default();
+        cfg.adb.host = "127.0.0.1".to_string();
+        cfg.adb.port = adb_addr.port();
+        cfg.ios.runner_addr = Some("127.0.0.1:18468".to_string());
+        cfg.ios.usbmuxd_addr = Some("127.0.0.1:1".to_string());
+        let mut sess = MobileSession::new(cfg, None).expect("ios session");
+
+        let ws_uri = format!("http://127.0.0.1:{vm_port}/MockTok=/");
+
+        // 3. flutter_tree connects directly to mock Dart VM Service over WS without touching ADB.
+        let (summary, nodes, formatted) = sess
+            .flutter_tree(None, Some(&ws_uri), 12, 50)
+            .await
+            .expect("ios flutter_tree");
+        assert_eq!(summary.vm_version, "3.27.0 (ios-mock)");
+        assert!(nodes.iter().any(|n| n.widget == "MaterialApp"));
+        assert!(formatted.contains("Scaffold"));
+
+        // 4. flutter_reload (both hot reload and reassemble) runs cleanly on iOS.
+        let reload = sess
+            .flutter_reload(None, Some(&ws_uri), false, false)
+            .await
+            .expect("ios flutter_reload");
+        assert!(reload.success);
+        assert_eq!(reload.reloaded_libraries, 3);
+
+        let reassemble = sess
+            .flutter_reload(None, Some(&ws_uri), true, false)
+            .await
+            .expect("ios flutter_reload restart");
+        assert!(reassemble.success);
+        assert_eq!(reassemble.mode, "reassemble");
+
+        // 5. list_webviews on DirectRunner iOS gives an iOS-specific Web Inspector message (never ADB).
+        let wv_err = sess
+            .list_webviews(None)
+            .await
+            .expect_err("DirectRunner iOS webviews requires USB device");
+        let wv_msg = wv_err.to_string();
+        assert!(wv_msg.contains("com.apple.webinspector"));
+        assert!(!wv_msg.contains("Android-only"));
+
+        assert_eq!(
+            adb_hits.load(Ordering::SeqCst),
+            0,
+            "iOS flutter and webviews must never touch ADB"
+        );
+
+        mock_adb.abort();
+        mock_vm.abort();
     }
 }
