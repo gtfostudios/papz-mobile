@@ -2,7 +2,7 @@
 //!
 //! Invariant: `stdout` is strictly reserved for MCP JSON-RPC frames; all diagnostics go to `stderr`.
 //! Supports modular `--caps` profiles (`core` = 20 tools by default, plus opt-in `device`,
-//! `flutter`, `webview`, `media`, `perf`, or `all` = 45 tools) and `--mode code` (2-tool batch profile).
+//! `flutter`, `webview`, `media`, `perf`, or `all` = 46 tools) and `--mode code` (2-tool batch profile).
 
 use crate::session::{
     inspect_ios_ddi_status, inspect_ios_device_info, parse_ios_runner_client, run_fleet_suites,
@@ -360,6 +360,7 @@ fn selector_schema() -> Value {
         "properties": {
             "text": { "type": "string" },
             "resource_id": { "type": "string" },
+            "test_tag": { "type": "string", "description": "Jetpack Compose Modifier.testTag(...) exposed via testTagsAsResourceId = true" },
             "role": { "type": "string" },
             "regex": { "type": "string", "description": "Optional regex pattern matched against label/content_desc/resource_id" },
             "checked": { "type": "boolean" },
@@ -1133,7 +1134,7 @@ fn perf_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_crashes",
-            "Collect recent secret-redacted application crashes, ANRs, and native tombstones from dropbox + crash logcat.",
+            "Collect recent secret-redacted application crashes, ANRs, native JNI tombstones, and Rust panics from dropbox + crash logcat (with crash_type, signal, faulting_lib, abort_message, and redacted frames).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1164,6 +1165,17 @@ fn perf_tool_defs() -> Vec<Value> {
                     "mobile_data": { "type": "boolean" },
                     "airplane_mode": { "type": "boolean" },
                     "force": { "type": "boolean", "default": false, "description": "Override Wireless ADB self-disconnect safety guard" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_apk_audit",
+            "Audit a local Android .apk, .aab, or standalone .so file offline for Android 15/16/17 16 KB page-size ELF PT_LOAD and uncompressed ZIP alignment compliance (no connected device required).",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Local path to an .apk, .aab, or .so artifact" }
                 }
             }),
         ),
@@ -1320,6 +1332,9 @@ async fn dispatch_tool(
         | "mobile_webview_forward"
         | "mobile_discover" => {
             return Box::pin(dispatch_ext_tool(name, args, serial, session)).await;
+        }
+        "mobile_apk_audit" => {
+            return Box::pin(dispatch_apk_audit(args)).await;
         }
         "mobile_perf_jank"
         | "mobile_perf_startup"
@@ -2526,6 +2541,22 @@ async fn dispatch_ext_tool(
     }
 }
 
+async fn dispatch_apk_audit(args: &Value) -> Result<Vec<Value>> {
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'path'"))?;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        bail!("mobile_apk_audit argument 'path' cannot be empty");
+    }
+    let path = PathBuf::from(trimmed);
+    let report = tokio::task::spawn_blocking(move || papz_mobile_adb::audit_artifact(&path))
+        .await
+        .map_err(|e| anyhow!("apk-audit task failed: {e}"))??;
+    Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
+}
+
 async fn dispatch_perf_tool(
     name: &str,
     args: &Value,
@@ -2579,7 +2610,7 @@ async fn dispatch_perf_tool(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            let crashes = sess.collect_crashes(serial, pkg, limit).await?;
+            let crashes = sess.collect_crashes_detailed(serial, pkg, limit).await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&crashes)?)])
         }
         "mobile_system_health" => {
@@ -3098,7 +3129,7 @@ mod tests {
         );
         assert_eq!(core_tools.len(), 20);
 
-        // `all` profile includes every group (20 core + 7 device + 2 flutter + 1 webview + 9 media + 6 perf = 45).
+        // `all` profile includes every group (20 core + 7 device + 2 flutter + 1 webview + 9 media + 7 perf = 46).
         let all_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
             &sess,
@@ -3111,7 +3142,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(all_tools.len(), 45);
+        assert_eq!(all_tools.len(), 46);
         let all_names: Vec<&str> = all_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -3146,6 +3177,7 @@ mod tests {
             "mobile_crashes",
             "mobile_system_health",
             "mobile_network",
+            "mobile_apk_audit",
         ] {
             assert!(
                 all_names.contains(&expected),
@@ -3265,17 +3297,135 @@ mod tests {
 
         let perf_combo = McpCapabilities::parse("core,perf").unwrap();
         assert!(perf_combo.core && perf_combo.perf && !perf_combo.device);
-        assert_eq!(tool_defs_for_caps(perf_combo).len(), 26);
+        assert_eq!(tool_defs_for_caps(perf_combo).len(), 27);
 
         let perf_only = McpCapabilities::parse("perf").unwrap();
         assert!(!perf_only.core && perf_only.perf);
-        assert_eq!(tool_defs_for_caps(perf_only).len(), 6);
+        let perf_tools = tool_defs_for_caps(perf_only);
+        assert_eq!(perf_tools.len(), 7);
+        assert!(perf_tools.iter().any(|t| t["name"] == "mobile_apk_audit"));
 
         let all = McpCapabilities::parse("all").unwrap();
         assert_eq!(all, McpCapabilities::all());
-        assert_eq!(tool_defs_for_caps(all).len(), 45);
+        assert_eq!(tool_defs_for_caps(all).len(), 46);
 
         assert!(McpCapabilities::parse("core,bogus").is_err());
+    }
+
+    #[test]
+    fn selector_schema_and_parser_support_compose_test_tag() {
+        let schema = selector_schema();
+        let prop = &schema["properties"]["test_tag"];
+        assert_eq!(prop["type"], "string");
+        assert!(prop["description"]
+            .as_str()
+            .unwrap()
+            .contains("Modifier.testTag"));
+
+        let parsed = parse_selector_arg(Some(&json!({
+            "test_tag": "login_submit",
+            "enabled": true
+        })))
+        .expect("parse selector with test_tag")
+        .expect("some selector");
+        assert_eq!(parsed.test_tag.as_deref(), Some("login_submit"));
+        assert_eq!(parsed.enabled, Some(true));
+    }
+
+    fn synth_elf64_aarch64(p_align: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; 64 + 56];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        // Single PT_LOAD program header at offset 64
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+        buf[68..72].copy_from_slice(&5u32.to_le_bytes()); // p_flags = PF_R | PF_X
+        buf[112..120].copy_from_slice(&p_align.to_le_bytes()); // p_align
+        buf
+    }
+
+    #[tokio::test]
+    async fn mcp_mobile_apk_audit_runs_offline_on_elf_artifacts() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "papz-mobile-mcp-apk-audit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let ok_so = tmp_dir.join("libok_16k.so");
+        let bad_so = tmp_dir.join("libbad_4k.so");
+        std::fs::write(&ok_so, synth_elf64_aarch64(16_384)).unwrap();
+        std::fs::write(&bad_so, synth_elf64_aarch64(4_096)).unwrap();
+
+        let sess = Arc::new(Mutex::new(
+            MobileSession::new(MobileConfig::default(), None).expect("session"),
+        ));
+
+        let ok_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_apk_audit",
+                "arguments": { "path": ok_so.display().to_string() }
+            }
+        });
+        let ok_reply = handle_raw_frame(
+            &ok_req.to_string(),
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::parse("perf").unwrap(),
+        )
+        .await
+        .expect("ok audit reply");
+        let ok_json: Value = serde_json::from_str(
+            ok_reply.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_json["compliant_16kb"], true);
+        assert_eq!(ok_json["checked_64bit_libs"], 1);
+        assert_eq!(ok_json["failed_libs"], 0);
+
+        let bad_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_apk_audit",
+                "arguments": { "path": bad_so.display().to_string() }
+            }
+        });
+        let bad_reply = handle_raw_frame(
+            &bad_req.to_string(),
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::parse("perf").unwrap(),
+        )
+        .await
+        .expect("bad audit reply");
+        let bad_json: Value = serde_json::from_str(
+            bad_reply.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_json["compliant_16kb"], false);
+        assert_eq!(bad_json["checked_64bit_libs"], 1);
+        assert_eq!(bad_json["failed_libs"], 1);
+        assert!(!bad_json["findings"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&ok_so);
+        let _ = std::fs::remove_file(&bad_so);
+        let _ = std::fs::remove_dir(&tmp_dir);
     }
 
     #[test]

@@ -12,8 +12,8 @@ use crate::session::{
     MobileSession, VoiceSpeakRequest,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use papz_mobile_adb::{AndroidDevice, AudioUsage};
-use papz_mobile_core::{CrashEntry, CropRegion, SwipeDirection, UiSnapshot, VideoStreamConfig};
+use papz_mobile_adb::{AndroidDevice, AudioUsage, DetailedCrashEntry};
+use papz_mobile_core::{CropRegion, SwipeDirection, UiSnapshot, VideoStreamConfig};
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_media::{
     mux_h264_mp4, write_papztrace, GopRingBuffer, GopSnapshot, PapzTraceBundle, Pmv1Packet,
@@ -264,7 +264,7 @@ pub struct SuiteReport {
     pub deadline_exceeded: bool,
     pub steps: Vec<StepOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recent_crashes: Vec<CrashEntry>,
+    pub recent_crashes: Vec<DetailedCrashEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -865,8 +865,8 @@ impl RunCtx {
 async fn collect_failure_crashes(
     sess: &mut MobileSession,
     package: Option<&str>,
-) -> Vec<CrashEntry> {
-    sess.collect_crashes(None, package, Some(5))
+) -> Vec<DetailedCrashEntry> {
+    sess.collect_crashes_detailed(None, package, Some(5))
         .await
         .unwrap_or_default()
 }
@@ -1483,11 +1483,18 @@ async fn execute_step_inner(
         }
         "assert_no_crashes" | "assert-no-crashes" => {
             let pkg = step.package.as_deref().or(suite_package);
-            let crashes = sess.collect_crashes(None, pkg, Some(10)).await?;
+            let crashes = sess.collect_crashes_detailed(None, pkg, Some(10)).await?;
             if !crashes.is_empty() {
                 let first = &crashes[0];
+                let mut detail = first.crash_type.clone();
+                if let Some(sig) = first.signal.as_deref() {
+                    detail.push_str(&format!(", {sig}"));
+                }
+                if let Some(lib) = first.faulting_lib.as_deref() {
+                    detail.push_str(&format!(", {lib}"));
+                }
                 bail!(
-                    "crash assertion failed: found {} recent crash(es), latest [{:?}] {} — {}",
+                    "crash assertion failed: found {} recent crash(es), latest [{:?} | {detail}] {} — {}",
                     crashes.len(),
                     first.kind,
                     first.package,
@@ -1686,7 +1693,7 @@ fn finish_report(
     t0: Instant,
     steps: Vec<StepOutcome>,
     deadline_exceeded: bool,
-    recent_crashes: Vec<CrashEntry>,
+    recent_crashes: Vec<DetailedCrashEntry>,
 ) -> SuiteReport {
     let passed = steps.iter().filter(|s| s.ok).count();
     let failed = steps.len().saturating_sub(passed);
@@ -2142,5 +2149,130 @@ image_path = "fixtures/qr.png"
         for st in &parsed.step {
             validate_step(st).expect("step valid");
         }
+    }
+
+    #[test]
+    fn compose_test_tag_deserializes_and_matches_in_suite_and_watchers() {
+        let toml_src = r#"
+[suite]
+name = "compose-test-tag-suite"
+package = "com.example.composeapp"
+
+[[watcher]]
+name = "dismiss-consent"
+action = "tap"
+selector = { test_tag = "consent_accept_btn" }
+
+[[step]]
+action = "wait_for"
+[step.selector]
+test_tag = "checkout_submit"
+
+[[step]]
+action = "tap"
+[step.selector]
+test_tag = "checkout_submit"
+[step.when.if_present]
+test_tag = "checkout_submit"
+[step.when.if_absent]
+test_tag = "error_banner"
+"#;
+        let parsed: TestSuiteFile = toml::from_str(toml_src).expect("parse compose test_tag suite");
+        assert_eq!(parsed.watcher.len(), 1);
+        assert_eq!(
+            parsed.watcher[0].selector.test_tag.as_deref(),
+            Some("consent_accept_btn")
+        );
+        assert_eq!(parsed.step.len(), 2);
+        assert_eq!(
+            parsed.step[0]
+                .selector
+                .as_ref()
+                .and_then(|s| s.test_tag.as_deref()),
+            Some("checkout_submit")
+        );
+        let when = parsed.step[1].when.as_ref().expect("when condition");
+        assert_eq!(
+            when.if_present
+                .as_ref()
+                .and_then(|s| s.test_tag.as_deref()),
+            Some("checkout_submit")
+        );
+        assert_eq!(
+            when.if_absent.as_ref().and_then(|s| s.test_tag.as_deref()),
+            Some("error_banner")
+        );
+
+        for st in &parsed.step {
+            validate_step(st).expect("step valid");
+        }
+
+        let snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.composeapp".to_string()),
+            display_id: None,
+            screen_width: 1080,
+            screen_height: 2400,
+            coord_unit: Some(papz_mobile_core::CoordUnit::PhysicalPx),
+            scale_factor: Some(2.625),
+            keyboard_visible: false,
+            blocking_dialog: None,
+            total_raw_nodes: 2,
+            nodes: vec![
+                UiNode {
+                    ref_id: "e1".to_string(),
+                    role: "button".to_string(),
+                    label: "Pay Now".to_string(),
+                    resource_id: "checkout_submit".to_string(),
+                    content_desc: String::new(),
+                    class_name: "android.view.View".to_string(),
+                    package: "com.example.composeapp".to_string(),
+                    bounds: Rect::new(80, 1800, 1000, 1940),
+                    clickable: true,
+                    editable: false,
+                    scrollable: false,
+                    checkable: false,
+                    checked: false,
+                    focused: false,
+                    selected: false,
+                    enabled: true,
+                    password: false,
+                    depth: 2,
+                },
+                UiNode {
+                    ref_id: "e2".to_string(),
+                    role: "button".to_string(),
+                    label: "Accept".to_string(),
+                    resource_id: "com.example.composeapp:id/consent_accept_btn".to_string(),
+                    content_desc: String::new(),
+                    class_name: "android.view.View".to_string(),
+                    package: "com.example.composeapp".to_string(),
+                    bounds: Rect::new(80, 1500, 1000, 1620),
+                    clickable: true,
+                    editable: false,
+                    scrollable: false,
+                    checkable: false,
+                    checked: false,
+                    focused: false,
+                    selected: false,
+                    enabled: true,
+                    password: false,
+                    depth: 2,
+                },
+            ],
+        };
+
+        let matched = find_by_selector(
+            &snap,
+            parsed.step[0].selector.as_ref().expect("step selector"),
+        )
+        .expect("should match Compose bare test_tag");
+        assert_eq!(matched.ref_id, "e1");
+
+        let watcher_match = find_by_selector(&snap, &parsed.watcher[0].selector)
+            .expect("should match package-qualified Compose test_tag");
+        assert_eq!(watcher_match.ref_id, "e2");
+
+        assert!(evaluate_when_condition(when, &snap).is_none());
     }
 }

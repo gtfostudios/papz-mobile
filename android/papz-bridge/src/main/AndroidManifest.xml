@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Minimal release-safe library manifest: zero permissions, zero exported components.
+     Debug-only BroadcastReceiver registration lives exclusively in src/debug/AndroidManifest.xml. -->
+<manifest />

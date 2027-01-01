@@ -6,14 +6,14 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use papz_mobile_adb::{
-    AdbClient, AndroidDevice, AudioCapturePreset, AudioUsage, DeviceNotification, HelperEvent,
-    NativeSttInfo, NativeTtsCatalog, VirtualDisplayInfo,
+    AdbClient, AndroidDevice, AudioCapturePreset, AudioUsage, DetailedCrashEntry,
+    DeviceNotification, HelperEvent, NativeSttInfo, NativeTtsCatalog, VirtualDisplayInfo,
 };
 use papz_mobile_core::{
     assign_broadcast, assign_shards_round_robin, atomic_write_file, default_fleet_lock_dir,
     default_lease_store_path, default_local_approver_key_path, ensure_confined_output_path,
     now_unix_secs, redact_secrets, scrub_untrusted_text, try_acquire_device_lock, CidrSet,
-    CoordScaleHint, CrashEntry, CropRegion, DeviceDetails, DeviceDriver, DeviceFleetLock,
+    CoordScaleHint, CropRegion, DeviceDetails, DeviceDriver, DeviceFleetLock,
     DeviceInfo, DeviceLease, DeviceState, FleetDeviceOutcome, FleetDeviceTarget, FleetRunReport,
     FleetShardAssignment, GfxStats, LeaseScope, LocalApproverKey, MemInfoMetrics, MobileConfig,
     MobileKey, Platform, PolicyGuard, RecordingState, Rect, SessionLeaseStore, StartupMetrics,
@@ -677,9 +677,10 @@ impl MobileSession {
         let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
         find_by_selector(&snap, selector).cloned().ok_or_else(|| {
             anyhow!(
-                "selector did not match any visible UI node (text={:?}, resource_id={:?}, role={:?}, index={})",
+                "selector did not match any visible UI node (text={:?}, resource_id={:?}, test_tag={:?}, role={:?}, index={})",
                 selector.text,
                 selector.resource_id,
+                selector.test_tag,
                 selector.role,
                 selector.index
             )
@@ -824,10 +825,11 @@ impl MobileSession {
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "timed out after {}ms ({attempts} polls) waiting for selector (text={:?}, resource_id={:?}, role={:?}, regex={:?})",
+                    "timed out after {}ms ({attempts} polls) waiting for selector (text={:?}, resource_id={:?}, test_tag={:?}, role={:?}, regex={:?})",
                     t0.elapsed().as_millis(),
                     selector.text,
                     selector.resource_id,
+                    selector.test_tag,
                     selector.role,
                     selector.regex
                 );
@@ -851,9 +853,10 @@ impl MobileSession {
                 node.ref_id, node.role, node.label
             )),
             (false, None) => bail!(
-                "assertion failed: selector (text={:?}, resource_id={:?}, role={:?}, regex={:?}) not found across {} UI nodes",
+                "assertion failed: selector (text={:?}, resource_id={:?}, test_tag={:?}, role={:?}, regex={:?}) not found across {} UI nodes",
                 selector.text,
                 selector.resource_id,
+                selector.test_tag,
                 selector.role,
                 selector.regex,
                 snap.nodes.len()
@@ -1234,9 +1237,10 @@ impl MobileSession {
 
             if attempt == limit {
                 bail!(
-                    "scroll_to did not find matching UI node after {limit} scrolls (text={:?}, resource_id={:?}, role={:?})",
+                    "scroll_to did not find matching UI node after {limit} scrolls (text={:?}, resource_id={:?}, test_tag={:?}, role={:?})",
                     selector.text,
                     selector.resource_id,
+                    selector.test_tag,
                     selector.role
                 );
             }
@@ -1683,13 +1687,13 @@ impl MobileSession {
         bail!("no package specified and unable to determine foreground app package")
     }
 
-    /// Collects recent redacted application crashes, ANRs, and native tombstones.
-    pub async fn collect_crashes(
+    /// Collects recent redacted application crashes, ANRs, native JNI tombstones, and Rust panics.
+    pub async fn collect_crashes_detailed(
         &mut self,
         serial_override: Option<&str>,
         package: Option<&str>,
         limit: Option<usize>,
-    ) -> Result<Vec<CrashEntry>> {
+    ) -> Result<Vec<DetailedCrashEntry>> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_read_policy("collect_crashes", &dev).await?;
         if let Some(pkg) = package {
@@ -1697,7 +1701,7 @@ impl MobileSession {
                 .check_scoped_action("collect_crashes", LeaseScope::ReadOnly, Some(pkg))
                 .map_err(|e| anyhow!("{e}"))?;
         }
-        Ok(dev.collect_crashes(package, limit).await?)
+        Ok(dev.collect_crashes_detailed(package, limit).await?)
     }
 
     /// Resets `dumpsys gfxinfo` frame statistics for `package` (or active foreground app).
@@ -2352,7 +2356,7 @@ impl MobileSession {
                 .as_ref()
                 .and_then(|s| s.package.clone());
             let crashes = self
-                .collect_crashes(None, fg_pkg.as_deref(), Some(5))
+                .collect_crashes_detailed(None, fg_pkg.as_deref(), Some(5))
                 .await
                 .unwrap_or_default();
             let crashes_json = if crashes.is_empty() {

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Merged into debug variants only; never included in release or Play builds.
+         PapzBridgeReceiver also enforces ApplicationInfo.FLAG_DEBUGGABLE at runtime. -->
+    <application>
+        <receiver
+            android:name="com.gtfostudios.papz.bridge.PapzBridgeReceiver"
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="com.gtfostudios.papz.BRIDGE_CMD" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

@@ -1,11 +1,11 @@
 //! Mobile UI & accessibility auditor (Material Design 48dp touch targets, unlabeled controls,
-//! clipped/off-screen bounds, overlapping interactive hit areas, and optional WCAG 2.1 pixel
-//! contrast auditing backed by `piccy::diff::wcag_*`).
+//! clipped/off-screen bounds, overlapping interactive hit areas, Jetpack Compose semantics
+//! checks, and optional WCAG 2.1 pixel contrast auditing backed by `piccy::diff::wcag_*`).
 
 use std::collections::HashMap;
 
 use image::RgbaImage;
-use papz_mobile_core::{Rect, UiNode, UiSnapshot};
+use papz_mobile_core::{Platform, Rect, UiNode, UiSnapshot};
 pub use piccy::diff::{
     wcag_contrast_ratio, wcag_passes_aa, wcag_passes_aaa, wcag_relative_luminance,
 };
@@ -224,7 +224,10 @@ pub fn audit_mobile_ui_with_screenshot(
         }
     }
 
-    // 3. Optional WCAG 2.1 contrast audit against decoded PNG/WebP screenshot pixels.
+    // 3. Jetpack Compose semantics & accessibility checks.
+    run_compose_audit(snapshot, &interactive, &mut findings);
+
+    // 4. Optional WCAG 2.1 contrast audit against decoded PNG/WebP screenshot pixels.
     let mut wcag_checks = Vec::new();
     if include_wcag {
         if let Some(bytes) = screenshot_bytes {
@@ -256,6 +259,163 @@ pub fn audit_mobile_ui_with_screenshot(
         warnings,
         findings,
         wcag_checks,
+    }
+}
+
+fn is_explicit_compose_class(class_name: &str) -> bool {
+    class_name.contains("androidx.compose.") || class_name.contains("ComposeView")
+}
+
+/// Detects whether `snapshot` represents a Jetpack Compose hierarchy.
+///
+/// Checks both explicit Compose classes (`androidx.compose.*` / `ComposeView`) and pruned
+/// Android Compose semantics trees where `parse_android_ui_xml` stripped unlabeled `ComposeView`
+/// wrappers, leaving interactive `android.view.View` semantics nodes.
+fn is_compose_hierarchy(snapshot: &UiSnapshot) -> bool {
+    if snapshot
+        .nodes
+        .iter()
+        .any(|n| is_explicit_compose_class(&n.class_name))
+    {
+        return true;
+    }
+
+    if snapshot.platform != Platform::Android {
+        return false;
+    }
+
+    let has_classic_widget_containers = snapshot.nodes.iter().any(|n| {
+        matches!(
+            n.class_name.as_str(),
+            "android.widget.LinearLayout"
+                | "android.widget.RelativeLayout"
+                | "android.widget.FrameLayout"
+                | "androidx.constraintlayout.widget.ConstraintLayout"
+                | "androidx.recyclerview.widget.RecyclerView"
+        )
+    });
+    let compose_view_interactive = snapshot
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.package != "com.android.systemui"
+                && n.class_name == "android.view.View"
+                && (n.clickable || n.checkable || n.scrollable)
+        })
+        .count();
+
+    compose_view_interactive >= 2
+        || (compose_view_interactive >= 1 && !has_classic_widget_containers)
+}
+
+fn bounds_overlap(a: &Rect, b: &Rect) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let x_overlap = a.right.min(b.right) - a.left.max(b.left);
+    let y_overlap = a.bottom.min(b.bottom) - a.top.max(b.top);
+    x_overlap > 0 && y_overlap > 0
+}
+
+fn run_compose_audit(
+    snapshot: &UiSnapshot,
+    interactive: &[&UiNode],
+    findings: &mut Vec<AuditFinding>,
+) {
+    if !is_compose_hierarchy(snapshot) {
+        return;
+    }
+
+    // 1. compose_missing_test_tags: >=3 interactive (clickable/editable) nodes with zero resource_id.
+    let compose_interactive: Vec<&UiNode> = interactive
+        .iter()
+        .copied()
+        .filter(|n| (n.clickable || n.editable) && n.package != "com.android.systemui")
+        .collect();
+    if compose_interactive.len() >= 3
+        && compose_interactive
+            .iter()
+            .all(|n| n.resource_id.trim().is_empty())
+    {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Warn,
+            rule: "compose_missing_test_tags".to_string(),
+            ref_id: "screen".to_string(),
+            detail: format!(
+                "Compose screen has {} interactive nodes and none expose resource_id/testTag; add Modifier.semantics {{ testTagsAsResourceId = true }} on the root container and Modifier.testTag(...) on controls for deterministic AI QA",
+                compose_interactive.len()
+            ),
+        });
+    }
+
+    // 2. compose_unmerged_touch_target: clickable Compose container with overlapping immediate
+    //    clickable children (unmerged icon+label causing duplicate TalkBack focus stops).
+    for (idx, parent) in snapshot.nodes.iter().enumerate() {
+        if !parent.enabled
+            || !parent.clickable
+            || parent.scrollable
+            || parent.editable
+            || parent.bounds.is_empty()
+            || parent.package == "com.android.systemui"
+        {
+            continue;
+        }
+
+        let mut overlapping_children: Vec<&str> = Vec::new();
+        let mut skip_below_depth: Option<u16> = None;
+        for child in snapshot.nodes.iter().skip(idx + 1) {
+            if child.depth <= parent.depth {
+                break;
+            }
+            if let Some(d) = skip_below_depth {
+                if child.depth > d {
+                    continue;
+                }
+                skip_below_depth = None;
+            }
+            if child.enabled && child.clickable && !child.scrollable && !child.bounds.is_empty() {
+                if bounds_overlap(&parent.bounds, &child.bounds) {
+                    overlapping_children.push(child.ref_id.as_str());
+                }
+                skip_below_depth = Some(child.depth);
+            }
+        }
+
+        if !overlapping_children.is_empty() {
+            findings.push(AuditFinding {
+                severity: AuditSeverity::Warn,
+                rule: "compose_unmerged_touch_target".to_string(),
+                ref_id: parent.ref_id.clone(),
+                detail: format!(
+                    "clickable Compose container {} (id={:?}) has {} overlapping immediate clickable child(ren) [{}]; merge icon+label into a single touch target with Modifier.semantics(mergeDescendants = true) and remove redundant child clickable modifiers to avoid duplicate TalkBack focus stops",
+                    parent.ref_id,
+                    parent.resource_id,
+                    overlapping_children.len(),
+                    overlapping_children.join(", ")
+                ),
+            });
+        }
+    }
+
+    // 3. compose_missing_content_desc: clickable Compose nodes with empty text and content_desc.
+    for node in interactive {
+        if node.clickable
+            && !node.scrollable
+            && !node.editable
+            && node.package != "com.android.systemui"
+            && node.label.is_empty()
+            && node.content_desc.is_empty()
+        {
+            findings.push(AuditFinding {
+                severity: AuditSeverity::Warn,
+                rule: "compose_missing_content_desc".to_string(),
+                ref_id: node.ref_id.clone(),
+                detail: format!(
+                    "clickable Compose {} (id={:?}) has empty text and contentDescription; provide contentDescription on Icon(...) or Modifier.semantics {{ contentDescription = \"...\" }}",
+                    node.role, node.resource_id
+                ),
+            });
+        }
     }
 }
 
@@ -742,5 +902,157 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.ref_id == "e2" && f.severity == AuditSeverity::Error));
+    }
+
+    fn parse_fixture(xml: &str, include_all: bool) -> UiSnapshot {
+        let policy = papz_mobile_core::PolicyGuard::new(
+            &papz_mobile_core::PolicyConfig::default(),
+            &papz_mobile_core::NetworkConfig::default(),
+        )
+        .unwrap();
+        crate::xml::parse_android_ui_xml(
+            xml,
+            &policy,
+            crate::xml::ParseUiOptions {
+                screen_width: 1080,
+                screen_height: 2400,
+                include_all,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compose_audit_flags_missing_test_tags_unmerged_targets_and_missing_content_desc() {
+        // Realistic Compose XML with ComposeView wrapper, >=3 interactive nodes without any
+        // resource-id/testTag, an unmerged clickable Row with clickable Icon+Text children,
+        // an identical-bounds nested clickable container, and an unlabeled IconButton.
+        let compose_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout" package="com.example.composeapp" bounds="[0,0][1080,2400]">
+    <node class="androidx.compose.ui.platform.ComposeView" package="com.example.composeapp" bounds="[0,0][1080,2400]">
+      <node class="android.view.View" package="com.example.composeapp" bounds="[0,0][1080,2400]">
+        <node class="android.view.View" package="com.example.composeapp" clickable="true" text="" content-desc="" resource-id="" bounds="[48,200][1032,360]">
+          <node class="android.view.View" package="com.example.composeapp" clickable="true" text="" content-desc="Settings icon" resource-id="" bounds="[64,220][196,340]" />
+          <node class="android.widget.TextView" package="com.example.composeapp" clickable="true" text="Settings" content-desc="" resource-id="" bounds="[220,230][560,330]" />
+        </node>
+        <node class="android.view.View" package="com.example.composeapp" clickable="true" text="" content-desc="" resource-id="" bounds="[48,400][1032,560]">
+          <node class="android.view.View" package="com.example.composeapp" clickable="true" text="Continue" content-desc="" resource-id="" bounds="[48,400][1032,560]" />
+        </node>
+        <node class="android.view.View" package="com.example.composeapp" clickable="true" text="" content-desc="" resource-id="" bounds="[900,80][1044,224]" />
+      </node>
+    </node>
+  </node>
+</hierarchy>"#;
+
+        // Works both with default pruning (ComposeView stripped -> detected via Compose semantics)
+        // and with include_all=true (ComposeView explicitly retained).
+        for include_all in [false, true] {
+            let snap = parse_fixture(compose_xml, include_all);
+            let report = audit_mobile_ui(&snap, 420);
+
+            let missing_tags: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "compose_missing_test_tags")
+                .collect();
+            assert_eq!(missing_tags.len(), 1, "include_all={include_all}");
+            assert_eq!(missing_tags[0].severity, AuditSeverity::Warn);
+            assert!(missing_tags[0].detail.contains("testTagsAsResourceId = true"));
+            assert!(missing_tags[0].detail.contains("Modifier.testTag"));
+
+            let unmerged: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "compose_unmerged_touch_target")
+                .collect();
+            assert_eq!(unmerged.len(), 2, "include_all={include_all}");
+            assert!(unmerged
+                .iter()
+                .all(|f| f.severity == AuditSeverity::Warn));
+
+            let missing_desc: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "compose_missing_content_desc")
+                .collect();
+            assert_eq!(missing_desc.len(), 1, "include_all={include_all}");
+            assert_eq!(missing_desc[0].severity, AuditSeverity::Warn);
+            assert!(missing_desc[0].detail.contains("contentDescription"));
+        }
+    }
+
+    #[test]
+    fn compose_audit_clean_screen_and_classic_views_produce_no_compose_findings() {
+        // Negative 1: Well-authored Compose screen with testTags, merged touch target, and
+        // labeled IconButton + TextField with trailing clickable clear icon.
+        let clean_compose_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="androidx.compose.ui.platform.ComposeView" package="com.example.composeapp" resource-id="compose_root" bounds="[0,0][1080,2400]">
+    <node class="android.view.View" package="com.example.composeapp" clickable="true" resource-id="row_settings" bounds="[48,200][1032,360]">
+      <node class="android.view.View" package="com.example.composeapp" clickable="false" content-desc="Settings icon" bounds="[64,220][196,340]" />
+      <node class="android.widget.TextView" package="com.example.composeapp" clickable="false" text="Settings" bounds="[220,230][560,330]" />
+    </node>
+    <node class="android.view.View" package="com.example.composeapp" clickable="true" content-desc="Close" resource-id="btn_close" bounds="[900,80][1044,224]" />
+    <node class="android.widget.EditText" package="com.example.composeapp" clickable="true" text="Email" resource-id="input_email" bounds="[48,400][1032,560]">
+      <node class="android.view.View" package="com.example.composeapp" clickable="true" content-desc="Clear email" resource-id="btn_clear" bounds="[900,420][1020,540]" />
+    </node>
+  </node>
+</hierarchy>"#;
+        let clean_snap = parse_fixture(clean_compose_xml, false);
+        let clean_report = audit_mobile_ui(&clean_snap, 420);
+        assert!(
+            !clean_report
+                .findings
+                .iter()
+                .any(|f| f.rule.starts_with("compose_")),
+            "expected no compose_* findings on clean Compose screen, got: {:?}",
+            clean_report.findings
+        );
+
+        // Negative 2: Compose screen with fewer than 3 interactive nodes does NOT trigger
+        // compose_missing_test_tags.
+        let small_compose_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="androidx.compose.ui.platform.ComposeView" package="com.example.composeapp" bounds="[0,0][1080,2400]">
+    <node class="android.view.View" package="com.example.composeapp" clickable="true" text="OK" bounds="[48,200][480,360]" />
+    <node class="android.view.View" package="com.example.composeapp" clickable="true" text="Cancel" bounds="[520,200][1032,360]" />
+  </node>
+</hierarchy>"#;
+        let small_snap = parse_fixture(small_compose_xml, false);
+        let small_report = audit_mobile_ui(&small_snap, 420);
+        assert!(
+            !small_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "compose_missing_test_tags"),
+            "expected <3 interactive nodes not to trigger compose_missing_test_tags"
+        );
+
+        // Negative 3: Classic Android View hierarchy (LinearLayout + Button/ImageButton) with no
+        // resource-ids and an unlabeled ImageButton does NOT trigger Compose-specific rules.
+        let classic_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node class="android.widget.LinearLayout" package="com.example.legacy" bounds="[0,0][1080,2400]">
+    <node class="android.widget.Button" package="com.example.legacy" clickable="true" text="Login" bounds="[48,200][1032,360]" />
+    <node class="android.widget.Button" package="com.example.legacy" clickable="true" text="Sign Up" bounds="[48,400][1032,560]" />
+    <node class="android.widget.ImageButton" package="com.example.legacy" clickable="true" text="" content-desc="" bounds="[900,80][1044,224]" />
+  </node>
+</hierarchy>"#;
+        let classic_snap = parse_fixture(classic_xml, false);
+        let classic_report = audit_mobile_ui(&classic_snap, 420);
+        assert!(
+            !classic_report
+                .findings
+                .iter()
+                .any(|f| f.rule.starts_with("compose_")),
+            "expected no compose_* findings on classic Android View screen, got: {:?}",
+            classic_report.findings
+        );
+        // Generic unlabeled check still catches the unlabeled classic ImageButton.
+        assert!(classic_report
+            .findings
+            .iter()
+            .any(|f| f.rule == "missing-a11y-label"));
     }
 }

@@ -14,13 +14,80 @@ use papz_mobile_core::{
     CrashEntry, CrashKind, GfxStats, LaunchState, MemInfoMetrics, StartupMetrics, SystemHealth,
     TelemetrySummary, ThermalStatus, Transport,
 };
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Default maximum number of crash/ANR entries returned by `collect_crashes`.
 pub const DEFAULT_CRASH_LIMIT: usize = 10;
+/// Maximum number of native, Rust, or Java stack frames retained on [`DetailedCrashEntry`].
+pub const MAX_CRASH_FRAMES: usize = 12;
 const MAX_CRASH_LIMIT: usize = 200;
 const MAX_STACK_EXCERPT_LINES: usize = 20;
 const MAX_STACK_EXCERPT_CHARS: usize = 1600;
 const DEFAULT_FRAME_BUDGET_MS: f64 = 16.666_667;
+
+fn default_crash_type() -> String {
+    "java".to_string()
+}
+
+/// Structured application crash, ANR, native JNI tombstone, or Rust panic entry (secrets redacted).
+///
+/// Backward-compatible JSON superset of [`CrashEntry`]: all enriched fields carry
+/// `#[serde(default)]` and `skip_serializing_if` so legacy callers deserialize seamlessly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailedCrashEntry {
+    pub kind: CrashKind,
+    #[serde(default = "default_crash_type")]
+    pub crash_type: String,
+    pub timestamp: String,
+    pub package: String,
+    pub summary: String,
+    pub stack_excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faulting_lib: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<String>,
+}
+
+impl DetailedCrashEntry {
+    /// Converts this enriched record into the compact [`CrashEntry`] wire type.
+    #[must_use]
+    pub fn to_crash_entry(&self) -> CrashEntry {
+        CrashEntry {
+            kind: self.kind,
+            timestamp: self.timestamp.clone(),
+            package: self.package.clone(),
+            summary: self.summary.clone(),
+            stack_excerpt: self.stack_excerpt.clone(),
+        }
+    }
+}
+
+impl From<DetailedCrashEntry> for CrashEntry {
+    fn from(entry: DetailedCrashEntry) -> Self {
+        Self {
+            kind: entry.kind,
+            timestamp: entry.timestamp,
+            package: entry.package,
+            summary: entry.summary,
+            stack_excerpt: entry.stack_excerpt,
+        }
+    }
+}
 
 fn sanitize_telemetry_text(input: &str) -> String {
     redact_secrets(&scrub_untrusted_text(input))
@@ -87,9 +154,85 @@ pub async fn collect_crashes(
     ))
 }
 
+/// Collects recent app crashes, ANRs, native JNI tombstones, and Rust panics with rich metadata.
+///
+/// Queries dropbox, the crash logcat ring buffer, and recent main logcat (for Rust panics emitted
+/// to `RustStdoutStderr` / `stderr`). All returned text fields and frames are secret-redacted.
+pub async fn collect_crashes_detailed(
+    device: &AndroidDevice,
+    package: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<DetailedCrashEntry>, AdbError> {
+    if let Some(pkg) = package {
+        validate_android_ident(pkg)?;
+    }
+    let cap = limit.unwrap_or(DEFAULT_CRASH_LIMIT).min(MAX_CRASH_LIMIT);
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+
+    // 1. Query dropbox for persisted crash/ANR/native tombstones.
+    let dropbox_res = match device
+        .exec_text("dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash")
+        .await
+    {
+        Ok(raw) => Ok(raw),
+        Err(err) if is_transport_error(&err) => return Err(err),
+        Err(err) => Err(err),
+    };
+
+    // 2. Query ring-buffer crash logcat + recent main logcat (captures Rust `panicked at` lines).
+    let crash_logcat_res = match device.exec_text("logcat -b crash -d -t 120").await {
+        Ok(raw) => Ok(raw),
+        Err(err) if is_transport_error(&err) => return Err(err),
+        Err(err) => Err(err),
+    };
+    let main_logcat_res = match device.exec_text("logcat -b main -d -t 120").await {
+        Ok(raw) => Ok(raw),
+        Err(err) if is_transport_error(&err) => return Err(err),
+        Err(err) => Err(err),
+    };
+
+    if let (Err(err), Err(_), Err(_)) = (&dropbox_res, &crash_logcat_res, &main_logcat_res) {
+        return Err(AdbError::ProtocolFail(err.to_string()));
+    }
+
+    let dropbox_entries = dropbox_res
+        .as_deref()
+        .map(parse_dropbox_crashes_detailed)
+        .unwrap_or_default();
+
+    let mut combined_logcat = String::new();
+    if let Ok(raw) = crash_logcat_res {
+        combined_logcat.push_str(&raw);
+        combined_logcat.push('\n');
+    }
+    if let Ok(raw) = main_logcat_res {
+        combined_logcat.push_str(&raw);
+    }
+    let logcat_entries = parse_logcat_crashes_detailed(&combined_logcat);
+
+    Ok(merge_and_filter_crashes_detailed(
+        dropbox_entries,
+        logcat_entries,
+        package,
+        cap,
+    ))
+}
+
 /// Parses `dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash` output.
 #[must_use]
 pub fn parse_dropbox_crashes(raw: &str) -> Vec<CrashEntry> {
+    parse_dropbox_crashes_detailed(raw)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+/// Parses `dumpsys dropbox --print ...` into enriched [`DetailedCrashEntry`] records with
+/// structured native tombstone, JNI, and Rust panic metadata.
+#[must_use]
+pub fn parse_dropbox_crashes_detailed(raw: &str) -> Vec<DetailedCrashEntry> {
     let mut entries = Vec::new();
     let mut current: Option<(CrashKind, String, Vec<&str>)> = None;
 
@@ -148,15 +291,27 @@ fn parse_dropbox_header(line: &str) -> Option<(CrashKind, String)> {
     Some((kind, format!("{date} {time}")))
 }
 
-fn finalize_dropbox_entry(kind: CrashKind, timestamp: String, body: &[&str]) -> Option<CrashEntry> {
-    // 1. Extract metadata headers (Package, Process, Subject) before stack body.
+fn finalize_dropbox_entry(
+    kind: CrashKind,
+    timestamp: String,
+    body: &[&str],
+) -> Option<DetailedCrashEntry> {
+    // 1. Extract metadata headers (Package, Process, Subject, Tombstone fields) before stack body.
     let mut package = String::new();
     let mut process = String::new();
     let mut subject = String::new();
-    let mut native_signal = String::new();
-    let mut abort_msg = String::new();
+    let mut native_signal_line = String::new();
+    let mut abort_msg_line = String::new();
     let mut first_exception = String::new();
     let mut body_start_idx: Option<usize> = None;
+
+    let mut signal: Option<String> = None;
+    let mut abort_message: Option<String> = None;
+    let mut abi: Option<String> = None;
+    let mut build_fingerprint: Option<String> = None;
+    let mut pid: Option<u32> = None;
+    let mut tid: Option<u32> = None;
+    let mut thread_name: Option<String> = None;
 
     for (idx, &raw_line) in body.iter().enumerate() {
         let trimmed = raw_line.trim();
@@ -176,27 +331,75 @@ fn finalize_dropbox_entry(kind: CrashKind, timestamp: String, body: &[&str]) -> 
             }
             continue;
         }
+        if let Some(rest) = trimmed.strip_prefix("PID:") {
+            if pid.is_none() {
+                pid = rest.trim().parse::<u32>().ok();
+            }
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("Subject:") {
             if subject.is_empty() {
                 subject = rest.trim().to_string();
             }
             continue;
         }
-        if package.is_empty() {
-            if let Some(pkg) = extract_tombstone_package(trimmed) {
-                package = pkg;
-            } else if let Some(rest) = trimmed.strip_prefix("Cmd line:") {
+        if let Some(rest) = trimmed.strip_prefix("Build fingerprint:") {
+            if build_fingerprint.is_none() {
+                let val = extract_quoted_value(rest);
+                if !val.is_empty() {
+                    build_fingerprint = Some(val);
+                }
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("ABI:") {
+            if abi.is_none() {
+                let val = extract_quoted_value(rest);
+                if !val.is_empty() {
+                    abi = Some(val);
+                }
+            }
+        }
+        if let Some(meta) = extract_tombstone_pid_line(trimmed) {
+            if pid.is_none() {
+                pid = meta.pid;
+            }
+            if tid.is_none() {
+                tid = meta.tid;
+            }
+            if thread_name.is_none() {
+                thread_name = meta.thread_name;
+            }
+            if package.is_empty() {
+                if let Some(pkg) = meta.package {
+                    package = pkg;
+                }
+            }
+        } else if package.is_empty() {
+            if let Some(rest) = trimmed.strip_prefix("Cmd line:") {
                 let candidate = rest.trim();
                 if !candidate.is_empty() {
                     package = normalize_process_to_package(candidate);
                 }
             }
         }
-        if native_signal.is_empty() && trimmed.starts_with("signal ") {
-            native_signal = trimmed.to_string();
+        if native_signal_line.is_empty() && trimmed.starts_with("signal ") {
+            native_signal_line = trimmed.to_string();
         }
-        if abort_msg.is_empty() && trimmed.starts_with("Abort message:") {
-            abort_msg = trimmed.to_string();
+        if signal.is_none() {
+            if let Some(sig) = extract_signal_name(trimmed) {
+                signal = Some(sig);
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("Abort message:") {
+            if abort_msg_line.is_empty() {
+                abort_msg_line = trimmed.to_string();
+            }
+            if abort_message.is_none() {
+                let val = extract_quoted_value(rest);
+                if !val.is_empty() {
+                    abort_message = Some(val);
+                }
+            }
         }
 
         if body_start_idx.is_none() && is_crash_body_start(kind, trimmed) {
@@ -227,12 +430,12 @@ fn finalize_dropbox_entry(kind: CrashKind, timestamp: String, body: &[&str]) -> 
             }
         }
         CrashKind::NativeCrash => {
-            if !native_signal.is_empty() && !abort_msg.is_empty() {
-                format!("{native_signal}; {abort_msg}")
-            } else if !native_signal.is_empty() {
-                native_signal
-            } else if !abort_msg.is_empty() {
-                abort_msg
+            if !native_signal_line.is_empty() && !abort_msg_line.is_empty() {
+                format!("{native_signal_line}; {abort_msg_line}")
+            } else if !native_signal_line.is_empty() {
+                native_signal_line
+            } else if !abort_msg_line.is_empty() {
+                abort_msg_line
             } else {
                 first_non_header_line(body).unwrap_or_else(|| "Native crash".into())
             }
@@ -246,38 +449,95 @@ fn finalize_dropbox_entry(kind: CrashKind, timestamp: String, body: &[&str]) -> 
         }
     };
 
-    // 3. Build bounded stack excerpt from the most informative trace lines.
+    // 3. Extract bounded stack excerpt, structured frames (<=12), faulting_lib, and crash_type.
     let excerpt = build_stack_excerpt(body, body_start_idx);
-
     if package == "unknown" && summary.is_empty() && excerpt.is_empty() {
         return None;
     }
 
-    Some(CrashEntry {
+    let raw_frames = extract_frames_for_kind(kind, body);
+    let (faulting_lib, has_app_or_jni_lib) = select_faulting_lib(body);
+    let is_rust_panic = body.iter().any(|l| is_rust_panic_text(l));
+    let crash_type = classify_crash_type(kind, is_rust_panic, has_app_or_jni_lib, body);
+
+    Some(redact_detailed_crash_entry(DetailedCrashEntry {
         kind,
-        timestamp: sanitize_telemetry_text(&timestamp),
-        package: sanitize_telemetry_text(&package),
-        summary: sanitize_telemetry_text(&summary),
-        stack_excerpt: sanitize_telemetry_text(&excerpt),
-    })
+        crash_type,
+        timestamp,
+        package,
+        summary,
+        stack_excerpt: excerpt,
+        signal,
+        abort_message,
+        faulting_lib,
+        abi,
+        build_fingerprint,
+        pid,
+        tid,
+        thread_name,
+        frames: raw_frames,
+    }))
 }
 
-/// Parses `logcat -b crash -d -t 80` output into Java and native `CrashEntry` records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogcatBlockKind {
+    Java,
+    NativeTombstone,
+    NativeFatalSignal,
+    NativeJniFatal,
+    RustPanic,
+}
+
+impl LogcatBlockKind {
+    fn crash_kind(self) -> CrashKind {
+        match self {
+            Self::Java => CrashKind::Crash,
+            Self::NativeTombstone
+            | Self::NativeFatalSignal
+            | Self::NativeJniFatal
+            | Self::RustPanic => CrashKind::NativeCrash,
+        }
+    }
+}
+
+struct ParsedLogcatLine<'a> {
+    timestamp: &'a str,
+    pid: Option<u32>,
+    tid: Option<u32>,
+    tag: &'a str,
+    msg: &'a str,
+}
+
+struct ActiveLogcatBlock {
+    block_kind: LogcatBlockKind,
+    timestamp: String,
+    pid: Option<u32>,
+    tid: Option<u32>,
+    tag: String,
+    lines: Vec<String>,
+}
+
+/// Parses `logcat -b crash -d -t 80` (or `main` + `crash`) output into Java, native JNI, and
+/// Rust panic `CrashEntry` records.
 #[must_use]
 pub fn parse_logcat_crashes(raw: &str) -> Vec<CrashEntry> {
-    let mut entries = Vec::new();
-    let mut cur_kind: Option<CrashKind> = None;
-    let mut cur_ts = String::new();
-    let mut cur_lines: Vec<String> = Vec::new();
+    parse_logcat_crashes_detailed(raw)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
 
-    let flush = |entries: &mut Vec<CrashEntry>,
-                 cur_kind: &mut Option<CrashKind>,
-                 cur_ts: &mut String,
-                 cur_lines: &mut Vec<String>| {
-        if let Some(kind) = cur_kind.take() {
-            let ts = std::mem::take(cur_ts);
-            let lines = std::mem::take(cur_lines);
-            if let Some(entry) = finalize_logcat_entry(kind, ts, &lines) {
+/// Parses `logcat` output into enriched [`DetailedCrashEntry`] records supporting Java/Kotlin
+/// exceptions, Android `DEBUG` tombstones, `libc` fatal signals, ART JNI errors, and Rust panics.
+#[must_use]
+pub fn parse_logcat_crashes_detailed(raw: &str) -> Vec<DetailedCrashEntry> {
+    let mut entries = Vec::new();
+    let mut active: Option<ActiveLogcatBlock> = None;
+    let mut pid_to_package: HashMap<u32, String> = HashMap::new();
+
+    let flush = |entries: &mut Vec<DetailedCrashEntry>, active: &mut Option<ActiveLogcatBlock>| {
+        if let Some(block) = active.take() {
+            if let Some(entry) = finalize_logcat_entry(block) {
                 entries.push(entry);
             }
         }
@@ -288,110 +548,312 @@ pub fn parse_logcat_crashes(raw: &str) -> Vec<CrashEntry> {
         if trimmed.is_empty() || trimmed.starts_with("---------") {
             continue;
         }
-        let (ts, tag, msg) = parse_logcat_threadtime_line(trimmed);
+        let parsed = parse_logcat_threadtime_line(trimmed);
 
-        let is_java_start = msg.starts_with("FATAL EXCEPTION:");
-        let is_native_banner = msg.starts_with("*** *** *** ***");
-        let is_fatal_signal = tag == "libc" && msg.starts_with("Fatal signal ");
+        // Track PID -> package hints anywhere in the logcat stream so Rust panics (which often
+        // lack a `Process:` line) can resolve their owning package when logged alongside
+        // ActivityManager / AndroidRuntime / DEBUG lines.
+        record_pid_package_hint(&parsed, &mut pid_to_package);
 
-        if is_java_start {
-            flush(&mut entries, &mut cur_kind, &mut cur_ts, &mut cur_lines);
-            cur_kind = Some(CrashKind::Crash);
-            cur_ts = ts.to_string();
-            cur_lines.push(msg.to_string());
-            continue;
-        }
-        if is_native_banner {
-            flush(&mut entries, &mut cur_kind, &mut cur_ts, &mut cur_lines);
-            cur_kind = Some(CrashKind::NativeCrash);
-            cur_ts = ts.to_string();
-            cur_lines.push(msg.to_string());
-            continue;
-        }
-        if is_fatal_signal {
-            flush(&mut entries, &mut cur_kind, &mut cur_ts, &mut cur_lines);
-            cur_kind = Some(CrashKind::NativeCrash);
-            cur_ts = ts.to_string();
-            cur_lines.push(msg.to_string());
+        let start_kind = detect_logcat_block_start(&parsed, active.as_ref());
+        if let Some(block_kind) = start_kind {
+            flush(&mut entries, &mut active);
+            active = Some(ActiveLogcatBlock {
+                block_kind,
+                timestamp: parsed.timestamp.to_string(),
+                pid: parsed.pid,
+                tid: parsed.tid,
+                tag: parsed.tag.to_string(),
+                lines: vec![parsed.msg.to_string()],
+            });
             continue;
         }
 
-        if let Some(kind) = cur_kind {
-            let belongs = match kind {
-                CrashKind::Crash => tag == "AndroidRuntime" || tag.is_empty(),
-                CrashKind::NativeCrash => {
-                    tag == "DEBUG" || tag == "libc" || tag == "tombstoned" || tag.is_empty()
-                }
-                CrashKind::Anr => true,
-            };
-            if belongs {
-                cur_lines.push(msg.to_string());
+        if let Some(ref mut block) = active {
+            if line_belongs_to_logcat_block(block, &parsed) {
+                block.lines.push(parsed.msg.to_string());
             } else {
-                flush(&mut entries, &mut cur_kind, &mut cur_ts, &mut cur_lines);
+                flush(&mut entries, &mut active);
             }
         }
     }
 
-    flush(&mut entries, &mut cur_kind, &mut cur_ts, &mut cur_lines);
+    flush(&mut entries, &mut active);
+
+    // Backfill `package` on entries whose PID was mapped elsewhere in the same logcat window.
+    for entry in &mut entries {
+        if entry.package == "unknown" {
+            if let Some(p) = entry.pid {
+                if let Some(pkg) = pid_to_package.get(&p) {
+                    entry.package = sanitize_telemetry_text(pkg);
+                }
+            }
+        }
+    }
+
     entries
 }
 
-fn parse_logcat_threadtime_line(line: &str) -> (&str, &str, &str) {
+fn detect_logcat_block_start(
+    line: &ParsedLogcatLine<'_>,
+    active: Option<&ActiveLogcatBlock>,
+) -> Option<LogcatBlockKind> {
+    let msg = line.msg.trim_start();
+    if msg.starts_with("FATAL EXCEPTION:") {
+        return Some(LogcatBlockKind::Java);
+    }
+    if msg.starts_with("*** *** *** ***") {
+        return Some(LogcatBlockKind::NativeTombstone);
+    }
+    if (line.tag == "libc" || line.tag.is_empty()) && msg.starts_with("Fatal signal ") {
+        return Some(LogcatBlockKind::NativeFatalSignal);
+    }
+
+    // Inside a DEBUG tombstone, `Abort message: '... panicked at ...'` or `JNI DETECTED ERROR`
+    // belongs to that tombstone rather than starting a separate block.
+    if let Some(cur) = active {
+        if cur.block_kind == LogcatBlockKind::NativeTombstone
+            && (line.tag == "DEBUG" || line.tag == "tombstoned" || line.tag.is_empty())
+        {
+            return None;
+        }
+    }
+
+    if is_rust_panic_text(msg) {
+        // Avoid splitting a multi-line Rust panic when a continuation line repeats "panicked at".
+        if let Some(cur) = active {
+            if cur.block_kind == LogcatBlockKind::RustPanic
+                && cur.pid.is_some()
+                && cur.pid == line.pid
+                && cur.tag == line.tag
+                && !msg.starts_with("thread '")
+                && !msg.starts_with("fatal runtime error:")
+            {
+                return None;
+            }
+        }
+        return Some(LogcatBlockKind::RustPanic);
+    }
+
+    if is_jni_fatal_line(line.tag, msg) {
+        return Some(LogcatBlockKind::NativeJniFatal);
+    }
+
+    if (line.tag.eq_ignore_ascii_case("RustPanic") || line.tag.eq_ignore_ascii_case("rust_panic"))
+        && !matches!(active, Some(b) if b.block_kind == LogcatBlockKind::RustPanic && b.pid == line.pid)
+    {
+        return Some(LogcatBlockKind::RustPanic);
+    }
+
+    None
+}
+
+fn line_belongs_to_logcat_block(block: &ActiveLogcatBlock, line: &ParsedLogcatLine<'_>) -> bool {
+    let same_pid_or_untagged = match (block.pid, line.pid) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    match block.block_kind {
+        LogcatBlockKind::Java => {
+            (line.tag == "AndroidRuntime" || line.tag.is_empty()) && same_pid_or_untagged
+        }
+        LogcatBlockKind::NativeTombstone => {
+            line.tag == "DEBUG" || line.tag == "tombstoned" || line.tag.is_empty()
+        }
+        LogcatBlockKind::NativeFatalSignal => {
+            (line.tag == "libc" || line.tag.is_empty()) && same_pid_or_untagged
+        }
+        LogcatBlockKind::NativeJniFatal => {
+            same_pid_or_untagged
+                && (line.tag == block.tag
+                    || matches!(
+                        line.tag,
+                        "art" | "zygote" | "zygote64" | "AndroidRuntime" | "DEBUG" | "JNI" | ""
+                    ))
+        }
+        LogcatBlockKind::RustPanic => {
+            if !same_pid_or_untagged {
+                return false;
+            }
+            if !block.tag.is_empty() && line.tag == block.tag {
+                return true;
+            }
+            if matches!(
+                line.tag,
+                "RustStdoutStderr" | "rust_panic" | "RustPanic" | "stderr" | "JNI"
+            ) {
+                return true;
+            }
+            line.tag.is_empty() && is_rust_panic_continuation(line.msg, block.lines.len())
+        }
+    }
+}
+
+fn record_pid_package_hint(line: &ParsedLogcatLine<'_>, map: &mut HashMap<u32, String>) {
+    let trimmed = line.msg.trim();
+    if let Some(ProcessLineMeta {
+        pid: Some(p),
+        package: Some(pkg),
+        ..
+    }) = extract_tombstone_pid_line(trimmed)
+    {
+        map.entry(p).or_insert(pkg);
+    }
+    if let Some(rest) = trimmed.strip_prefix("Process:") {
+        let proc_tok = rest
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        if !proc_tok.is_empty() {
+            let pkg = normalize_process_to_package(proc_tok);
+            let parsed_pid = rest
+                .find("PID:")
+                .and_then(|i| rest[i + 4..].split_whitespace().next())
+                .and_then(|s| s.trim_end_matches(',').parse::<u32>().ok())
+                .or(line.pid);
+            if let Some(p) = parsed_pid {
+                map.entry(p).or_insert(pkg);
+            }
+        }
+    }
+    // ActivityManager: `Process com.example.app (pid 21000) has died`
+    if let Some(rest) = trimmed.strip_prefix("Process ") {
+        if let Some(proc_tok) = rest.split_whitespace().next() {
+            if proc_tok.contains('.') {
+                if let Some(pid_idx) = rest.find("(pid ") {
+                    let after = &rest[pid_idx + 5..];
+                    if let Some(end) = after.find(')') {
+                        if let Ok(p) = after[..end].trim().parse::<u32>() {
+                            map.entry(p)
+                                .or_insert_with(|| normalize_process_to_package(proc_tok));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let ProcessLineMeta {
+        pid: Some(p),
+        package: Some(pkg),
+        ..
+    } = extract_fatal_signal_meta(trimmed)
+    {
+        map.entry(p).or_insert(pkg);
+    }
+}
+
+fn parse_logcat_threadtime_line(line: &str) -> ParsedLogcatLine<'_> {
     // Threadtime: `04-12 14:23:05.123 12345 12345 E AndroidRuntime: FATAL EXCEPTION: main`
+    // or `-v year`: `2026-04-12 14:23:05.123 12345 12345 E AndroidRuntime: ...`
     let mut toks = line.split_whitespace();
     let Some(date) = toks.next() else {
-        return ("", "", line);
+        return ParsedLogcatLine {
+            timestamp: "",
+            pid: None,
+            tid: None,
+            tag: "",
+            msg: line,
+        };
     };
     let Some(time) = toks.next() else {
-        return ("", "", line);
+        return ParsedLogcatLine {
+            timestamp: "",
+            pid: None,
+            tid: None,
+            tag: "",
+            msg: line,
+        };
     };
-    if date.len() == 5 && date.as_bytes()[2] == b'-' && time.contains(':') {
+    let is_mm_dd = date.len() == 5 && date.as_bytes()[2] == b'-';
+    let is_yyyy_mm_dd =
+        date.len() == 10 && date.as_bytes()[4] == b'-' && date.as_bytes()[7] == b'-';
+
+    if (is_mm_dd || is_yyyy_mm_dd) && time.contains(':') {
         let ts_end = line.find(time).map_or(0, |i| i + time.len());
         let ts = &line[..ts_end];
         let after_ts = line[ts_end..].trim_start();
-        // Skip PID, TID, and Level (`E`/`F`/`W`/`I`/`D`/`V`).
-        let mut rest_iter = after_ts.splitn(4, char::is_whitespace);
-        let _pid = rest_iter.next();
-        let rest_after_pid = after_ts
-            .split_whitespace()
-            .nth(2)
-            .and_then(|lvl| {
-                // Find the level token after pid and tid.
-                let mut cursor = after_ts;
-                for _ in 0..2 {
-                    cursor = cursor.trim_start();
-                    let next_ws = cursor.find(char::is_whitespace)?;
-                    cursor = &cursor[next_ws..];
-                }
+
+        let mut rest_toks = after_ts.split_whitespace();
+        let pid_tok = rest_toks.next();
+        let tid_tok = rest_toks.next();
+        let lvl_tok = rest_toks.next();
+
+        let pid = pid_tok.and_then(|s| s.parse::<u32>().ok());
+        let tid = tid_tok.and_then(|s| s.parse::<u32>().ok());
+
+        let rest_after_lvl = lvl_tok.and_then(|lvl| {
+            let mut cursor = after_ts;
+            for _ in 0..2 {
                 cursor = cursor.trim_start();
-                cursor.strip_prefix(lvl).map(str::trim_start)
-            });
-        if let Some(tag_and_msg) = rest_after_pid {
-            if let Some((tag, msg)) = tag_and_msg.split_once(':') {
-                return (ts, tag.trim(), msg.strip_prefix(' ').unwrap_or(msg));
+                let next_ws = cursor.find(char::is_whitespace)?;
+                cursor = &cursor[next_ws..];
             }
-            return (ts, "", tag_and_msg);
+            cursor = cursor.trim_start();
+            cursor.strip_prefix(lvl).map(str::trim_start)
+        });
+
+        if let Some(tag_and_msg) = rest_after_lvl {
+            if let Some((tag, msg)) = tag_and_msg.split_once(':') {
+                return ParsedLogcatLine {
+                    timestamp: ts,
+                    pid,
+                    tid,
+                    tag: tag.trim(),
+                    msg: msg.strip_prefix(' ').unwrap_or(msg),
+                };
+            }
+            return ParsedLogcatLine {
+                timestamp: ts,
+                pid,
+                tid,
+                tag: "",
+                msg: tag_and_msg,
+            };
         }
-        return (ts, "", after_ts);
+        return ParsedLogcatLine {
+            timestamp: ts,
+            pid,
+            tid,
+            tag: "",
+            msg: after_ts,
+        };
     }
-    ("", "", line)
+    ParsedLogcatLine {
+        timestamp: "",
+        pid: None,
+        tid: None,
+        tag: "",
+        msg: line,
+    }
 }
 
-fn finalize_logcat_entry(
-    kind: CrashKind,
-    timestamp: String,
-    lines: &[String],
-) -> Option<CrashEntry> {
-    if lines.is_empty() {
+fn finalize_logcat_entry(block: ActiveLogcatBlock) -> Option<DetailedCrashEntry> {
+    if block.lines.is_empty() {
         return None;
     }
-    let mut package = String::new();
-    let mut summary = String::new();
 
-    for line in lines {
+    let kind = block.block_kind.crash_kind();
+    let mut package = String::new();
+    let mut java_summary = String::new();
+    let mut signal_line = String::new();
+    let mut abort_line = String::new();
+    let mut rust_panic_headline = String::new();
+    let mut rust_panic_detail = String::new();
+    let mut jni_fatal_line = String::new();
+
+    let mut signal: Option<String> = None;
+    let mut abort_message: Option<String> = None;
+    let mut abi: Option<String> = None;
+    let mut build_fingerprint: Option<String> = None;
+    let mut pid: Option<u32> = block.pid;
+    let mut tid: Option<u32> = block.tid;
+    let mut thread_name: Option<String> = None;
+
+    for (idx, line) in block.lines.iter().enumerate() {
         let trimmed = line.trim();
-        if package.is_empty() {
-            if let Some(rest) = trimmed.strip_prefix("Process:") {
+
+        if let Some(rest) = trimmed.strip_prefix("Process:") {
+            if package.is_empty() {
                 let proc_tok = rest
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .find(|s| !s.is_empty())
@@ -399,53 +861,196 @@ fn finalize_logcat_entry(
                 if !proc_tok.is_empty() {
                     package = normalize_process_to_package(proc_tok);
                 }
-            } else if let Some(pkg) = extract_tombstone_package(trimmed) {
-                package = pkg;
-            } else if kind == CrashKind::NativeCrash {
-                if let Some(pkg) = extract_parenthesized_package(trimmed) {
+            }
+            if pid.is_none() {
+                pid = rest
+                    .find("PID:")
+                    .and_then(|i| rest[i + 4..].split_whitespace().next())
+                    .and_then(|s| s.trim_end_matches(',').parse::<u32>().ok());
+            }
+        } else if let Some(meta) = extract_tombstone_pid_line(trimmed) {
+            if meta.pid.is_some() {
+                pid = meta.pid;
+            }
+            if meta.tid.is_some() {
+                tid = meta.tid;
+            }
+            if meta.thread_name.is_some() {
+                thread_name = meta.thread_name;
+            }
+            if package.is_empty() {
+                if let Some(pkg) = meta.package {
+                    package = pkg;
+                }
+            }
+        } else if kind == CrashKind::NativeCrash {
+            let meta = extract_fatal_signal_meta(trimmed);
+            if meta.pid.is_some() {
+                pid = meta.pid;
+            }
+            if meta.tid.is_some() {
+                tid = meta.tid;
+            }
+            if thread_name.is_none() && meta.thread_name.is_some() {
+                thread_name = meta.thread_name;
+            }
+            if package.is_empty() {
+                if let Some(pkg) = meta.package {
+                    package = pkg;
+                } else if let Some(pkg) = extract_parenthesized_package(trimmed) {
                     package = pkg;
                 }
             }
         }
-        if summary.is_empty() {
-            match kind {
-                CrashKind::Crash if looks_like_java_exception(trimmed) => {
-                    summary = trimmed.to_string();
+
+        if let Some(rest) = trimmed.strip_prefix("Build fingerprint:") {
+            if build_fingerprint.is_none() {
+                let val = extract_quoted_value(rest);
+                if !val.is_empty() {
+                    build_fingerprint = Some(val);
                 }
-                CrashKind::NativeCrash
-                    if trimmed.starts_with("signal ")
-                        || trimmed.starts_with("Fatal signal ")
-                        || trimmed.starts_with("Abort message:") =>
-                {
-                    summary = trimmed.to_string();
-                }
-                _ => {}
             }
+        }
+        if let Some(rest) = trimmed.strip_prefix("ABI:") {
+            if abi.is_none() {
+                let val = extract_quoted_value(rest);
+                if !val.is_empty() {
+                    abi = Some(val);
+                }
+            }
+        }
+        if signal.is_none() {
+            if let Some(sig) = extract_signal_name(trimmed) {
+                signal = Some(sig);
+            }
+        }
+        if signal_line.is_empty()
+            && (trimmed.starts_with("signal ") || trimmed.starts_with("Fatal signal "))
+        {
+            signal_line = trimmed.to_string();
+        }
+        if let Some(rest) = trimmed.strip_prefix("Abort message:") {
+            if abort_line.is_empty() {
+                abort_line = trimmed.to_string();
+            }
+            if abort_message.is_none() {
+                let val = extract_quoted_value(rest);
+                if !val.is_empty() {
+                    abort_message = Some(val);
+                }
+            }
+        }
+
+        if thread_name.is_none() {
+            if let Some(tname) = extract_rust_thread_name(trimmed) {
+                thread_name = Some(tname);
+            }
+        }
+
+        if block.block_kind == LogcatBlockKind::Java
+            && java_summary.is_empty()
+            && looks_like_java_exception(trimmed)
+        {
+            java_summary = trimmed.to_string();
+        }
+
+        if block.block_kind == LogcatBlockKind::RustPanic {
+            if rust_panic_headline.is_empty() && is_rust_panic_text(trimmed) {
+                rust_panic_headline = trimmed.to_string();
+            } else if !rust_panic_headline.is_empty()
+                && rust_panic_detail.is_empty()
+                && idx <= 2
+                && !trimmed.is_empty()
+                && !trimmed.starts_with("note:")
+                && !trimmed.starts_with("stack backtrace:")
+                && !is_rust_backtrace_frame(trimmed)
+            {
+                rust_panic_detail = trimmed.to_string();
+            }
+        }
+
+        if block.block_kind == LogcatBlockKind::NativeJniFatal
+            && jni_fatal_line.is_empty()
+            && is_jni_fatal_line(&block.tag, trimmed)
+        {
+            jni_fatal_line = trimmed.to_string();
         }
     }
 
+    if package.is_empty() && looks_like_android_package(&block.tag) {
+        package = normalize_process_to_package(&block.tag);
+    }
     if package.is_empty() {
         package = "unknown".to_string();
     }
-    if summary.is_empty() {
-        summary = lines
+
+    let summary = match block.block_kind {
+        LogcatBlockKind::Java => java_summary,
+        LogcatBlockKind::RustPanic => {
+            if !rust_panic_headline.is_empty() && !rust_panic_detail.is_empty() {
+                format!("{rust_panic_headline} {rust_panic_detail}")
+            } else if !rust_panic_headline.is_empty() {
+                rust_panic_headline
+            } else {
+                String::new()
+            }
+        }
+        LogcatBlockKind::NativeJniFatal => jni_fatal_line,
+        LogcatBlockKind::NativeTombstone | LogcatBlockKind::NativeFatalSignal => {
+            if !signal_line.is_empty() && !abort_line.is_empty() {
+                format!("{signal_line}; {abort_line}")
+            } else if !signal_line.is_empty() {
+                signal_line
+            } else if !abort_line.is_empty() {
+                abort_line
+            } else {
+                String::new()
+            }
+        }
+    };
+
+    let summary = if summary.is_empty() {
+        block
+            .lines
             .iter()
             .map(|s| s.trim())
             .find(|s| !s.is_empty() && !s.starts_with("*** ***"))
             .unwrap_or("Crash")
-            .to_string();
-    }
+            .to_string()
+    } else {
+        summary
+    };
 
-    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let line_refs: Vec<&str> = block.lines.iter().map(String::as_str).collect();
     let excerpt = build_stack_excerpt(&line_refs, Some(0));
+    let raw_frames = if block.block_kind == LogcatBlockKind::RustPanic {
+        extract_rust_frames(&line_refs)
+    } else {
+        extract_frames_for_kind(kind, &line_refs)
+    };
+    let (faulting_lib, has_app_or_jni_lib) = select_faulting_lib(&line_refs);
+    let is_rust_panic = block.block_kind == LogcatBlockKind::RustPanic
+        || line_refs.iter().any(|l| is_rust_panic_text(l));
+    let is_jni_block = block.block_kind == LogcatBlockKind::NativeJniFatal || has_app_or_jni_lib;
+    let crash_type = classify_crash_type(kind, is_rust_panic, is_jni_block, &line_refs);
 
-    Some(CrashEntry {
+    Some(redact_detailed_crash_entry(DetailedCrashEntry {
         kind,
-        timestamp: sanitize_telemetry_text(&timestamp),
-        package: sanitize_telemetry_text(&package),
-        summary: sanitize_telemetry_text(&summary),
-        stack_excerpt: sanitize_telemetry_text(&excerpt),
-    })
+        crash_type,
+        timestamp: block.timestamp,
+        package,
+        summary,
+        stack_excerpt: excerpt,
+        signal,
+        abort_message,
+        faulting_lib,
+        abi,
+        build_fingerprint,
+        pid,
+        tid,
+        thread_name,
+        frames: raw_frames,
+    }))
 }
 
 /// Merges dropbox and logcat crashes newest-first, deduplicating identical events,
@@ -490,6 +1095,48 @@ pub fn merge_and_filter_crashes(
     combined
 }
 
+/// Merges dropbox and logcat [`DetailedCrashEntry`] records newest-first, deduplicating identical
+/// events, redacting secrets across all fields & stack frames, filtering by optional `package`,
+/// and truncating to `limit`.
+#[must_use]
+pub fn merge_and_filter_crashes_detailed(
+    dropbox: Vec<DetailedCrashEntry>,
+    logcat: Vec<DetailedCrashEntry>,
+    package: Option<&str>,
+    limit: usize,
+) -> Vec<DetailedCrashEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let mut combined: Vec<DetailedCrashEntry> = Vec::with_capacity(dropbox.len() + logcat.len());
+
+    for entry in dropbox.into_iter().rev() {
+        combined.push(redact_detailed_crash_entry(entry));
+    }
+
+    for entry in logcat.into_iter().rev() {
+        let clean = redact_detailed_crash_entry(entry);
+        let is_dup = combined.iter().any(|existing| {
+            existing.kind == clean.kind
+                && existing.package == clean.package
+                && (existing.summary == clean.summary
+                    || (!clean.summary.is_empty() && existing.summary.contains(&clean.summary))
+                    || (!existing.summary.is_empty() && clean.summary.contains(&existing.summary)))
+        });
+        if !is_dup {
+            combined.push(clean);
+        }
+    }
+
+    if let Some(pkg) = package {
+        combined.retain(|e| e.package == pkg);
+    }
+
+    combined.truncate(limit);
+    combined
+}
+
 fn redact_crash_entry(entry: CrashEntry) -> CrashEntry {
     CrashEntry {
         kind: entry.kind,
@@ -497,6 +1144,33 @@ fn redact_crash_entry(entry: CrashEntry) -> CrashEntry {
         package: sanitize_telemetry_text(&entry.package),
         summary: sanitize_telemetry_text(&entry.summary),
         stack_excerpt: sanitize_telemetry_text(&entry.stack_excerpt),
+    }
+}
+
+fn redact_detailed_crash_entry(entry: DetailedCrashEntry) -> DetailedCrashEntry {
+    DetailedCrashEntry {
+        kind: entry.kind,
+        crash_type: entry.crash_type,
+        timestamp: sanitize_telemetry_text(&entry.timestamp),
+        package: sanitize_telemetry_text(&entry.package),
+        summary: sanitize_telemetry_text(&entry.summary),
+        stack_excerpt: sanitize_telemetry_text(&entry.stack_excerpt),
+        signal: entry.signal.map(|s| sanitize_telemetry_text(&s)),
+        abort_message: entry.abort_message.map(|s| sanitize_telemetry_text(&s)),
+        faulting_lib: entry.faulting_lib.map(|s| sanitize_telemetry_text(&s)),
+        abi: entry.abi.map(|s| sanitize_telemetry_text(&s)),
+        build_fingerprint: entry
+            .build_fingerprint
+            .map(|s| sanitize_telemetry_text(&s)),
+        pid: entry.pid,
+        tid: entry.tid,
+        thread_name: entry.thread_name.map(|s| sanitize_telemetry_text(&s)),
+        frames: entry
+            .frames
+            .into_iter()
+            .take(MAX_CRASH_FRAMES)
+            .map(|f| sanitize_telemetry_text(&f))
+            .collect(),
     }
 }
 
@@ -511,6 +1185,32 @@ fn normalize_process_to_package(proc_name: &str) -> String {
         .to_string()
 }
 
+fn looks_like_android_package(candidate: &str) -> bool {
+    let pkg = normalize_process_to_package(candidate);
+    if !pkg.contains('.') || pkg.starts_with('.') || pkg.ends_with('.') {
+        return false;
+    }
+    if !pkg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+    {
+        return false;
+    }
+    let lower = pkg.to_ascii_lowercase();
+    ![".java", ".kt", ".so", ".cpp", ".c", ".rs", ".dex", ".jar"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn extract_quoted_value(rest: &str) -> String {
+    let trimmed = rest.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn extract_tombstone_package(line: &str) -> Option<String> {
     // Example: `pid: 14100, tid: 14122, name: RenderThread  >>> com.example.nativeapp <<<`
     let start = line.find(">>>")? + 3;
@@ -522,6 +1222,350 @@ fn extract_tombstone_package(line: &str) -> Option<String> {
     } else {
         Some(pkg)
     }
+}
+
+struct ProcessLineMeta {
+    pid: Option<u32>,
+    tid: Option<u32>,
+    thread_name: Option<String>,
+    package: Option<String>,
+}
+
+fn extract_tombstone_pid_line(line: &str) -> Option<ProcessLineMeta> {
+    if !line.starts_with("pid:") && !line.contains(">>>") {
+        return None;
+    }
+    let pid = line
+        .find("pid:")
+        .and_then(|i| {
+            line[i + 4..]
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .find(|s| !s.is_empty())
+        })
+        .and_then(|s| s.parse::<u32>().ok());
+    let tid = line
+        .find("tid:")
+        .and_then(|i| {
+            line[i + 4..]
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .find(|s| !s.is_empty())
+        })
+        .and_then(|s| s.parse::<u32>().ok());
+    let thread_name = line.find("name:").and_then(|i| {
+        let after = line[i + 5..].trim_start();
+        let end = after.find(">>>").unwrap_or(after.len());
+        let name = after[..end].trim().trim_end_matches(',');
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    });
+    let package = extract_tombstone_package(line);
+    if pid.is_none() && tid.is_none() && thread_name.is_none() && package.is_none() {
+        None
+    } else {
+        Some(ProcessLineMeta {
+            pid,
+            tid,
+            thread_name,
+            package,
+        })
+    }
+}
+
+fn extract_fatal_signal_meta(line: &str) -> ProcessLineMeta {
+    if !line.contains("Fatal signal ") {
+        return ProcessLineMeta {
+            pid: None,
+            tid: None,
+            thread_name: None,
+            package: None,
+        };
+    }
+    let mut tid = None;
+    let mut thread_name = None;
+    if let Some(tid_idx) = line.find("tid ") {
+        let after = &line[tid_idx + 4..];
+        let mut toks = after.split_whitespace();
+        if let Some(num) = toks.next() {
+            tid = num.trim_end_matches(',').parse::<u32>().ok();
+        }
+        if let Some(open) = after.find('(') {
+            if let Some(close) = after[open + 1..].find(')') {
+                let tname = after[open + 1..open + 1 + close].trim();
+                if !tname.is_empty() {
+                    thread_name = Some(tname.to_string());
+                }
+            }
+        }
+    }
+
+    let mut pid = None;
+    let mut pkg = None;
+    if let Some(pid_idx) = line.find("pid ") {
+        let after = &line[pid_idx + 4..];
+        if let Some(num) = after.split_whitespace().next() {
+            pid = num.trim_end_matches(',').parse::<u32>().ok();
+        }
+        if let Some(open) = after.find('(') {
+            if let Some(close) = after[open + 1..].find(')') {
+                let candidate = after[open + 1..open + 1 + close].trim();
+                if looks_like_android_package(candidate) {
+                    pkg = Some(normalize_process_to_package(candidate));
+                }
+            }
+        }
+    }
+    ProcessLineMeta {
+        pid,
+        tid,
+        thread_name,
+        package: pkg,
+    }
+}
+
+fn extract_signal_name(line: &str) -> Option<String> {
+    let rest = line
+        .strip_prefix("signal ")
+        .or_else(|| line.strip_prefix("Fatal signal "))
+        .or_else(|| {
+            line.find("Fatal signal ")
+                .map(|idx| &line[idx + "Fatal signal ".len()..])
+        })?;
+    let open = rest.find('(')?;
+    let close = rest[open + 1..].find(')')?;
+    let sig = rest[open + 1..open + 1 + close].trim();
+    if sig.starts_with("SIG")
+        && sig
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        Some(sig.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_rust_thread_name(line: &str) -> Option<String> {
+    let idx = line.find("thread '")?;
+    let after = &line[idx + "thread '".len()..];
+    let end = after.find('\'')?;
+    let name = after[..end].trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn is_rust_panic_text(line: &str) -> bool {
+    line.contains("panicked at ") || line.contains("fatal runtime error:")
+}
+
+fn is_jni_fatal_line(tag: &str, msg: &str) -> bool {
+    if msg.contains("JNI DETECTED ERROR IN APPLICATION:") {
+        return true;
+    }
+    let jni_tag = tag.eq_ignore_ascii_case("JNI") || tag.to_ascii_lowercase().contains("jni");
+    jni_tag
+        && (msg.contains("FATAL")
+            || msg.contains("fatal")
+            || msg.contains("Check failed:")
+            || msg.contains("JNIEnv"))
+}
+
+fn is_rust_backtrace_frame(trimmed: &str) -> bool {
+    if trimmed.starts_with("at ") && trimmed.contains(".rs:") {
+        return true;
+    }
+    if let Some((num, rest)) = trimmed.split_once(':') {
+        let num = num.trim();
+        return !num.is_empty()
+            && num.chars().all(|c| c.is_ascii_digit())
+            && !rest.trim().is_empty();
+    }
+    false
+}
+
+fn is_rust_panic_continuation(raw_msg: &str, existing_len: usize) -> bool {
+    let trimmed = raw_msg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if raw_msg.starts_with(' ') || raw_msg.starts_with('\t') {
+        return true;
+    }
+    if trimmed.starts_with("note:")
+        || trimmed.starts_with("stack backtrace:")
+        || trimmed.starts_with("at ")
+        || trimmed.starts_with("caused by:")
+        || is_rust_backtrace_frame(trimmed)
+        || is_native_backtrace_frame(trimmed)
+    {
+        return true;
+    }
+    // Modern Rust (>=1.73) puts the panic payload message on the line immediately after
+    // `thread '...' panicked at path/file.rs:line:col:`.
+    existing_len == 1
+}
+
+fn is_native_backtrace_frame(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return false;
+    }
+    rest[digits_len..].trim_start().starts_with("pc ")
+}
+
+fn extract_so_from_text(line: &str) -> Option<(String, bool)> {
+    const SYSTEM_LIBS: &[&str] = &[
+        "libc.so",
+        "libart.so",
+        "libdl.so",
+        "libm.so",
+        "liblog.so",
+        "libutils.so",
+        "libc++_shared.so",
+        "libandroid_runtime.so",
+        "libhwui.so",
+        "libbinder.so",
+        "libbase.so",
+        "libunwindstack.so",
+    ];
+
+    for tok in line.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '\'' | '"'));
+        // Handle `/data/app/base.apk!/lib/arm64-v8a/libfoo.so` or `libfoo_jni.so`.
+        let path_part = cleaned.split('(').next().unwrap_or(cleaned);
+        if !path_part.ends_with(".so") {
+            continue;
+        }
+        let base = path_part.rsplit('/').next().unwrap_or(path_part);
+        if base.len() <= 3 {
+            continue;
+        }
+        let is_system = path_part.starts_with("/system/")
+            || path_part.starts_with("/apex/")
+            || path_part.starts_with("/vendor/")
+            || SYSTEM_LIBS.contains(&base);
+        return Some((base.to_string(), is_system));
+    }
+    None
+}
+
+/// Picks the most actionable faulting `.so` library from crash lines, preferring app/JNI libraries
+/// over system/runtime libraries (`libc.so`, `libart.so`) so `SIGABRT` from Rust/JNI blames the
+/// app's `.so` rather than bionic `abort()`.
+fn select_faulting_lib(lines: &[&str]) -> (Option<String>, bool) {
+    let mut first_any: Option<String> = None;
+    let mut first_app: Option<String> = None;
+
+    for &line in lines {
+        let trimmed = line.trim();
+        if let Some((lib, is_system)) = extract_so_from_text(trimmed) {
+            if first_any.is_none() {
+                first_any = Some(lib.clone());
+            }
+            if !is_system && first_app.is_none() {
+                first_app = Some(lib);
+            }
+        }
+    }
+
+    if let Some(app_lib) = first_app {
+        (Some(app_lib), true)
+    } else {
+        (first_any, false)
+    }
+}
+
+fn classify_crash_type(
+    kind: CrashKind,
+    is_rust_panic: bool,
+    has_app_or_jni_lib: bool,
+    lines: &[&str],
+) -> String {
+    if is_rust_panic {
+        return "rust_panic".to_string();
+    }
+    match kind {
+        CrashKind::Anr => "anr".to_string(),
+        CrashKind::Crash => "java".to_string(),
+        CrashKind::NativeCrash => {
+            let mentions_jni = has_app_or_jni_lib
+                || lines.iter().any(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.contains("jni")
+                        || l.contains("Java_")
+                        || l.contains("/data/app/")
+                        || l.contains(".apk!/lib/")
+                });
+            if mentions_jni {
+                "native_jni".to_string()
+            } else {
+                "native".to_string()
+            }
+        }
+    }
+}
+
+fn extract_frames_for_kind(kind: CrashKind, lines: &[&str]) -> Vec<String> {
+    let mut frames = Vec::new();
+    for &raw in lines {
+        let trimmed = raw.trim();
+        let keep = match kind {
+            CrashKind::NativeCrash => {
+                is_native_backtrace_frame(trimmed)
+                    || is_rust_backtrace_frame(trimmed)
+                    || trimmed.starts_with("at ")
+            }
+            CrashKind::Crash => {
+                trimmed.starts_with("at ") || trimmed.starts_with("Caused by:")
+            }
+            CrashKind::Anr => {
+                trimmed.starts_with("at ")
+                    || trimmed.starts_with("- waiting to lock")
+                    || trimmed.starts_with("- locked")
+            }
+        };
+        if keep {
+            frames.push(trimmed.to_string());
+            if frames.len() >= MAX_CRASH_FRAMES {
+                break;
+            }
+        }
+    }
+    frames
+}
+
+fn extract_rust_frames(lines: &[&str]) -> Vec<String> {
+    let mut frames = Vec::new();
+    for &raw in lines {
+        let trimmed = raw.trim();
+        if is_rust_backtrace_frame(trimmed) || is_native_backtrace_frame(trimmed) {
+            frames.push(trimmed.to_string());
+            if frames.len() >= MAX_CRASH_FRAMES {
+                break;
+            }
+        }
+    }
+    // If no explicit `stack backtrace:` frames were emitted, keep the panic location line(s).
+    if frames.is_empty() {
+        for &raw in lines {
+            let trimmed = raw.trim();
+            if is_rust_panic_text(trimmed) {
+                frames.push(trimmed.to_string());
+                if frames.len() >= MAX_CRASH_FRAMES {
+                    break;
+                }
+            }
+        }
+    }
+    frames
 }
 
 fn extract_parenthesized_package(line: &str) -> Option<String> {
@@ -1993,5 +3037,130 @@ Complete
         assert_eq!(crashes[1].package, "com.example.audio");
         assert_eq!(crashes[2].kind, CrashKind::NativeCrash);
         assert_eq!(crashes[2].package, "com.example.voice");
+    }
+
+    #[test]
+    fn parse_native_jni_sigsegv_tombstone_with_frame_cap_and_metadata() {
+        let logcat = concat!(
+            "--------- beginning of crash\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   : Build fingerprint: 'google/akita/akita:16/BP2A.250605.031/12345678:user/release-keys'\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   : ABI: 'arm64'\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   : pid: 31000, tid: 31044, name: jni-worker-1  >>> com.example.composeapp <<<\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0000000000000008\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   : backtrace:\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #00 pc 0000000000051a20  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (Java_com_example_composeapp_Bridge_decode+64)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #01 pc 0000000000051b10  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (papz_jni::decode_inner+20)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #02 pc 0000000000051c00  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_2+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #03 pc 0000000000051c10  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_3+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #04 pc 0000000000051c20  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_4+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #05 pc 0000000000051c30  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_5+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #06 pc 0000000000051c40  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_6+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #07 pc 0000000000051c50  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_7+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #08 pc 0000000000051c60  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_8+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #09 pc 0000000000051c70  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_9+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #10 pc 0000000000051c80  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_10+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #11 pc 0000000000051c90  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_11+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #12 pc 0000000000051ca0  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (frame_12_trimmed+8)\n",
+            "04-12 16:01:02.345 31000 31044 F DEBUG   :       #13 pc 0000000000051cb0  /apex/com.android.art/lib64/libart.so (art_quick_generic_jni_trampoline+144)\n",
+        );
+
+        let entries = parse_logcat_crashes_detailed(logcat);
+        assert_eq!(entries.len(), 1);
+        let c = &entries[0];
+        assert_eq!(c.kind, CrashKind::NativeCrash);
+        assert_eq!(c.crash_type, "native_jni");
+        assert_eq!(c.package, "com.example.composeapp");
+        assert_eq!(c.signal.as_deref(), Some("SIGSEGV"));
+        assert_eq!(c.faulting_lib.as_deref(), Some("libpapz_jni.so"));
+        assert_eq!(c.abi.as_deref(), Some("arm64"));
+        assert_eq!(
+            c.build_fingerprint.as_deref(),
+            Some("google/akita/akita:16/BP2A.250605.031/12345678:user/release-keys")
+        );
+        assert_eq!(c.pid, Some(31000));
+        assert_eq!(c.tid, Some(31044));
+        assert_eq!(c.thread_name.as_deref(), Some("jni-worker-1"));
+        assert_eq!(c.frames.len(), MAX_CRASH_FRAMES);
+        assert!(c.frames[0].contains("libpapz_jni.so"));
+        assert!(!c.frames.iter().any(|f| f.contains("frame_12_trimmed")));
+
+        // Verify JSON backward compatibility with legacy CrashEntry.
+        let json = serde_json::to_string(c).expect("serialize detailed");
+        let legacy: CrashEntry = serde_json::from_str(&json).expect("deserialize legacy");
+        assert_eq!(legacy.package, "com.example.composeapp");
+        assert_eq!(legacy.kind, CrashKind::NativeCrash);
+    }
+
+    #[test]
+    fn parse_native_sigabrt_with_abort_message_prefers_app_jni_lib_and_redacts() {
+        let logcat = concat!(
+            "04-12 16:05:10.001 32000 32010 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n",
+            "04-12 16:05:10.001 32000 32010 F DEBUG   : ABI: 'arm64'\n",
+            "04-12 16:05:10.001 32000 32010 F DEBUG   : pid: 32000, tid: 32010, name: AsyncTask #1  >>> com.example.vaultapp <<<\n",
+            "04-12 16:05:10.001 32000 32010 F DEBUG   : signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------\n",
+            "04-12 16:05:10.001 32000 32010 F DEBUG   : Abort message: 'JNI DETECTED ERROR IN APPLICATION: bad ",
+            "Bearer ",
+            "synthetic_demo_tok_987654321'\n",
+            "04-12 16:05:10.001 32000 32010 F DEBUG   : backtrace:\n",
+            "04-12 16:05:10.001 32000 32010 F DEBUG   :       #00 pc 0000000000089abc  /apex/com.android.runtime/lib64/bionic/libc.so (abort+164)\n",
+            "04-12 16:05:10.001 32000 32010 F DEBUG   :       #01 pc 0000000000044100  /data/app/base.apk!/lib/arm64-v8a/libpapz_jni.so (papz_jni::verify_auth+112)\n",
+        );
+
+        let entries = parse_logcat_crashes_detailed(logcat);
+        assert_eq!(entries.len(), 1);
+        let c = &entries[0];
+        assert_eq!(c.kind, CrashKind::NativeCrash);
+        assert_eq!(c.crash_type, "native_jni");
+        assert_eq!(c.package, "com.example.vaultapp");
+        assert_eq!(c.signal.as_deref(), Some("SIGABRT"));
+        // Prefers app JNI library over bionic `libc.so` even when `abort()` is frame #00.
+        assert_eq!(c.faulting_lib.as_deref(), Some("libpapz_jni.so"));
+        let abort = c.abort_message.as_deref().expect("abort_message present");
+        assert!(abort.contains("JNI DETECTED ERROR IN APPLICATION"));
+        assert!(!abort.contains("synthetic_demo_tok_987654321"));
+        assert!(abort.contains("[REDACTED]"));
+        assert!(!c.summary.contains("synthetic_demo_tok_987654321"));
+        assert_eq!(c.frames.len(), 2);
+    }
+
+    #[test]
+    fn parse_rust_panicked_at_and_fatal_runtime_error_in_logcat() {
+        let logcat = concat!(
+            "04-12 16:10:00.100 41000 41022 E RustStdoutStderr: thread 'db-worker' panicked at crates/app-jni/src/store.rs:92:13:\n",
+            "04-12 16:10:00.100 41000 41022 E RustStdoutStderr: failed to open handle for ",
+            "api_key=",
+            "synthetic_demo_key_abcdef123456\n",
+            "04-12 16:10:00.100 41000 41022 E RustStdoutStderr: note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            "04-12 16:10:00.100 41000 41022 E RustStdoutStderr: stack backtrace:\n",
+            "04-12 16:10:00.100 41000 41022 E RustStdoutStderr:    0: libpapz_jni::store::open_db\n",
+            "04-12 16:10:00.100 41000 41022 E RustStdoutStderr:              at crates/app-jni/src/store.rs:92:13\n",
+            "04-12 16:10:00.100 41000 41022 E RustStdoutStderr:    1: Java_com_example_notes_DbBridge_open\n",
+            "04-12 16:10:00.105 41000 41022 I ActivityManager: Process com.example.notes (pid 41000) has died\n",
+            "04-12 16:11:00.500 42000 42000 F RustStdoutStderr: fatal runtime error: Rust cannot catch foreign exceptions\n",
+        );
+
+        let entries = parse_logcat_crashes_detailed(logcat);
+        assert_eq!(entries.len(), 2);
+
+        let panic_entry = &entries[0];
+        assert_eq!(panic_entry.kind, CrashKind::NativeCrash);
+        assert_eq!(panic_entry.crash_type, "rust_panic");
+        // PID 41000 resolved to `com.example.notes` via the ActivityManager line in the same log.
+        assert_eq!(panic_entry.package, "com.example.notes");
+        assert_eq!(panic_entry.thread_name.as_deref(), Some("db-worker"));
+        assert_eq!(panic_entry.pid, Some(41000));
+        assert!(panic_entry.summary.contains("panicked at crates/app-jni/src/store.rs:92:13"));
+        assert!(!panic_entry.summary.contains("synthetic_demo_key_abcdef123456"));
+        assert!(panic_entry.summary.contains("[REDACTED]"));
+        assert_eq!(panic_entry.frames.len(), 3);
+        assert!(panic_entry.frames[0].contains("libpapz_jni::store::open_db"));
+
+        let fatal_entry = &entries[1];
+        assert_eq!(fatal_entry.kind, CrashKind::NativeCrash);
+        assert_eq!(fatal_entry.crash_type, "rust_panic");
+        assert_eq!(fatal_entry.package, "unknown");
+        assert!(fatal_entry.summary.contains("fatal runtime error:"));
+        assert_eq!(fatal_entry.frames.len(), 1);
     }
 }

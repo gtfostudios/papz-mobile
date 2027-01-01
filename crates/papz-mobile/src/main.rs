@@ -10,7 +10,9 @@ mod suite;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use mcp::{run_stdio_server, McpCapabilities, McpMode};
-use papz_mobile_adb::AudioUsage;
+use papz_mobile_adb::{
+    audit_artifact, ApkAuditReport, ArtifactKind, AuditSeverity, AudioUsage, DetailedCrashEntry,
+};
 use papz_mobile_core::{
     default_fleet_lock_dir, default_lease_store_path, default_local_approver_key_path,
     list_active_locks, now_unix_secs, parse_duration_secs, reap_stale_locks, redact_secrets,
@@ -305,33 +307,42 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         max_marks: usize,
     },
-    /// Tap by semantic ref (`tap e11`) OR raw pixel coordinates (`tap 540 1077`)
+    /// Tap by semantic ref (`tap e11`), Compose `--test-tag`, OR raw pixel coordinates (`tap 540 1077`)
     Tap {
-        /// Snapshot ref (e.g. `e11`) or raw X pixel coordinate
-        target: String,
+        /// Snapshot ref (e.g. `e11`) or raw X pixel coordinate (omit when using `--test-tag`)
+        target: Option<String>,
         /// Optional Y pixel coordinate (required when `target` is an X coordinate)
         y: Option<i32>,
+        /// Jetpack Compose `Modifier.testTag(...)` exposed via `testTagsAsResourceId = true`
+        #[arg(long)]
+        test_tag: Option<String>,
         #[arg(long)]
         long_press_ms: Option<u32>,
     },
-    /// Type text into the focused field (optionally tapping `--ref e19` and/or `--clear` first)
+    /// Type text into the focused field (optionally tapping `--ref e19` or `--test-tag` and/or `--clear` first)
     Type {
         text: String,
         /// Optional snapshot ref (e.g. `e19`) to tap before typing
         #[arg(long = "ref")]
         ref_id: Option<String>,
+        /// Optional Jetpack Compose `Modifier.testTag(...)` to tap before typing
+        #[arg(long)]
+        test_tag: Option<String>,
         /// Clear existing text in the focused field before typing
         #[arg(long)]
         clear: bool,
         #[arg(long)]
         submit: bool,
     },
-    /// Double-tap by semantic ref (`double-tap e11`) OR raw pixel coordinates (`double-tap 540 1077`)
+    /// Double-tap by semantic ref (`double-tap e11`), Compose `--test-tag`, OR raw pixel coordinates (`double-tap 540 1077`)
     DoubleTap {
-        /// Snapshot ref (e.g. `e11`) or raw X pixel coordinate
-        target: String,
+        /// Snapshot ref (e.g. `e11`) or raw X pixel coordinate (omit when using `--test-tag`)
+        target: Option<String>,
         /// Optional Y pixel coordinate (required when `target` is an X coordinate)
         y: Option<i32>,
+        /// Jetpack Compose `Modifier.testTag(...)` exposed via `testTagsAsResourceId = true`
+        #[arg(long)]
+        test_tag: Option<String>,
     },
     /// Long-press drag between two refs (`drag e1 e5`) OR pixel coordinates (`drag x1 y1 x2 y2`)
     Drag {
@@ -368,6 +379,9 @@ enum Commands {
         text: Option<String>,
         #[arg(long)]
         resource_id: Option<String>,
+        /// Jetpack Compose `Modifier.testTag(...)` exposed via `testTagsAsResourceId = true`
+        #[arg(long)]
+        test_tag: Option<String>,
         #[arg(long)]
         role: Option<String>,
         #[arg(long)]
@@ -466,10 +480,13 @@ enum Commands {
         package: String,
         tag: String,
     },
-    /// Poll UI snapshots until a node matching `query` appears (returns matched ref & coords)
+    /// Poll UI snapshots until a node matching `query` or Compose `--test-tag` appears (returns matched ref & coords)
     WaitFor {
-        /// Case-insensitive substring on label/id or exact ref (e.g. "Listening on")
-        query: String,
+        /// Case-insensitive substring on label/id or exact ref (e.g. "Listening on"; omit when using `--test-tag`)
+        query: Option<String>,
+        /// Jetpack Compose `Modifier.testTag(...)` exposed via `testTagsAsResourceId = true`
+        #[arg(long)]
+        test_tag: Option<String>,
         /// Timeout in milliseconds (default 10000)
         #[arg(long, default_value_t = 10_000)]
         timeout_ms: u64,
@@ -596,7 +613,7 @@ enum Commands {
         #[command(subcommand)]
         action: PerfAction,
     },
-    /// Collect recent secret-redacted app crashes, ANRs, and native tombstones
+    /// Collect recent secret-redacted app crashes, ANRs, native JNI tombstones, and Rust panics
     Crashes {
         /// Optional Android package filter
         #[arg(long)]
@@ -606,6 +623,14 @@ enum Commands {
         limit: usize,
         /// Max rows shown in --ai mode
         #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
+    /// Offline Android 15/16/17 16 KB page-size ELF & ZIP alignment audit for local `.apk`, `.aab`, or `.so` files
+    ApkAudit {
+        /// Local path to an `.apk`, `.aab`, or standalone `.so` artifact
+        path: PathBuf,
+        /// Max rows shown per section in `--ai` mode
+        #[arg(long, default_value_t = 30)]
         top: usize,
     },
     /// Inspect device battery, charging, and thermal throttling health
@@ -1280,6 +1305,20 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         return Ok(());
     }
 
+    if let Commands::ApkAudit { path, top } = cli.command {
+        let report = audit_artifact(&path)?;
+        print_apk_audit_report(mode, &report, top)?;
+        if !report.compliant_16kb {
+            bail!(
+                "16 KB page-size audit failed for {}: {} of {} checked 64-bit native lib(s) non-compliant",
+                report.path,
+                report.failed_libs,
+                report.checked_64bit_libs
+            );
+        }
+        return Ok(());
+    }
+
     if let Commands::ServeApk {
         apk,
         bind,
@@ -1703,56 +1742,117 @@ async fn run_cli_command(
         Commands::Tap {
             target,
             y,
+            test_tag,
             long_press_ms,
         } => {
-            let (tx, ty) = if let Some(y_coord) = y {
-                let x_coord = target.parse::<i32>().map_err(|_| {
-                    anyhow::anyhow!("expected numeric X coordinate before Y ({y_coord}), got {target:?}")
-                })?;
-                sess.tap(None, None, Some((x_coord, y_coord)), long_press_ms)
-                    .await?
+            let (target_label, (tx, ty)) = if let Some(tag) = test_tag {
+                if target.is_some() || y.is_some() {
+                    bail!("cannot combine --test-tag with positional target/coordinates");
+                }
+                let sel = UiSelector {
+                    test_tag: Some(tag.clone()),
+                    ..UiSelector::default()
+                };
+                let coords = sess
+                    .tap_ex(None, None, Some(&sel), None, false, long_press_ms)
+                    .await?;
+                (format!("test_tag:{tag}"), coords)
             } else {
-                sess.tap(None, Some(&target), None, long_press_ms).await?
+                let target_str = target.ok_or_else(|| {
+                    anyhow::anyhow!("tap requires a target ref, (x, y) coordinates, or --test-tag")
+                })?;
+                let coords = if let Some(y_coord) = y {
+                    let x_coord = target_str.parse::<i32>().map_err(|_| {
+                        anyhow::anyhow!(
+                            "expected numeric X coordinate before Y ({y_coord}), got {target_str:?}"
+                        )
+                    })?;
+                    sess.tap(None, None, Some((x_coord, y_coord)), long_press_ms)
+                        .await?
+                } else {
+                    sess.tap(None, Some(&target_str), None, long_press_ms)
+                        .await?
+                };
+                (target_str, coords)
             };
             print_simple(
                 mode,
                 "tap",
                 &format!("tapped ({tx},{ty})"),
-                json!({ "target": target, "x": tx, "y": ty }),
+                json!({ "target": target_label, "x": tx, "y": ty }),
             )?;
         }
         Commands::Type {
             text,
             ref_id,
+            test_tag,
             clear,
             submit,
         } => {
-            sess.type_text_ex(None, ref_id.as_deref(), None, &text, clear, submit)
+            if ref_id.is_some() && test_tag.is_some() {
+                bail!("cannot specify both --ref and --test-tag on `type`");
+            }
+            let sel = test_tag.as_ref().map(|tag| UiSelector {
+                test_tag: Some(tag.clone()),
+                ..UiSelector::default()
+            });
+            sess.type_text_ex(None, ref_id.as_deref(), sel.as_ref(), &text, clear, submit)
                 .await?;
             print_simple(
                 mode,
                 "type",
-                &format!("typed {} chars (clear={clear}, submit={submit})", text.chars().count()),
-                json!({ "ref": ref_id, "chars": text.chars().count(), "clear": clear, "submit": submit }),
+                &format!(
+                    "typed {} chars (clear={clear}, submit={submit})",
+                    text.chars().count()
+                ),
+                json!({
+                    "ref": ref_id,
+                    "test_tag": test_tag,
+                    "chars": text.chars().count(),
+                    "clear": clear,
+                    "submit": submit
+                }),
             )?;
         }
-        Commands::DoubleTap { target, y } => {
-            let (tx, ty) = if let Some(y_coord) = y {
-                let x_coord = target.parse::<i32>().map_err(|_| {
+        Commands::DoubleTap {
+            target,
+            y,
+            test_tag,
+        } => {
+            let (target_label, (tx, ty)) = if let Some(tag) = test_tag {
+                if target.is_some() || y.is_some() {
+                    bail!("cannot combine --test-tag with positional target/coordinates");
+                }
+                let sel = UiSelector {
+                    test_tag: Some(tag.clone()),
+                    ..UiSelector::default()
+                };
+                let coords = sess.double_tap(None, None, Some(&sel), None).await?;
+                (format!("test_tag:{tag}"), coords)
+            } else {
+                let target_str = target.ok_or_else(|| {
                     anyhow::anyhow!(
-                        "expected numeric X coordinate before Y ({y_coord}), got {target:?}"
+                        "double-tap requires a target ref, (x, y) coordinates, or --test-tag"
                     )
                 })?;
-                sess.double_tap(None, None, None, Some((x_coord, y_coord)))
-                    .await?
-            } else {
-                sess.double_tap(None, Some(&target), None, None).await?
+                let coords = if let Some(y_coord) = y {
+                    let x_coord = target_str.parse::<i32>().map_err(|_| {
+                        anyhow::anyhow!(
+                            "expected numeric X coordinate before Y ({y_coord}), got {target_str:?}"
+                        )
+                    })?;
+                    sess.double_tap(None, None, None, Some((x_coord, y_coord)))
+                        .await?
+                } else {
+                    sess.double_tap(None, Some(&target_str), None, None).await?
+                };
+                (target_str, coords)
             };
             print_simple(
                 mode,
                 "double-tap",
                 &format!("double-tapped ({tx},{ty})"),
-                json!({ "target": target, "x": tx, "y": ty }),
+                json!({ "target": target_label, "x": tx, "y": ty }),
             )?;
         }
         Commands::Drag {
@@ -1815,6 +1915,7 @@ async fn run_cli_command(
         Commands::ScrollTo {
             text,
             resource_id,
+            test_tag,
             role,
             regex,
             index,
@@ -1828,6 +1929,7 @@ async fn run_cli_command(
             let sel = UiSelector {
                 text,
                 resource_id,
+                test_tag,
                 role,
                 regex,
                 index,
@@ -2628,10 +2730,26 @@ async fn run_cli_command(
         }
         Commands::WaitFor {
             query,
+            test_tag,
             timeout_ms,
             poll_ms,
         } => {
-            let m = sess.wait_for(None, &query, timeout_ms, poll_ms).await?;
+            let m = if let Some(tag) = test_tag {
+                if query.is_some() {
+                    bail!("cannot combine positional query with --test-tag on `wait-for`");
+                }
+                let sel = UiSelector {
+                    test_tag: Some(tag),
+                    ..UiSelector::default()
+                };
+                sess.wait_for_selector(None, &sel, timeout_ms, poll_ms)
+                    .await?
+            } else {
+                let q = query.ok_or_else(|| {
+                    anyhow::anyhow!("wait-for requires a positional query or --test-tag")
+                })?;
+                sess.wait_for(None, &q, timeout_ms, poll_ms).await?
+            };
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&m)?),
                 OutputMode::Ai => println!(
@@ -3132,51 +3250,11 @@ async fn run_cli_command(
             top,
         } => {
             let crashes = sess
-                .collect_crashes(None, package.as_deref(), Some(limit))
+                .collect_crashes_detailed(None, package.as_deref(), Some(limit))
                 .await?;
-            match mode {
-                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&crashes)?),
-                OutputMode::Ai => {
-                    let total = crashes.len();
-                    let shown = total.min(top.max(1));
-                    println!(
-                        "@papz-mobile cmd=crashes total={} pkg={}",
-                        total,
-                        sanitize_field(package.as_deref().unwrap_or("*"))
-                    );
-                    println!("#crashes[{shown}/{total}]\tkind\ttimestamp\tpackage\tsummary");
-                    for c in crashes.iter().take(shown) {
-                        println!(
-                            "{:?}\t{}\t{}\t{}",
-                            c.kind,
-                            sanitize_field(&c.timestamp),
-                            sanitize_field(&c.package),
-                            sanitize_field(&c.summary)
-                        );
-                    }
-                    if total > shown {
-                        println!(
-                            "> omitted={} next=\"papz-mobile crashes --limit {} --top {} --ai\"",
-                            total - shown,
-                            limit,
-                            total
-                        );
-                    }
-                }
-                OutputMode::Human => {
-                    if crashes.is_empty() {
-                        println!("No recent crashes or ANRs found.");
-                    } else {
-                        for c in &crashes {
-                            println!(
-                                "  [{:?}] {} ({}) — {}",
-                                c.kind, c.timestamp, c.package, c.summary
-                            );
-                        }
-                    }
-                }
-            }
+            print_crashes_report(mode, &crashes, package.as_deref(), limit, top)?;
         }
+        Commands::ApkAudit { .. } => unreachable!("handled offline before MobileSession init"),
         Commands::Health => {
             let h = sess.collect_system_health(None).await?;
             match mode {
@@ -5232,18 +5310,12 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
             }
             if !report.recent_crashes.is_empty() {
                 println!(
-                    "#crashes[{}/{}]\tkind\ttimestamp\tpackage\tsummary",
+                    "#crashes[{}/{}]\tkind\tcrash_type\tsignal\tfaulting_lib\ttimestamp\tpackage\tsummary\tabort_message\tframes",
                     report.recent_crashes.len(),
                     report.recent_crashes.len()
                 );
                 for c in &report.recent_crashes {
-                    println!(
-                        "{:?}\t{}\t{}\t{}",
-                        c.kind,
-                        sanitize_field(&c.timestamp),
-                        sanitize_field(&c.package),
-                        sanitize_field(&c.summary)
-                    );
+                    println!("{}", format_crash_ai_row(c));
                 }
             }
         }
@@ -5274,10 +5346,7 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
             if !report.recent_crashes.is_empty() {
                 println!("Recent crashes ({}):", report.recent_crashes.len());
                 for c in &report.recent_crashes {
-                    println!(
-                        "  [{:?}] {} ({}) — {}",
-                        c.kind, c.timestamp, c.package, c.summary
-                    );
+                    print_crash_human_item(c);
                 }
             }
             if let Some(trace) = &report.trace_path {
@@ -5291,6 +5360,258 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
                 );
             } else if let Some(err) = &report.video_error {
                 println!("Video recording error: {err}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_crash_ai_row(c: &DetailedCrashEntry) -> String {
+    let frames_preview = if c.frames.is_empty() {
+        "-".to_string()
+    } else {
+        c.frames
+            .iter()
+            .take(3)
+            .map(|f| sanitize_field(f))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    format!(
+        "{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        c.kind,
+        sanitize_field(&c.crash_type),
+        sanitize_field(c.signal.as_deref().unwrap_or("-")),
+        sanitize_field(c.faulting_lib.as_deref().unwrap_or("-")),
+        sanitize_field(&c.timestamp),
+        sanitize_field(&c.package),
+        sanitize_field(&c.summary),
+        sanitize_field(c.abort_message.as_deref().unwrap_or("-")),
+        frames_preview
+    )
+}
+
+fn print_crash_human_item(c: &DetailedCrashEntry) {
+    let mut meta = vec![c.crash_type.as_str()];
+    if let Some(sig) = c.signal.as_deref() {
+        meta.push(sig);
+    }
+    if let Some(lib) = c.faulting_lib.as_deref() {
+        meta.push(lib);
+    }
+    println!(
+        "  [{:?} | {}] {} ({}) — {}",
+        c.kind,
+        meta.join(", "),
+        c.timestamp,
+        c.package,
+        c.summary
+    );
+    if let Some(abort) = c.abort_message.as_deref() {
+        println!("    abort: {abort}");
+    }
+    for frame in c.frames.iter().take(5) {
+        println!("    {frame}");
+    }
+}
+
+fn format_crashes_ai(
+    crashes: &[DetailedCrashEntry],
+    package: Option<&str>,
+    limit: usize,
+    top: usize,
+) -> String {
+    let mut out = String::new();
+    let total = crashes.len();
+    let shown = total.min(top.max(1));
+    out.push_str(&format!(
+        "@papz-mobile cmd=crashes total={} pkg={}\n",
+        total,
+        sanitize_field(package.unwrap_or("*"))
+    ));
+    out.push_str(&format!(
+        "#crashes[{shown}/{total}]\tkind\tcrash_type\tsignal\tfaulting_lib\ttimestamp\tpackage\tsummary\tabort_message\tframes\n"
+    ));
+    for c in crashes.iter().take(shown) {
+        out.push_str(&format_crash_ai_row(c));
+        out.push('\n');
+    }
+    if total > shown {
+        out.push_str(&format!(
+            "> omitted={} next=\"papz-mobile crashes --limit {} --top {} --ai\"\n",
+            total - shown,
+            limit,
+            total
+        ));
+    }
+    out
+}
+
+fn print_crashes_report(
+    mode: OutputMode,
+    crashes: &[DetailedCrashEntry],
+    package: Option<&str>,
+    limit: usize,
+    top: usize,
+) -> Result<()> {
+    match mode {
+        OutputMode::Json => println!("{}", serde_json::to_string_pretty(crashes)?),
+        OutputMode::Ai => print!("{}", format_crashes_ai(crashes, package, limit, top)),
+        OutputMode::Human => {
+            if crashes.is_empty() {
+                println!("No recent crashes or ANRs found.");
+            } else {
+                for c in crashes {
+                    print_crash_human_item(c);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn artifact_kind_str(kind: ArtifactKind) -> &'static str {
+    match kind {
+        ArtifactKind::Apk => "apk",
+        ArtifactKind::Aab => "aab",
+        ArtifactKind::Elf => "elf",
+    }
+}
+
+fn audit_severity_str(sev: AuditSeverity) -> &'static str {
+    match sev {
+        AuditSeverity::Error => "error",
+        AuditSeverity::Warning => "warning",
+        AuditSeverity::Info => "info",
+    }
+}
+
+fn format_apk_audit_ai(report: &ApkAuditReport, top: usize) -> String {
+    let mut out = String::new();
+    let status = if report.compliant_16kb { "PASS" } else { "FAIL" };
+    let cap = top.max(1);
+    out.push_str(&format!(
+        "@papz-mobile cmd=apk-audit status={} kind={} compliant_16kb={} total_libs={} checked_64bit={} failed_libs={} exempt_32bit={} findings={} path={}\n",
+        status,
+        artifact_kind_str(report.artifact_kind),
+        report.compliant_16kb,
+        report.total_native_libs,
+        report.checked_64bit_libs,
+        report.failed_libs,
+        report.exempt_32bit_libs,
+        report.findings.len(),
+        sanitize_field(&report.path)
+    ));
+
+    // Surface failing libraries first when clipping so non-compliant targets are never omitted.
+    let mut ordered_libs: Vec<_> = report.libs.iter().collect();
+    if ordered_libs.len() > cap {
+        ordered_libs.sort_by_key(|lib| lib.passed);
+    }
+    let libs_total = ordered_libs.len();
+    let libs_shown = libs_total.min(cap);
+    out.push_str(&format!(
+        "#libs[{libs_shown}/{libs_total}]\tentry_path\tabi\t64bit\tmin_load_align\telf_16kb_ok\tzip_offset\tzip_16kb_aligned\tzip_4kb_only\tpassed\n"
+    ));
+    for lib in ordered_libs.into_iter().take(libs_shown) {
+        let zip_aligned = lib
+            .zip_16kb_aligned
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            sanitize_field(&lib.entry_path),
+            sanitize_field(&lib.abi),
+            lib.is_64bit,
+            fmt_opt_u64(lib.min_load_align),
+            lib.elf_16kb_ok,
+            fmt_opt_u64(lib.zip_data_offset),
+            zip_aligned,
+            lib.zip_4kb_only,
+            lib.passed
+        ));
+    }
+    if libs_total > libs_shown {
+        out.push_str(&format!(
+            "> omitted_libs={} next=\"papz-mobile apk-audit {} --top {} --ai\"\n",
+            libs_total - libs_shown,
+            sanitize_field(&report.path),
+            libs_total
+        ));
+    }
+
+    let findings_total = report.findings.len();
+    let findings_shown = findings_total.min(cap);
+    if findings_total > 0 {
+        out.push_str(&format!(
+            "#findings[{findings_shown}/{findings_total}]\tseverity\tcode\tabi\tentry_path\tmessage\n"
+        ));
+        for f in report.findings.iter().take(findings_shown) {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                audit_severity_str(f.severity),
+                sanitize_field(&f.code),
+                sanitize_field(f.abi.as_deref().unwrap_or("-")),
+                sanitize_field(f.entry_path.as_deref().unwrap_or("-")),
+                sanitize_field(&f.message)
+            ));
+        }
+        if findings_total > findings_shown {
+            out.push_str(&format!(
+                "> omitted_findings={} next=\"papz-mobile apk-audit {} --top {} --ai\"\n",
+                findings_total - findings_shown,
+                sanitize_field(&report.path),
+                findings_total
+            ));
+        }
+    }
+    out
+}
+
+fn print_apk_audit_report(mode: OutputMode, report: &ApkAuditReport, top: usize) -> Result<()> {
+    match mode {
+        OutputMode::Json => println!("{}", serde_json::to_string_pretty(report)?),
+        OutputMode::Ai => print!("{}", format_apk_audit_ai(report, top)),
+        OutputMode::Human => {
+            let status = if report.compliant_16kb { "PASS" } else { "FAIL" };
+            println!(
+                "16 KB Page-Size Audit: {} ({})",
+                status,
+                artifact_kind_str(report.artifact_kind)
+            );
+            println!("  Path:        {}", report.path);
+            println!(
+                "  Native libs: {} total, {} 64-bit checked, {} failed, {} 32-bit exempt",
+                report.total_native_libs,
+                report.checked_64bit_libs,
+                report.failed_libs,
+                report.exempt_32bit_libs
+            );
+            for lib in &report.libs {
+                let badge = if lib.passed { "OK" } else { "FAIL" };
+                let align_str = lib
+                    .min_load_align
+                    .map(|a| format!("{a}B"))
+                    .unwrap_or_else(|| "none".to_string());
+                let zip_str = match (lib.zip_data_offset, lib.zip_16kb_aligned) {
+                    (Some(off), Some(ok)) => {
+                        let extra = if lib.zip_4kb_only { ", 4KB-only" } else { "" };
+                        format!(", zip_off={off} (16KB={ok}{extra})")
+                    }
+                    _ => String::new(),
+                };
+                println!(
+                    "  [{badge:<4}] {} [{}] 64bit={} PT_LOAD_align={}{}",
+                    lib.entry_path, lib.abi, lib.is_64bit, align_str, zip_str
+                );
+            }
+            if !report.findings.is_empty() {
+                println!("  Findings ({}):", report.findings.len());
+                for f in &report.findings {
+                    let sev = audit_severity_str(f.severity).to_ascii_uppercase();
+                    let loc = f.entry_path.as_deref().unwrap_or("-");
+                    println!("    [{sev}] {} ({loc}): {}", f.code, f.message);
+                }
             }
         }
     }
@@ -5896,5 +6217,187 @@ mod tests {
             }
             other => panic!("unexpected fleet run parse: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_compose_test_tag_and_apk_audit_subcommands() {
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "scroll-to",
+            "--test-tag",
+            "settings_row",
+            "--direction",
+            "up",
+            "--ai",
+        ]) {
+            Commands::ScrollTo {
+                test_tag,
+                direction,
+                ..
+            } => {
+                assert_eq!(test_tag.as_deref(), Some("settings_row"));
+                assert_eq!(direction, "up");
+            }
+            other => panic!("unexpected scroll-to parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&["papz-mobile", "tap", "--test-tag", "login_submit"]) {
+            Commands::Tap {
+                target,
+                y,
+                test_tag,
+                ..
+            } => {
+                assert!(target.is_none());
+                assert!(y.is_none());
+                assert_eq!(test_tag.as_deref(), Some("login_submit"));
+            }
+            other => panic!("unexpected tap --test-tag parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "double-tap",
+            "--test-tag",
+            "gallery_card",
+        ]) {
+            Commands::DoubleTap {
+                target,
+                y,
+                test_tag,
+            } => {
+                assert!(target.is_none());
+                assert!(y.is_none());
+                assert_eq!(test_tag.as_deref(), Some("gallery_card"));
+            }
+            other => panic!("unexpected double-tap --test-tag parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "type",
+            "--test-tag",
+            "email_field",
+            "--clear",
+            "qa@example.com",
+        ]) {
+            Commands::Type {
+                text,
+                ref_id,
+                test_tag,
+                clear,
+                ..
+            } => {
+                assert_eq!(text, "qa@example.com");
+                assert!(ref_id.is_none());
+                assert_eq!(test_tag.as_deref(), Some("email_field"));
+                assert!(clear);
+            }
+            other => panic!("unexpected type --test-tag parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "wait-for",
+            "--test-tag",
+            "dashboard_ready",
+            "--timeout-ms",
+            "5000",
+        ]) {
+            Commands::WaitFor {
+                query,
+                test_tag,
+                timeout_ms,
+                ..
+            } => {
+                assert!(query.is_none());
+                assert_eq!(test_tag.as_deref(), Some("dashboard_ready"));
+                assert_eq!(timeout_ms, 5000);
+            }
+            other => panic!("unexpected wait-for --test-tag parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "apk-audit",
+            "app-release.apk",
+            "--top",
+            "15",
+            "--ai",
+        ]) {
+            Commands::ApkAudit { path, top } => {
+                assert_eq!(path, PathBuf::from("app-release.apk"));
+                assert_eq!(top, 15);
+            }
+            other => panic!("unexpected apk-audit parse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ai_formatters_surface_jni_crash_details_and_16kb_apk_audit() {
+        let crashes = vec![DetailedCrashEntry {
+            kind: papz_mobile_core::CrashKind::NativeCrash,
+            crash_type: "native_jni".to_string(),
+            timestamp: "2026-01-01 12:00:00".to_string(),
+            package: "com.example.jni".to_string(),
+            summary: "SIGABRT in libapp_jni.so".to_string(),
+            stack_excerpt: "#00 pc 0x1234 libapp_jni.so".to_string(),
+            signal: Some("SIGABRT".to_string()),
+            abort_message: Some("JNI DETECTED ERROR IN APPLICATION".to_string()),
+            faulting_lib: Some("libapp_jni.so".to_string()),
+            abi: Some("arm64".to_string()),
+            build_fingerprint: None,
+            pid: Some(4242),
+            tid: Some(4242),
+            thread_name: Some("main".to_string()),
+            frames: vec![
+                "#00 pc 00001234 libapp_jni.so (rust_entry+16)".to_string(),
+                "#01 pc 00005678 libart.so".to_string(),
+            ],
+        }];
+        let ai_crashes = format_crashes_ai(&crashes, Some("com.example.jni"), 10, 10);
+        assert!(ai_crashes.contains("@papz-mobile cmd=crashes total=1 pkg=com.example.jni"));
+        assert!(ai_crashes.contains("crash_type\tsignal\tfaulting_lib"));
+        assert!(ai_crashes.contains("native_jni\tSIGABRT\tlibapp_jni.so"));
+        assert!(ai_crashes.contains("JNI DETECTED ERROR IN APPLICATION"));
+        assert!(ai_crashes.contains("#00 pc 00001234 libapp_jni.so"));
+
+        let report = ApkAuditReport {
+            path: "app-release.apk".to_string(),
+            artifact_kind: ArtifactKind::Apk,
+            compliant_16kb: false,
+            total_native_libs: 1,
+            checked_64bit_libs: 1,
+            failed_libs: 1,
+            exempt_32bit_libs: 0,
+            libs: vec![papz_mobile_adb::NativeLibAudit {
+                entry_path: "lib/arm64-v8a/libcore.so".to_string(),
+                abi: "arm64-v8a".to_string(),
+                elf_class: 2,
+                e_machine: 183,
+                is_64bit: true,
+                requires_16kb: true,
+                load_segment_count: 2,
+                min_load_align: Some(4_096),
+                elf_16kb_ok: false,
+                compression_method: Some(0),
+                zip_data_offset: Some(12_288),
+                zip_16kb_aligned: Some(false),
+                zip_4kb_only: true,
+                passed: false,
+            }],
+            findings: vec![papz_mobile_adb::AuditFinding {
+                severity: AuditSeverity::Error,
+                code: "elf_pt_load_underaligned".to_string(),
+                entry_path: Some("lib/arm64-v8a/libcore.so".to_string()),
+                abi: Some("arm64-v8a".to_string()),
+                message: "min PT_LOAD p_align is 4096 bytes (< 16384)".to_string(),
+            }],
+        };
+        let ai_audit = format_apk_audit_ai(&report, 30);
+        assert!(ai_audit.contains("@papz-mobile cmd=apk-audit status=FAIL kind=apk compliant_16kb=false"));
+        assert!(ai_audit.contains("checked_64bit=1 failed_libs=1"));
+        assert!(ai_audit.contains("lib/arm64-v8a/libcore.so\tarm64-v8a\ttrue\t4096\tfalse\t12288\tfalse\ttrue\tfalse"));
+        assert!(ai_audit.contains("error\telf_pt_load_underaligned\tarm64-v8a"));
     }
 }

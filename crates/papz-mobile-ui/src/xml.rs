@@ -45,6 +45,8 @@ pub struct UiSelector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default)]
     pub index: usize,
@@ -1451,8 +1453,27 @@ impl MiniRegex {
     }
 }
 
+/// Matches a Jetpack Compose `Modifier.testTag(...)` locator against a `UiNode`.
+///
+/// Matches when `resource_id` equals `tag` (bare Compose tag exposed via
+/// `Modifier.semantics { testTagsAsResourceId = true }`) or ends with `:{tag}` / `/{tag}`
+/// (package-qualified Android resource IDs). When `resource_id` is empty, falls back to exact
+/// `content_desc` matching (including XML `content-desc`-only nodes promoted into `label` by
+/// `walk_node`).
+fn matches_test_tag(node: &UiNode, tag: &str) -> bool {
+    if !node.resource_id.is_empty() {
+        return node.resource_id == tag
+            || node
+                .resource_id
+                .strip_suffix(tag)
+                .is_some_and(|prefix| prefix.ends_with(':') || prefix.ends_with('/'));
+    }
+    node.content_desc == tag || (node.content_desc.is_empty() && node.label == tag)
+}
+
 /// Resolves a node in `snap` matching a stable `UiSelector` (`text`, `regex`, `resource_id`,
-/// `role`, `checked`, `enabled`, `index`, and spatial relations `below`/`above`/`left_of`/`right_of`).
+/// `test_tag`, `role`, `checked`, `enabled`, `index`, and spatial relations
+/// `below`/`above`/`left_of`/`right_of`).
 ///
 /// Exact case-insensitive text matches take precedence over substring matches when `text` is set.
 /// When relational predicates are specified, anchor nodes are resolved first, candidates are
@@ -1488,6 +1509,11 @@ fn find_by_selector_inner<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(shorten_resource_id);
+    let want_test_tag = sel
+        .test_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let want_role = sel
         .role
         .as_deref()
@@ -1502,6 +1528,7 @@ fn find_by_selector_inner<'a>(
     if want_text.is_none()
         && want_regex.is_none()
         && want_id.is_none()
+        && want_test_tag.is_none()
         && want_role.is_none()
         && sel.checked.is_none()
         && sel.enabled.is_none()
@@ -1550,6 +1577,11 @@ fn find_by_selector_inner<'a>(
         }
         if let Some(id) = want_id.as_deref() {
             if !n.resource_id.eq_ignore_ascii_case(id) {
+                return false;
+            }
+        }
+        if let Some(tag) = want_test_tag {
+            if !matches_test_tag(n, tag) {
                 return false;
             }
         }
@@ -2125,11 +2157,194 @@ mod tests {
     }
 
     #[test]
+    fn find_by_selector_matches_compose_test_tag_variants() {
+        let xml = r#"<hierarchy>
+  <node text="Sign In" resource-id="login_btn" class="android.view.View" package="com.example.app" clickable="true" bounds="[40,200][500,320]" />
+  <node text="Submit" resource-id="com.example.app:id/submit_btn" class="android.widget.Button" package="com.example.app" clickable="true" bounds="[40,360][500,480]" />
+  <node text="Duplicate Suffix" resource-id="my_login_btn" class="android.view.View" package="com.example.app" clickable="true" bounds="[40,520][500,640]" />
+  <node text="Continue" content-desc="desc_fallback_tag" resource-id="" class="android.view.View" package="com.example.app" clickable="true" bounds="[40,680][500,800]" />
+  <node text="" content-desc="icon_close_tag" resource-id="" class="android.view.View" package="com.example.app" clickable="true" bounds="[900,80][1040,220]" />
+  <node text="Shadowed" content-desc="shadowed_tag" resource-id="com.example.app:id/other_id" class="android.view.View" package="com.example.app" clickable="true" bounds="[40,840][500,960]" />
+</hierarchy>"#;
+
+        let policy = test_policy();
+        let mut snap = parse_android_ui_xml(xml, &policy, ParseUiOptions::default()).unwrap();
+
+        // Add raw unshortened `pkg:id/tag`, `pkg:tag`, and direct `content_desc` nodes to cover
+        // snapshots constructed outside XML parsing (or non-`:id/` separators).
+        snap.nodes.push(UiNode {
+            ref_id: "e7".to_string(),
+            role: "button".to_string(),
+            label: "Profile".to_string(),
+            content_desc: String::new(),
+            resource_id: "com.example.app:id/profile_btn".to_string(),
+            class_name: "android.view.View".to_string(),
+            package: "com.example.app".to_string(),
+            bounds: Rect::new(40, 1000, 500, 1120),
+            depth: 1,
+            clickable: true,
+            editable: false,
+            scrollable: false,
+            checkable: false,
+            checked: false,
+            enabled: true,
+            focused: false,
+            selected: false,
+            password: false,
+        });
+        snap.nodes.push(UiNode {
+            ref_id: "e8".to_string(),
+            role: "button".to_string(),
+            label: "Settings".to_string(),
+            content_desc: String::new(),
+            resource_id: "com.example.app:settings_btn".to_string(),
+            class_name: "android.view.View".to_string(),
+            package: "com.example.app".to_string(),
+            bounds: Rect::new(40, 1160, 500, 1280),
+            depth: 1,
+            clickable: true,
+            editable: false,
+            scrollable: false,
+            checkable: false,
+            checked: false,
+            enabled: true,
+            focused: false,
+            selected: false,
+            password: false,
+        });
+        snap.nodes.push(UiNode {
+            ref_id: "e9".to_string(),
+            role: "button".to_string(),
+            label: String::new(),
+            content_desc: "direct_desc_tag".to_string(),
+            resource_id: String::new(),
+            class_name: "android.view.View".to_string(),
+            package: "com.example.app".to_string(),
+            bounds: Rect::new(40, 1320, 500, 1440),
+            depth: 1,
+            clickable: true,
+            editable: false,
+            scrollable: false,
+            checkable: false,
+            checked: false,
+            enabled: true,
+            focused: false,
+            selected: false,
+            password: false,
+        });
+
+        // 1. Exact bare Compose testTag (`testTagsAsResourceId = true`).
+        let bare = find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("login_btn".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(bare.label, "Sign In");
+
+        // Must NOT match an unrelated suffix like `my_login_btn` when searching `login_btn` at index 1.
+        assert!(find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("login_btn".to_string()),
+                index: 1,
+                ..UiSelector::default()
+            },
+        )
+        .is_none());
+
+        // 2. Package-qualified Android resource-id (both XML-shortened and raw `/{tag}` / `:{tag}`).
+        let xml_qualified = find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("submit_btn".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(xml_qualified.label, "Submit");
+
+        let slash_qualified = find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("profile_btn".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(slash_qualified.ref_id, "e7");
+
+        let colon_qualified = find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("settings_btn".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(colon_qualified.ref_id, "e8");
+
+        // 3. content-desc fallback when resource_id is empty (text+desc, desc-only XML, direct struct).
+        let desc_with_text = find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("desc_fallback_tag".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(desc_with_text.label, "Continue");
+
+        let desc_only_xml = find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("icon_close_tag".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(desc_only_xml.label, "icon_close_tag");
+
+        let direct_desc = find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("direct_desc_tag".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(direct_desc.ref_id, "e9");
+
+        // When resource_id is non-empty, content_desc fallback MUST NOT trigger.
+        assert!(find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("shadowed_tag".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .is_none());
+
+        // When content_desc is distinct from label, label MUST NOT falsely match test_tag.
+        assert!(find_by_selector(
+            &snap,
+            &UiSelector {
+                test_tag: Some("Continue".to_string()),
+                ..UiSelector::default()
+            },
+        )
+        .is_none());
+    }
+
+    #[test]
     fn ui_selector_serde_remains_backwards_compatible() {
         let legacy = UiSelector {
             text: Some("Save".to_string()),
             ..UiSelector::default()
         };
+        assert!(legacy.test_tag.is_none());
         let rendered = format!("{legacy:?}");
         assert!(rendered.contains("Save"));
     }

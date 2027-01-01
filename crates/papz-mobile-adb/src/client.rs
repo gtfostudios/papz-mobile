@@ -995,6 +995,16 @@ impl AndroidDevice {
         crate::telemetry::collect_crashes(self, package, limit).await
     }
 
+    /// Collects recent app crashes, ANRs, native JNI tombstones, and Rust panics with structured
+    /// metadata (`crash_type`, `signal`, `faulting_lib`, `frames`, all secret-redacted).
+    pub async fn collect_crashes_detailed(
+        &self,
+        package: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::telemetry::DetailedCrashEntry>, AdbError> {
+        crate::telemetry::collect_crashes_detailed(self, package, limit).await
+    }
+
     /// Resets the rolling frame-timing window for `package` (`dumpsys gfxinfo <pkg> reset`).
     pub async fn reset_gfxinfo(&self, package: &str) -> Result<(), AdbError> {
         crate::telemetry::reset_gfxinfo(self, package).await
