@@ -12,6 +12,7 @@
 
 pub mod driver;
 pub mod error;
+pub mod host;
 pub mod lockdown;
 pub mod plist;
 pub mod rsd;
@@ -21,6 +22,10 @@ pub mod xctest;
 
 pub use driver::{discover_ios_devices, IosDevice, IosDiscoveredDevice, IosTarget};
 pub use error::IosError;
+pub use host::{
+    host_stack_capabilities, host_stack_enabled, host_stack_status, HostProviderConfig,
+    HostStackCapabilities, HostStackStatus, UsbmuxdConfigSource, UsbmuxdTarget,
+};
 pub use lockdown::{
     encode_lockdown_frame, parse_device_values, read_lockdown_plist, write_lockdown_plist,
     IosDeviceDetails, LockdownClient, LockdownServiceDescriptor, LOCKDOWN_PORT,

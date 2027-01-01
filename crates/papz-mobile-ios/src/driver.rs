@@ -75,6 +75,7 @@ pub struct IosDevice {
     product_type: Option<String>,
     ddi_train: DdiTrain,
     prefer_coredevice_native: bool,
+    dvt_screenshot_fallback: bool,
 }
 
 impl IosDevice {
@@ -88,6 +89,7 @@ impl IosDevice {
             product_type: None,
             ddi_train: DdiTrain::Unknown,
             prefer_coredevice_native: true,
+            dvt_screenshot_fallback: false,
         }
     }
 
@@ -104,6 +106,7 @@ impl IosDevice {
             product_type: None,
             ddi_train: DdiTrain::Unknown,
             prefer_coredevice_native: true,
+            dvt_screenshot_fallback: false,
         }
     }
 
@@ -126,6 +129,7 @@ impl IosDevice {
             product_type: None,
             ddi_train: DdiTrain::Unknown,
             prefer_coredevice_native: true,
+            dvt_screenshot_fallback: false,
         }
     }
 
@@ -143,6 +147,7 @@ impl IosDevice {
             product_type: None,
             ddi_train: DdiTrain::Unknown,
             prefer_coredevice_native: true,
+            dvt_screenshot_fallback: false,
         }
     }
 
@@ -182,6 +187,58 @@ impl IosDevice {
     pub const fn with_prefer_coredevice_native(mut self, prefer: bool) -> Self {
         self.prefer_coredevice_native = prefer;
         self
+    }
+
+    /// Enables or disables automatic DVT `ScreenshotClient` fallback on USB targets when
+    /// `PapzIosRunner` is unavailable (requires `--features idevice-host`).
+    #[must_use]
+    pub const fn with_dvt_screenshot_fallback(mut self, enabled: bool) -> Self {
+        self.dvt_screenshot_fallback = enabled;
+        self
+    }
+
+    /// Returns `true` when the crate was built with `--features idevice-host`.
+    #[must_use]
+    pub const fn host_stack_enabled() -> bool {
+        crate::host::host_stack_enabled()
+    }
+
+    /// Captures a screenshot directly via DVT `ScreenshotClient` on physical USB devices (zero
+    /// companion runner RAM; requires `--features idevice-host`).
+    ///
+    /// # Errors
+    /// Returns [`IosError::Unsupported`] on non-USB targets or when `idevice-host` is disabled.
+    pub async fn capture_dvt_screenshot_png(&self) -> Result<Vec<u8>, IosError> {
+        match &self.target {
+            IosTarget::PhysicalUsb { udid, .. } => {
+                let config = crate::host::HostProviderConfig::from_env()?;
+                crate::host::native_dvt::capture_dvt_screenshot_usb(Some(udid), &config).await
+            }
+            IosTarget::Simulator { .. } | IosTarget::DirectRunner { .. } => {
+                Err(IosError::Unsupported(
+                    "DVT screenshot capture is only supported on physical USB iOS targets"
+                        .to_string(),
+                ))
+            }
+        }
+    }
+
+    /// Captures a screenshot via the standard driver path, falling back to DVT `ScreenshotClient`
+    /// on physical USB targets when `--features idevice-host` is compiled in and the runner fails.
+    pub async fn capture_screenshot_png_with_dvt_fallback(
+        &self,
+        display_id: Option<u32>,
+    ) -> Result<Vec<u8>, IosError> {
+        match self.capture_screenshot_png(display_id).await {
+            Ok(png) => Ok(png),
+            Err(runner_err)
+                if matches!(self.target, IosTarget::PhysicalUsb { .. })
+                    && Self::host_stack_enabled() =>
+            {
+                self.capture_dvt_screenshot_png().await.or(Err(runner_err))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns the underlying [`IosTarget`].
@@ -511,9 +568,14 @@ impl DeviceDriver for IosDevice {
                 Ok(png) => Ok(png),
                 Err(_) => self.runner_client().screenshot_png().await,
             },
-            IosTarget::PhysicalUsb { .. } | IosTarget::DirectRunner { .. } => {
-                self.runner_client().screenshot_png().await
-            }
+            IosTarget::PhysicalUsb { .. } => match self.runner_client().screenshot_png().await {
+                Ok(png) => Ok(png),
+                Err(err) if self.dvt_screenshot_fallback && Self::host_stack_enabled() => {
+                    self.capture_dvt_screenshot_png().await.or(Err(err))
+                }
+                Err(err) => Err(err),
+            },
+            IosTarget::DirectRunner { .. } => self.runner_client().screenshot_png().await,
         }
     }
 

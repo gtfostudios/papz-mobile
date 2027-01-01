@@ -56,4 +56,49 @@ pub enum IosError {
     /// Requested capability is unsupported on the bound iOS target or OS version.
     #[error("unsupported on this iOS target: {0}")]
     Unsupported(String),
+
+    /// Host-side iOS protocol error returned by the optional `idevice` adapter layer.
+    #[error("iOS host stack error ({context}): {message}")]
+    HostStack {
+        context: &'static str,
+        message: String,
+    },
+}
+
+impl IosError {
+    /// Returns a consistent diagnostic error when a runtime `idevice-host` operation is invoked
+    /// without `--features idevice-host` compiled in.
+    #[must_use]
+    pub fn idevice_host_disabled(operation: &str) -> Self {
+        Self::Unsupported(format!(
+            "{operation} requires the `idevice-host` Cargo feature (rebuild with `--features idevice-host`)"
+        ))
+    }
+
+    /// Maps an `idevice::IdeviceError` into [`IosError`] while preserving timeout and
+    /// `usbmuxd`-availability semantics.
+    #[cfg(feature = "idevice-host")]
+    pub(crate) fn from_idevice(context: &'static str, err: idevice::IdeviceError) -> Self {
+        match err {
+            idevice::IdeviceError::Socket(io_err)
+                if io_err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Self::Timeout(format!("{context}: {io_err}"))
+            }
+            idevice::IdeviceError::Socket(io_err) => Self::Io(io_err),
+            idevice::IdeviceError::XcTestTimeout(secs) => {
+                Self::Timeout(format!("{context}: XCTest timed out after {secs:.1}s"))
+            }
+            idevice::IdeviceError::TestRunnerTimeout => {
+                Self::Timeout(format!("{context}: test runner timed out"))
+            }
+            idevice::IdeviceError::Usbmuxd(usbmux_err) => {
+                Self::UsbmuxdUnavailable(format!("{context}: {usbmux_err}"))
+            }
+            other => Self::HostStack {
+                context,
+                message: other.to_string(),
+            },
+        }
+    }
 }
