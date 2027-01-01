@@ -12,24 +12,31 @@ use papz_mobile_adb::{
 use papz_mobile_core::{
     assign_broadcast, assign_shards_round_robin, atomic_write_file, default_fleet_lock_dir,
     default_lease_store_path, default_local_approver_key_path, ensure_confined_output_path,
-    now_unix_secs, redact_secrets, scrub_untrusted_text, try_acquire_device_lock, CidrSet,
-    CoordScaleHint, CoordUnit, CropRegion, DeviceDetails, DeviceDriver, DeviceFleetLock,
+    is_pid_alive, now_unix_secs, redact_secrets, scrub_untrusted_text, try_acquire_device_lock,
+    CidrSet, CoordScaleHint, CoordUnit, CropRegion, DeviceDetails, DeviceDriver, DeviceFleetLock,
     DeviceInfo, DeviceLease, DeviceOrientation, DeviceState, FleetDeviceOutcome, FleetDeviceTarget,
-    FleetRunReport, FleetShardAssignment, GfxStats, LeaseScope, LocalApproverKey, MemInfoMetrics,
-    MobileConfig, MobileKey, Platform, PolicyGuard, RecordingState, Rect, SessionLeaseStore,
-    StartupMetrics, SwipeDirection, SystemHealth, SystemStateExt, Transport, TrustedApprover,
-    UiNode, UiSnapshot, VideoStreamConfig, VirtualDisplaySpec, DEFAULT_LOCK_TTL_SECS,
+    FleetRunReport, FleetShardAssignment, GfxStats, LaunchState, LeaseScope, LocalApproverKey,
+    MemInfoMetrics, MobileConfig, MobileKey, Platform, PolicyGuard, RecordingState, Rect,
+    SessionLeaseStore, StartupMetrics, SwipeDirection, SystemHealth, SystemStateExt, TelemetryExt,
+    TelemetrySummary, Transport, TrustedApprover, UiNode, UiSnapshot, VideoStreamConfig,
+    VirtualDisplaySpec, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::{v4l2_camera_hint, EmulatorClient, EmulatorSensor};
 use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
 };
 use papz_mobile_ios::{
-    detect_ddi_train, discover_ios_devices, inspect_local_ddi_cache, is_memory_constrained_product,
-    negotiate_ios_capabilities, product_type_default_scale, scale_rect_pt_to_px,
-    simctl as ios_simctl, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain, IosCapabilities,
-    IosDevice, IosDeviceDetails, IosDisplayBackend, IosInputBackend, IosSimulator,
-    IosVoiceSttBackend, LockdownClient, PapzIosRunnerClient, RunnerHealth, UsbmuxEndpoint,
+    detect_ddi_train, discover_ios_devices,
+    host::{
+        host_stack_enabled,
+        installer::{list_installed_apps, AppFilter},
+        parse_usbmuxd_target, HostProviderConfig,
+    },
+    inspect_local_ddi_cache, is_memory_constrained_product, negotiate_ios_capabilities,
+    product_type_default_scale, scale_rect_pt_to_px, simctl as ios_simctl, usbmux as ios_usbmux,
+    DdiCacheStatus, DdiTrain, IosCapabilities, IosDevice, IosDeviceDetails, IosDisplayBackend,
+    IosInputBackend, IosSimulator, IosTarget, IosVoiceSttBackend, LockdownClient,
+    PapzIosRunnerClient, PrivacyAction, RunnerHealth, SimAppearance, UsbmuxEndpoint,
     DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT, LOCKDOWN_PORT,
     PAPZ_IOS_DDI_DIR_ENV, USBMUXD_ADDR_ENV,
 };
@@ -62,7 +69,7 @@ use papz_mobile_ui::{
     AuditOptions, CompactDelta, ContactTile, EncodedImage, MobileAuditReport, ParseUiOptions,
     QaCaseReport, QaCaseStatus, QaHtmlReportData, QaTelemetryMetrics, UiSelector,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -139,6 +146,9 @@ pub struct MobileSession {
     active_serial: Option<String>,
     active_ios: Option<IosDevice>,
     ios_runner_override: Option<String>,
+    ios_auto_start_runner: bool,
+    ios_auto_start_attempted: HashSet<String>,
+    ios_runner_verified: HashSet<String>,
     active_lease: Option<DeviceLease>,
     broker_managed: bool,
     last_density_dpi: Option<u32>,
@@ -161,12 +171,28 @@ impl MobileSession {
             active_serial: preferred_serial,
             active_ios: None,
             ios_runner_override,
+            ios_auto_start_runner: ios_auto_start_env_enabled(),
+            ios_auto_start_attempted: HashSet::new(),
+            ios_runner_verified: HashSet::new(),
             active_lease: None,
             broker_managed: false,
             last_density_dpi: None,
             tabs,
             active_tab: DEFAULT_TAB_NAME.to_string(),
         })
+    }
+
+    /// Enables or disables transparent background `PapzIosRunner` auto-start for physical USB iOS
+    /// devices (defaults to `PAPZ_MOBILE_IOS_AUTO_START != "0"`).
+    #[allow(dead_code)]
+    pub fn set_ios_auto_start_runner(&mut self, enabled: bool) {
+        self.ios_auto_start_runner = enabled;
+    }
+
+    /// Returns whether transparent `PapzIosRunner` auto-start is currently enabled on this session.
+    #[must_use]
+    pub fn ios_auto_start_enabled(&self) -> bool {
+        self.ios_auto_start_runner && ios_auto_start_env_enabled()
     }
 
     /// Configures an explicit `PapzIosRunner` endpoint (e.g., `127.0.0.1:8468`, `<desktop-ip>:8468`,
@@ -289,6 +315,9 @@ impl MobileSession {
             active_serial: self.active_serial.clone(),
             active_ios: self.active_ios.clone(),
             ios_runner_override: self.ios_runner_override.clone(),
+            ios_auto_start_runner: self.ios_auto_start_runner,
+            ios_auto_start_attempted: self.ios_auto_start_attempted.clone(),
+            ios_runner_verified: self.ios_runner_verified.clone(),
             active_lease: None,
             broker_managed: true,
             last_density_dpi: self.last_density_dpi,
@@ -318,6 +347,9 @@ impl MobileSession {
             active_serial: self.active_serial.clone(),
             active_ios: self.active_ios.clone(),
             ios_runner_override: self.ios_runner_override.clone(),
+            ios_auto_start_runner: self.ios_auto_start_runner,
+            ios_auto_start_attempted: self.ios_auto_start_attempted.clone(),
+            ios_runner_verified: self.ios_runner_verified.clone(),
             active_lease: None,
             broker_managed: true,
             last_density_dpi: self.last_density_dpi,
@@ -514,6 +546,7 @@ impl MobileSession {
         Ok(img)
     }
 
+    #[allow(dead_code)]
     pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
         self.adb
             .list_devices()
@@ -940,6 +973,15 @@ impl MobileSession {
                 },
             };
 
+            let managed_runners = inspect_managed_ios_runners(None).await;
+            let provisioning_profile = inspect_ios_provisioning_profile(None);
+            if let Some(warn) = provisioning_profile
+                .as_ref()
+                .and_then(|p| p.warning.as_ref())
+            {
+                next_steps.push(warn.clone());
+            }
+
             IosDoctorReport {
                 layer1_usbmuxd: IosUsbmuxdLayer {
                     endpoint: usbmux_label,
@@ -965,6 +1007,8 @@ impl MobileSession {
                     hint: transport_hint,
                 },
                 layer4_runner_health,
+                managed_runners,
+                provisioning_profile,
                 next_steps,
             }
         })
@@ -1165,7 +1209,171 @@ impl MobileSession {
         self.policy.set_active_lease(active);
     }
 
-    /// Returns the active cross-platform device driver (`Android` or `Ios`), selecting one on demand.
+    /// Pure eligibility gate for transparent background `PapzIosRunner` auto-start.
+    ///
+    /// Returns `Some(udid)` only for `PhysicalUsb` iOS targets when `idevice-host` is compiled in,
+    /// auto-start is enabled, and this session has not already verified or attempted auto-start
+    /// for `udid`. Never triggers for `DirectRunner`, `Simulator`, or when disabled.
+    #[must_use]
+    pub fn auto_start_candidate_udid(&self, ios: &IosDevice) -> Option<String> {
+        let IosTarget::PhysicalUsb { udid, .. } = ios.target() else {
+            return None;
+        };
+        if !host_stack_enabled() || !self.ios_auto_start_enabled() {
+            return None;
+        }
+        if self.ios_runner_verified.contains(udid) || self.ios_auto_start_attempted.contains(udid) {
+            return None;
+        }
+        Some(udid.clone())
+    }
+
+    /// Ensures `PapzIosRunner` is reachable before executing an iOS runner operation against a
+    /// `PhysicalUsb` device.
+    ///
+    /// If `/health` is unreachable and `idevice-host` + auto-start are enabled, checks whether a
+    /// managed daemon is already alive or spawns `current_exe() ios start --udid <udid> --daemon`
+    /// once per session, waiting up to a bounded timeout for `/health` to become green.
+    /// Guarded against recursion (`PAPZ_MOBILE_IOS_AUTO_START=0` on child + per-UDID attempt set)
+    /// and never auto-starts under `#[cfg(test)]` or on `DirectRunner`/`Simulator` targets.
+    pub async fn ensure_ios_runner_ready(&mut self, ios: &IosDevice) -> Result<()> {
+        // Never spawn host processes in unit tests or for non-USB targets.
+        if cfg!(test) {
+            return Ok(());
+        }
+        let Some(udid) = self.auto_start_candidate_udid(ios) else {
+            return Ok(());
+        };
+
+        // 1. Fast path: probe /health over usbmuxd first.
+        let usb_client = ios
+            .runner_client()
+            .with_timeout(Duration::from_millis(800));
+        if let Ok(h) = usb_client.health().await {
+            if h.ok {
+                self.ios_runner_verified.insert(udid);
+                return Ok(());
+            }
+        }
+
+        // 2. Mark UDID as attempted upfront so a failed/concurrent call never recurses or loops.
+        self.ios_auto_start_attempted.insert(udid.clone());
+
+        // 3. If a managed daemon is already alive for this UDID (e.g. still finishing boot),
+        // wait briefly for its /health endpoint before spawning another.
+        if let Some(existing) = read_live_ios_runner_state(&udid) {
+            let local_client = PapzIosRunnerClient::new_tcp(&existing.host, existing.port)
+                .with_timeout(Duration::from_millis(900));
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < wait_deadline {
+                if !is_process_alive(existing.pid) {
+                    let _ = remove_ios_runner_state(&udid);
+                    break;
+                }
+                if usb_client.health().await.is_ok_and(|h| h.ok)
+                    || local_client.health().await.is_ok_and(|h| h.ok)
+                {
+                    self.ios_runner_verified.insert(udid);
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+
+        // 4. Spawn `current_exe() ios start --udid <udid> --port <port> --daemon --timeout-secs 20`.
+        // Capture child stdout/stderr so MCP stdio JSON-RPC frames are never polluted.
+        let exe = std::env::current_exe()
+            .context("failed to determine current papz-mobile executable for iOS runner auto-start")?;
+        let runner_port = self.config.ios.runner_port;
+        eprintln!(
+            "[papz-mobile ios] PapzIosRunner /health unreachable on USB device {udid}; auto-starting managed runner daemon..."
+        );
+
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "ios",
+            "start",
+            "--udid",
+            &udid,
+            "--port",
+            &runner_port.to_string(),
+            "--daemon",
+            "--timeout-secs",
+            "20",
+            "--json",
+        ])
+        .env(PAPZ_MOBILE_IOS_AUTO_START_ENV, "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+        if let Some(usbmux) = self
+            .config
+            .ios
+            .usbmuxd_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.env(USBMUXD_ADDR_ENV, usbmux);
+        }
+        if let Some(ddi) = self
+            .config
+            .ios
+            .ddi_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.env(PAPZ_IOS_DDI_DIR_ENV, ddi);
+        }
+
+        let spawn_handle = tokio::task::spawn_blocking(move || cmd.output());
+        let output = tokio::time::timeout(Duration::from_secs(26), spawn_handle)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "timed out waiting for auto-started `papz-mobile ios start --udid {udid} --daemon` (inspect {})",
+                    ios_runner_log_path(&udid).display()
+                )
+            })?
+            .map_err(|e| anyhow!("iOS runner auto-start worker task failed: {e}"))?
+            .with_context(|| {
+                format!(
+                    "failed to spawn `{}` for iOS runner auto-start on {udid}",
+                    exe.display()
+                )
+            })?;
+
+        if !output.status.success() {
+            let stderr_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr_msg.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr_msg
+            };
+            bail!(
+                "auto-start of PapzIosRunner failed for USB device '{udid}': {detail} (log: {}; disable with {PAPZ_MOBILE_IOS_AUTO_START_ENV}=0)",
+                ios_runner_log_path(&udid).display()
+            );
+        }
+
+        // 5. Confirm /health is reachable over usbmuxd before returning to caller.
+        let verify_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < verify_deadline {
+            if usb_client.health().await.is_ok_and(|h| h.ok) {
+                self.ios_runner_verified.insert(udid);
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        self.ios_runner_verified.insert(udid);
+        Ok(())
+    }
+
+    /// Returns the active cross-platform device driver (`Android` or `Ios`), selecting one on demand
+    /// and transparently auto-starting the managed iOS runner on `PhysicalUsb` devices when needed.
     pub async fn active_driver(&mut self, serial_override: Option<&str>) -> Result<ActiveDriver> {
         if let Some(s) = serial_override {
             Box::pin(self.select_device(Some(s))).await?;
@@ -1175,6 +1383,7 @@ impl MobileSession {
             Box::pin(self.select_device(None)).await?;
         }
         if let Some(ios) = self.active_ios.clone() {
+            Box::pin(self.ensure_ios_runner_ready(&ios)).await?;
             return Ok(ActiveDriver::Ios(ios));
         }
         let serial = self
@@ -1186,10 +1395,25 @@ impl MobileSession {
 
     /// Returns the active Android ADB device, failing cleanly when an iOS device is selected.
     pub async fn active_device(&mut self, serial_override: Option<&str>) -> Result<AndroidDevice> {
+        self.android_only_device(
+            serial_override,
+            "this command",
+            "use an Android device or an iOS-supported command",
+        )
+        .await
+    }
+
+    /// Returns the active Android ADB device or an actionable iOS-specific error naming `feature`.
+    async fn android_only_device(
+        &mut self,
+        serial_override: Option<&str>,
+        feature: &str,
+        ios_hint: &str,
+    ) -> Result<AndroidDevice> {
         match self.active_driver(serial_override).await? {
             ActiveDriver::Android(dev) => Ok(dev),
             ActiveDriver::Ios(ios) => bail!(
-                "this command requires an Android ADB device; active target '{}' is iOS",
+                "{feature} is Android-only; active target '{}' is iOS ({ios_hint})",
                 ios.serial()
             ),
         }
@@ -1223,6 +1447,8 @@ impl MobileSession {
     pub async fn probe_details(&mut self, serial_override: Option<&str>) -> Result<DeviceDetails> {
         let info = self.select_device(serial_override).await?;
         let details = if let Some(ios) = self.active_ios.clone() {
+            // Best-effort auto-start so `info` can populate screen geometry & bundle_id when possible.
+            let _ = Box::pin(self.ensure_ios_runner_ready(&ios)).await;
             ios.device_details().await?
         } else {
             let dev = self.adb.device(&info.serial);
@@ -2494,7 +2720,13 @@ impl MobileSession {
         apk_path: &Path,
         grant_permissions: bool,
     ) -> Result<String> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "APK installation via ADB",
+                "install signed iOS .ipa/.xctrunner bundles via Xcode, Apple Configurator, or sideloading tools",
+            )
+            .await?;
         self.policy
             .check_scoped_action("install", LeaseScope::Install, None)
             .map_err(|e| anyhow!("{e}"))?;
@@ -2509,7 +2741,13 @@ impl MobileSession {
         local_path: &Path,
         remote_path: &str,
     ) -> Result<u64> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "ADB file push",
+                "iOS sandbox file push is not supported over ADB sync",
+            )
+            .await?;
         self.enforce_mutation_policy("push_file", &dev).await?;
         Ok(dev.push_file(local_path, remote_path).await?)
     }
@@ -2521,7 +2759,13 @@ impl MobileSession {
         remote_path: &str,
         local_path: &Path,
     ) -> Result<u64> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "ADB file pull",
+                "iOS sandbox file pull is not supported over ADB sync",
+            )
+            .await?;
         self.enforce_read_policy("pull_file", &dev).await?;
         let bytes = dev.pull_file_bytes(remote_path, 128 * 1024 * 1024).await?;
         save_output_bytes(local_path, &bytes)?;
@@ -2534,7 +2778,13 @@ impl MobileSession {
         serial_override: Option<&str>,
         remote_path: &str,
     ) -> Result<String> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "Android MediaScanner broadcast",
+                "not applicable on iOS",
+            )
+            .await?;
         self.enforce_mutation_policy("media_scan", &dev).await?;
         Ok(dev.media_scan(remote_path).await?.trim().to_string())
     }
@@ -2545,26 +2795,63 @@ impl MobileSession {
         serial_override: Option<&str>,
         package: &str,
     ) -> Result<String> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "pm clear (app_clear)",
+                "iOS does not expose a generic clear-app-data command; reinstall or reset app state in-app",
+            )
+            .await?;
         self.policy
             .check_scoped_action("clear_app_data", LeaseScope::Control, Some(package))
             .map_err(|e| anyhow!("{e}"))?;
         Ok(dev.clear_app_data(package).await?)
     }
 
-    /// Lists installed Android packages (all or third-party only).
+    /// Lists installed Android packages (`pm list packages`) or iOS USB apps (`installation_proxy`).
     pub async fn list_packages(
         &mut self,
         serial_override: Option<&str>,
         third_party_only: bool,
     ) -> Result<Vec<String>> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("list_packages", &dev).await?;
-        let pkgs = dev.list_packages(third_party_only).await?;
-        Ok(pkgs
-            .into_iter()
-            .map(|p| self.policy.sanitize_untrusted(&p))
-            .collect())
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("list_packages", &driver)
+            .await?;
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                let pkgs = dev.list_packages(third_party_only).await?;
+                Ok(pkgs
+                    .into_iter()
+                    .map(|p| self.policy.sanitize_untrusted(&p))
+                    .collect())
+            }
+            ActiveDriver::Ios(ios) => match ios.target() {
+                IosTarget::PhysicalUsb { udid, .. } => {
+                    if !host_stack_enabled() {
+                        bail!(
+                            "listing installed apps on physical USB iOS device '{udid}' requires the `idevice-host` feature (`cargo build -p papz-mobile --features idevice-host`)"
+                        );
+                    }
+                    let host_cfg = self.ios_host_provider_config()?;
+                    let filter = if third_party_only {
+                        AppFilter::User
+                    } else {
+                        AppFilter::All
+                    };
+                    let apps = list_installed_apps(Some(udid), filter, &host_cfg).await?;
+                    Ok(apps
+                        .into_iter()
+                        .map(|a| self.policy.sanitize_untrusted(&a.bundle_id))
+                        .collect())
+                }
+                IosTarget::Simulator { udid } => bail!(
+                    "listing installed apps is not yet wired for iOS Simulator '{udid}' (use `xcrun simctl listapps {udid}` on macOS)"
+                ),
+                IosTarget::DirectRunner { id, .. } => bail!(
+                    "listing installed apps is not supported over direct PapzIosRunner '{id}'; attach the physical iOS device over USB and use `papz-mobile ios apps` (with `--features idevice-host`)"
+                ),
+            },
+        }
     }
 
     /// Uninstalls an Android package (enforcing read-only, package allowlist, and Install+package lease).
@@ -2573,7 +2860,13 @@ impl MobileSession {
         serial_override: Option<&str>,
         package: &str,
     ) -> Result<String> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "pm uninstall",
+                "iOS app uninstall is not yet wired in mobile_device_ctl",
+            )
+            .await?;
         // Enforce target-package allowlist + lease package fence AND Install scope.
         self.policy
             .check_scoped_action("uninstall_package", LeaseScope::Control, Some(package))
@@ -2584,34 +2877,64 @@ impl MobileSession {
         Ok(dev.uninstall_package(package).await?)
     }
 
-    /// Grants a runtime Android permission to `package`.
+    /// Grants a runtime permission (Android `pm grant` or macOS iOS Simulator `simctl privacy grant`).
     pub async fn grant_permission(
         &mut self,
         serial_override: Option<&str>,
         package: &str,
         perm: &str,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
+        let driver = self.active_driver(serial_override).await?;
         self.policy
             .check_scoped_action("grant_permission", LeaseScope::Control, Some(package))
             .map_err(|e| anyhow!("{e}"))?;
-        dev.grant_permission(package, perm).await?;
-        Ok(())
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                dev.grant_permission(package, perm).await?;
+                Ok(())
+            }
+            ActiveDriver::Ios(ios) => match ios.target() {
+                IosTarget::Simulator { udid } => {
+                    ios_simctl::set_privacy(udid, PrivacyAction::Grant, perm, Some(package))
+                        .await?;
+                    Ok(())
+                }
+                _ => bail!(
+                    "grant_permission on iOS is only supported on macOS iOS Simulators via `simctl privacy` (target '{}' is not a Simulator)",
+                    ios.serial()
+                ),
+            },
+        }
     }
 
-    /// Revokes a runtime Android permission from `package`.
+    /// Revokes a runtime permission (Android `pm revoke` or macOS iOS Simulator `simctl privacy revoke`).
     pub async fn revoke_permission(
         &mut self,
         serial_override: Option<&str>,
         package: &str,
         perm: &str,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
+        let driver = self.active_driver(serial_override).await?;
         self.policy
             .check_scoped_action("revoke_permission", LeaseScope::Control, Some(package))
             .map_err(|e| anyhow!("{e}"))?;
-        dev.revoke_permission(package, perm).await?;
-        Ok(())
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                dev.revoke_permission(package, perm).await?;
+                Ok(())
+            }
+            ActiveDriver::Ios(ios) => match ios.target() {
+                IosTarget::Simulator { udid } => {
+                    ios_simctl::set_privacy(udid, PrivacyAction::Revoke, perm, Some(package))
+                        .await?;
+                    Ok(())
+                }
+                _ => bail!(
+                    "revoke_permission on iOS is only supported on macOS iOS Simulators via `simctl privacy` (target '{}' is not a Simulator)",
+                    ios.serial()
+                ),
+            },
+        }
     }
 
     /// Sets device screen orientation (`portrait`, `landscape`, `reverse-portrait`, `reverse-landscape`, `auto`).
@@ -2655,7 +2978,13 @@ impl MobileSession {
         serial_override: Option<&str>,
         enabled: bool,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "global animation scale toggle",
+                "not supported on iOS (configure Reduce Motion in iOS Accessibility settings)",
+            )
+            .await?;
         self.enforce_mutation_policy("set_animations_enabled", &dev)
             .await?;
         dev.set_animations_enabled(enabled).await?;
@@ -2668,7 +2997,13 @@ impl MobileSession {
         serial_override: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DeviceNotification>> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "dumpsys notification inspection",
+                "not supported on iOS (inspect notifications via Notification Center UI snapshots)",
+            )
+            .await?;
         self.enforce_read_policy("read_notifications", &dev).await?;
         let mut items = dev.read_notifications(limit).await?;
         for n in &mut items {
@@ -2679,18 +3014,32 @@ impl MobileSession {
         Ok(items)
     }
 
-    /// Sets a mock GPS location fix (Android 12+ `cmd location providers`).
+    /// Sets a mock GPS location fix (Android 12+ `cmd location providers` or macOS iOS Simulator `simctl location`).
     pub async fn set_mock_location(
         &mut self,
         serial_override: Option<&str>,
         lat: f64,
         lon: f64,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("set_mock_location", &dev)
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("set_mock_location", &driver)
             .await?;
-        dev.set_mock_location(lat, lon).await?;
-        Ok(())
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                dev.set_mock_location(lat, lon).await?;
+                Ok(())
+            }
+            ActiveDriver::Ios(ios) => match ios.target() {
+                IosTarget::Simulator { udid } => {
+                    ios_simctl::set_location(udid, lat, lon).await?;
+                    Ok(())
+                }
+                _ => bail!(
+                    "mock GPS location on iOS is only supported on macOS iOS Simulators via `simctl location` (target '{}' is not a Simulator)",
+                    ios.serial()
+                ),
+            },
+        }
     }
 
     /// Sets per-app locale tag (Android 13+ `cmd locale set-app-locales`).
@@ -2700,7 +3049,13 @@ impl MobileSession {
         package: &str,
         locale_tag: &str,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "per-app locale override",
+                "not supported on iOS (configure language in iOS Settings)",
+            )
+            .await?;
         self.policy
             .check_scoped_action("set_app_locale", LeaseScope::Control, Some(package))
             .map_err(|e| anyhow!("{e}"))?;
@@ -2715,7 +3070,13 @@ impl MobileSession {
         package: Option<&str>,
         level: Option<&str>,
     ) -> Result<String> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "ADB logcat",
+                "use Console.app or idevicesyslog for iOS device logs",
+            )
+            .await?;
         self.enforce_read_policy("logcat", &dev).await?;
         if let Some(pkg) = package {
             self.policy
@@ -2724,6 +3085,42 @@ impl MobileSession {
         }
         let raw = dev.logcat(lines, package, level).await?;
         Ok(self.policy.sanitize_untrusted(&raw))
+    }
+
+    /// Resolves `HostProviderConfig` for `papz-mobile-ios` USB host operations.
+    pub fn ios_host_provider_config(&self) -> Result<HostProviderConfig> {
+        if let Some(raw) = self
+            .config
+            .ios
+            .usbmuxd_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target = parse_usbmuxd_target(raw)?;
+            return Ok(HostProviderConfig::with_target(target));
+        }
+        Ok(HostProviderConfig::from_env()?)
+    }
+
+    /// Collects iOS telemetry via `TelemetryExt::collect_telemetry` (`PapzIosRunner` `/telemetry`,
+    /// falling back gracefully to `/health` on older runners).
+    #[allow(dead_code)]
+    pub async fn collect_ios_telemetry(
+        &mut self,
+        serial_override: Option<&str>,
+        package: Option<&str>,
+    ) -> Result<TelemetrySummary> {
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("collect_telemetry", &driver)
+            .await?;
+        match &driver {
+            ActiveDriver::Ios(ios) => Ok(TelemetryExt::collect_telemetry(ios, package).await?),
+            ActiveDriver::Android(dev) => bail!(
+                "collect_ios_telemetry targets iOS devices; active target '{}' is Android (use mobile_perf_jank / mobile_perf_meminfo)",
+                dev.serial()
+            ),
+        }
     }
 
     /// Resolves an explicit package or falls back to the live foreground app / cached snapshot.
@@ -2757,7 +3154,13 @@ impl MobileSession {
         package: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<DetailedCrashEntry>> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "Android crash/ANR logcat & tombstone collection",
+                "for iOS crash counts use mobile_ios_control(action='runner_telemetry') or inspect crash reports via Console.app",
+            )
+            .await?;
         self.enforce_read_policy("collect_crashes", &dev).await?;
         if let Some(pkg) = package {
             self.policy
@@ -2773,7 +3176,13 @@ impl MobileSession {
         serial_override: Option<&str>,
         package: Option<&str>,
     ) -> Result<String> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "dumpsys gfxinfo reset",
+                "iOS runner telemetry is sampled on demand via action='measure'",
+            )
+            .await?;
         self.enforce_mutation_policy("reset_gfxinfo", &dev).await?;
         let pkg = self.resolve_target_package(&dev, package).await?;
         self.policy
@@ -2783,30 +3192,56 @@ impl MobileSession {
         Ok(pkg)
     }
 
-    /// Collects `dumpsys gfxinfo <pkg> framestats` jank and frame percentile metrics.
+    /// Collects frame jank/percentile metrics (`dumpsys gfxinfo` on Android, or `PapzIosRunner` `/telemetry` on iOS).
     pub async fn collect_gfxinfo(
         &mut self,
         serial_override: Option<&str>,
         package: Option<&str>,
     ) -> Result<GfxStats> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("collect_gfxinfo", &dev).await?;
-        let pkg = self.resolve_target_package(&dev, package).await?;
-        self.policy
-            .check_scoped_action("collect_gfxinfo", LeaseScope::ReadOnly, Some(&pkg))
-            .map_err(|e| anyhow!("{e}"))?;
-        Ok(dev.collect_gfxinfo(&pkg).await?)
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("collect_gfxinfo", &driver)
+            .await?;
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                let pkg = self.resolve_target_package(dev, package).await?;
+                self.policy
+                    .check_scoped_action("collect_gfxinfo", LeaseScope::ReadOnly, Some(&pkg))
+                    .map_err(|e| anyhow!("{e}"))?;
+                Ok(dev.collect_gfxinfo(&pkg).await?)
+            }
+            ActiveDriver::Ios(ios) => {
+                if let Some(pkg) = package {
+                    self.policy
+                        .check_scoped_action("collect_gfxinfo", LeaseScope::ReadOnly, Some(pkg))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let summary = TelemetryExt::collect_telemetry(ios, package).await?;
+                Ok(GfxStats {
+                    package: summary
+                        .package
+                        .or_else(|| package.map(ToString::to_string))
+                        .unwrap_or_else(|| ios.serial().to_string()),
+                    total_frames: 0,
+                    janky_frames: 0,
+                    janky_pct: summary.janky_frame_pct.unwrap_or(0.0),
+                    p50_ms: summary.p50_ms,
+                    p90_ms: summary.p90_ms,
+                    p95_ms: summary.p95_ms,
+                    p99_ms: summary.p99_ms,
+                })
+            }
+        }
     }
 
-    /// Measures app launch latency (`am start -W [-S]`) for a package or `pkg/activity` component.
+    /// Measures app launch latency (`am start -W [-S]` on Android, or timed `PapzIosRunner` `/app/launch` on iOS).
     pub async fn measure_startup(
         &mut self,
         serial_override: Option<&str>,
         component_or_pkg: &str,
         cold_stop: bool,
     ) -> Result<StartupMetrics> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("measure_startup", &dev)
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("measure_startup", &driver)
             .await?;
         let pkg = component_or_pkg
             .split('/')
@@ -2815,22 +3250,64 @@ impl MobileSession {
         self.policy
             .check_scoped_action("measure_startup", LeaseScope::Control, Some(pkg))
             .map_err(|e| anyhow!("{e}"))?;
-        Ok(dev.measure_startup(component_or_pkg, cold_stop).await?)
+        match &driver {
+            ActiveDriver::Android(dev) => Ok(dev.measure_startup(component_or_pkg, cold_stop).await?),
+            ActiveDriver::Ios(ios) => {
+                if cold_stop {
+                    let _ = ios.terminate_app(pkg).await;
+                }
+                let started = Instant::now();
+                ios.launch_app(pkg).await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                Ok(StartupMetrics {
+                    component: pkg.to_string(),
+                    launch_state: if cold_stop {
+                        LaunchState::Cold
+                    } else {
+                        LaunchState::Warm
+                    },
+                    total_time_ms: elapsed_ms,
+                    wait_time_ms: Some(elapsed_ms),
+                    this_time_ms: Some(elapsed_ms),
+                })
+            }
+        }
     }
 
-    /// Collects `dumpsys meminfo <pkg>` PSS/RSS/heap/view metrics.
+    /// Collects memory footprint metrics (`dumpsys meminfo` on Android, or `PapzIosRunner` `/telemetry` on iOS).
     pub async fn collect_meminfo(
         &mut self,
         serial_override: Option<&str>,
         package: Option<&str>,
     ) -> Result<MemInfoMetrics> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_read_policy("collect_meminfo", &dev).await?;
-        let pkg = self.resolve_target_package(&dev, package).await?;
-        self.policy
-            .check_scoped_action("collect_meminfo", LeaseScope::ReadOnly, Some(&pkg))
-            .map_err(|e| anyhow!("{e}"))?;
-        Ok(dev.collect_meminfo(&pkg).await?)
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("collect_meminfo", &driver)
+            .await?;
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                let pkg = self.resolve_target_package(dev, package).await?;
+                self.policy
+                    .check_scoped_action("collect_meminfo", LeaseScope::ReadOnly, Some(&pkg))
+                    .map_err(|e| anyhow!("{e}"))?;
+                Ok(dev.collect_meminfo(&pkg).await?)
+            }
+            ActiveDriver::Ios(ios) => {
+                if let Some(pkg) = package {
+                    self.policy
+                        .check_scoped_action("collect_meminfo", LeaseScope::ReadOnly, Some(pkg))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let summary = TelemetryExt::collect_telemetry(ios, package).await?;
+                Ok(MemInfoMetrics {
+                    package: summary
+                        .package
+                        .or_else(|| package.map(ToString::to_string))
+                        .unwrap_or_else(|| ios.serial().to_string()),
+                    total_pss_kb: summary.total_pss_kb.unwrap_or(0),
+                    ..MemInfoMetrics::default()
+                })
+            }
+        }
     }
 
     /// Collects device battery, charging, and thermal throttling status.
@@ -2838,7 +3315,13 @@ impl MobileSession {
         &mut self,
         serial_override: Option<&str>,
     ) -> Result<SystemHealth> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "dumpsys battery/thermal health",
+                "for iOS device/runner health use mobile_ios_control(action='runner_health') or mobile_ios_control(action='runner_telemetry')",
+            )
+            .await?;
         self.enforce_read_policy("collect_system_health", &dev)
             .await?;
         Ok(dev.collect_system_health().await?)
@@ -2853,7 +3336,13 @@ impl MobileSession {
         airplane_mode: Option<bool>,
         force: bool,
     ) -> Result<()> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "ADB network state toggles",
+                "iOS does not expose programmatic Wi-Fi/cellular/airplane toggles over usbmuxd/XCTest",
+            )
+            .await?;
         self.enforce_mutation_policy("set_network_state", &dev)
             .await?;
         dev.set_network_state(wifi, mobile_data, airplane_mode, force)
@@ -2961,17 +3450,7 @@ impl MobileSession {
         serial_override: Option<&str>,
         options: AuditOptions,
     ) -> Result<MobileAuditReport> {
-        let dev = self.active_device(serial_override).await?;
-        let (sw, sh, vd_dpi) = self.resolve_display_geometry(&dev).await;
-        let dpi = if let Some(d) = vd_dpi {
-            d
-        } else if let Some(cached) = self.last_density_dpi {
-            cached
-        } else {
-            let d = dev.screen_density().await.unwrap_or(420);
-            self.last_density_dpi = Some(d);
-            d
-        };
+        let driver = self.active_driver(serial_override).await?;
         let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
         // Capture screenshot pixels so both optional WCAG checks and pixel-backed density/blank-media
         // rules run deterministically. Tolerate capture failure when WCAG was not explicitly requested.
@@ -2980,14 +3459,52 @@ impl MobileSession {
         } else {
             self.capture_raw_png(serial_override, false).await.ok()
         };
-        Ok(audit_mobile_ui_with_options(
-            &snap,
-            dpi,
-            raw_png.as_deref(),
-            sw,
-            sh,
-            options,
-        ))
+
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                let (sw, sh, vd_dpi) = self.resolve_display_geometry(dev).await;
+                let dpi = if let Some(d) = vd_dpi {
+                    d
+                } else if let Some(cached) = self.last_density_dpi {
+                    cached
+                } else {
+                    let d = dev.screen_density().await.unwrap_or(420);
+                    self.last_density_dpi = Some(d);
+                    d
+                };
+                Ok(audit_mobile_ui_with_options(
+                    &snap,
+                    dpi,
+                    raw_png.as_deref(),
+                    sw,
+                    sh,
+                    options,
+                ))
+            }
+            ActiveDriver::Ios(ios) => {
+                let (pt_w, pt_h) = if snap.screen_width > 0 && snap.screen_height > 0 {
+                    (snap.screen_width, snap.screen_height)
+                } else {
+                    self.resolve_driver_geometry(&driver).await
+                };
+                // iOS snapshot bounds are already in logical points (1 pt == 1 dp at 160 dpi);
+                // keeping `snap` unscaled avoids double-scaling both before and after iOS HIG audit updates.
+                let dpi = if snap.coord_unit == Some(CoordUnit::LogicalPt) {
+                    160
+                } else {
+                    let sf = snap.scale_factor.unwrap_or_else(|| ios.scale_factor());
+                    (sf * 160.0).round().max(160.0) as u32
+                };
+                Ok(audit_mobile_ui_with_options(
+                    &snap,
+                    dpi,
+                    raw_png.as_deref(),
+                    pt_w,
+                    pt_h,
+                    options,
+                ))
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3116,24 +3633,62 @@ impl MobileSession {
         dark_mode: Option<bool>,
         font_scale: Option<f32>,
     ) -> Result<Vec<String>> {
-        let dev = self.active_device(serial_override).await?;
+        let driver = self.active_driver(serial_override).await?;
         if dark_mode.is_some() || font_scale.is_some() {
-            self.enforce_mutation_policy("display", &dev).await?;
+            self.enforce_mutation_policy_driver("display", &driver)
+                .await?;
         }
-        let mut applied = Vec::new();
-        if let Some(dark) = dark_mode {
-            dev.set_dark_mode(dark).await?;
-            applied.push(format!("dark_mode={dark}"));
+        match &driver {
+            ActiveDriver::Android(dev) => {
+                let mut applied = Vec::new();
+                if let Some(dark) = dark_mode {
+                    dev.set_dark_mode(dark).await?;
+                    applied.push(format!("dark_mode={dark}"));
+                }
+                if let Some(scale) = font_scale {
+                    dev.set_font_scale(scale).await?;
+                    applied.push(format!("font_scale={scale:.2}"));
+                }
+                Ok(applied)
+            }
+            ActiveDriver::Ios(ios) => {
+                if font_scale.is_some() {
+                    bail!(
+                        "font_scale override is Android-only; active target '{}' is iOS",
+                        ios.serial()
+                    );
+                }
+                let mut applied = Vec::new();
+                if let Some(dark) = dark_mode {
+                    match ios.target() {
+                        IosTarget::Simulator { udid } => {
+                            let appearance = if dark {
+                                SimAppearance::Dark
+                            } else {
+                                SimAppearance::Light
+                            };
+                            ios_simctl::set_appearance(udid, appearance).await?;
+                            applied.push(format!("dark_mode={dark}"));
+                        }
+                        _ => bail!(
+                            "dark_mode toggle on iOS is only supported on macOS iOS Simulators via `simctl ui appearance` (target '{}' is not a Simulator)",
+                            ios.serial()
+                        ),
+                    }
+                }
+                Ok(applied)
+            }
         }
-        if let Some(scale) = font_scale {
-            dev.set_font_scale(scale).await?;
-            applied.push(format!("font_scale={scale:.2}"));
-        }
-        Ok(applied)
     }
 
     pub async fn list_webview_sockets(&mut self, serial_override: Option<&str>) -> Result<Vec<String>> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "Android WebView DevTools socket discovery",
+                "use Safari Web Inspector for iOS WKWebView debugging",
+            )
+            .await?;
         self.enforce_read_policy("webviews", &dev).await?;
         Ok(dev.list_webview_sockets().await?)
     }
@@ -3146,7 +3701,13 @@ impl MobileSession {
         socket_override: Option<&str>,
         local_port: u16,
     ) -> Result<WebviewForwardInfo> {
-        let dev = self.active_device(serial_override).await?;
+        let dev = self
+            .android_only_device(
+                serial_override,
+                "Android WebView CDP port forwarding",
+                "use Safari Web Inspector for iOS WKWebView debugging",
+            )
+            .await?;
         // CDP exposes DOM/JS evaluation, so enforce mutation policy & package fence.
         self.enforce_mutation_policy("webview_forward", &dev)
             .await?;
@@ -5513,7 +6074,15 @@ fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-fn snapshot_cache_path(serial: &str, display_id: Option<u32>) -> PathBuf {
+/// Environment variable toggling automatic background `PapzIosRunner` startup (`"0"` disables).
+pub const PAPZ_MOBILE_IOS_AUTO_START_ENV: &str = "PAPZ_MOBILE_IOS_AUTO_START";
+/// Environment variable pointing to an optional Apple `.mobileprovision` profile for `doctor`.
+pub const PAPZ_IOS_MOBILEPROVISION_ENV: &str = "PAPZ_IOS_MOBILEPROVISION";
+
+/// Resolves the per-user `papz-mobile` cache directory (`$XDG_CACHE_HOME/papz-mobile`,
+/// `$HOME/.cache/papz-mobile`, or `<temp_dir>/papz-mobile`).
+#[must_use]
+pub fn papz_cache_dir() -> PathBuf {
     let base = std::env::var("XDG_CACHE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -5525,6 +6094,564 @@ fn snapshot_cache_path(serial: &str, display_id: Option<u32>) -> PathBuf {
                 .map(|h| PathBuf::from(h).join(".cache"))
         })
         .unwrap_or_else(std::env::temp_dir);
+    base.join("papz-mobile")
+}
+
+/// Returns `true` unless `PAPZ_MOBILE_IOS_AUTO_START` is explicitly set to `"0"`, `"false"`, `"off"`, or `"no"`.
+#[must_use]
+pub fn ios_auto_start_env_enabled() -> bool {
+    match std::env::var(PAPZ_MOBILE_IOS_AUTO_START_ENV) {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Sanitizes an iOS UDID for safe filename interpolation (prevents path traversal).
+#[must_use]
+pub fn sanitize_ios_udid_for_filename(udid: &str) -> String {
+    let safe: String = udid
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "default".to_string()
+    } else {
+        safe
+    }
+}
+
+/// Cross-process state file path for a managed iOS runner daemon (`ios-runner-<udid>.json`).
+#[must_use]
+pub fn ios_runner_state_path_in(cache_dir: &Path, udid: &str) -> PathBuf {
+    let safe = sanitize_ios_udid_for_filename(udid);
+    cache_dir.join(format!("ios-runner-{safe}.json"))
+}
+
+/// Cross-process state file path under `$XDG_CACHE_HOME/papz-mobile/ios-runner-<udid>.json`.
+#[must_use]
+pub fn ios_runner_state_path(udid: &str) -> PathBuf {
+    ios_runner_state_path_in(&papz_cache_dir(), udid)
+}
+
+/// Log file path for a managed background iOS runner daemon (`ios-runner-<udid>.log`).
+#[must_use]
+pub fn ios_runner_log_path_in(cache_dir: &Path, udid: &str) -> PathBuf {
+    let safe = sanitize_ios_udid_for_filename(udid);
+    cache_dir.join(format!("ios-runner-{safe}.log"))
+}
+
+/// Log file path under `$XDG_CACHE_HOME/papz-mobile/ios-runner-<udid>.log`.
+#[must_use]
+pub fn ios_runner_log_path(udid: &str) -> PathBuf {
+    ios_runner_log_path_in(&papz_cache_dir(), udid)
+}
+
+/// Cross-process runner metadata persisted atomically (`0600`) for managed `papz-mobile ios start` processes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IosRunnerState {
+    pub pid: u32,
+    pub udid: String,
+    pub bundle_id: String,
+    pub host: String,
+    pub port: u16,
+    pub started_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<u32>,
+}
+
+/// Atomically writes `ios-runner-<udid>.json` with mode `0600` inside `cache_dir`.
+pub fn write_ios_runner_state_in(cache_dir: &Path, state: &IosRunnerState) -> Result<PathBuf> {
+    let path = ios_runner_state_path_in(cache_dir, &state.udid);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("failed to create iOS runner cache dir {}", parent.display())
+        })?;
+    }
+    let bytes = serde_json::to_vec_pretty(state)?;
+    atomic_write_file(&path, &bytes, 0o600).with_context(|| {
+        format!(
+            "failed to atomically write iOS runner state {}",
+            path.display()
+        )
+    })?;
+    Ok(path)
+}
+
+/// Atomically writes `$XDG_CACHE_HOME/papz-mobile/ios-runner-<udid>.json` with mode `0600`.
+#[allow(dead_code)]
+pub fn write_ios_runner_state(state: &IosRunnerState) -> Result<PathBuf> {
+    write_ios_runner_state_in(&papz_cache_dir(), state)
+}
+
+/// Reads `ios-runner-<udid>.json` from `cache_dir` if present and valid JSON.
+#[must_use]
+pub fn read_ios_runner_state_in(cache_dir: &Path, udid: &str) -> Option<IosRunnerState> {
+    let path = ios_runner_state_path_in(cache_dir, udid);
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Reads `$XDG_CACHE_HOME/papz-mobile/ios-runner-<udid>.json` if present and valid JSON.
+#[must_use]
+pub fn read_ios_runner_state(udid: &str) -> Option<IosRunnerState> {
+    read_ios_runner_state_in(&papz_cache_dir(), udid)
+}
+
+/// Removes `ios-runner-<udid>.json` inside `cache_dir`, returning `Ok(true)` if a file was removed.
+pub fn remove_ios_runner_state_in(cache_dir: &Path, udid: &str) -> Result<bool> {
+    let path = ios_runner_state_path_in(cache_dir, udid);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(anyhow!(
+            "failed to remove iOS runner state {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Removes `$XDG_CACHE_HOME/papz-mobile/ios-runner-<udid>.json` if present.
+pub fn remove_ios_runner_state(udid: &str) -> Result<bool> {
+    remove_ios_runner_state_in(&papz_cache_dir(), udid)
+}
+
+/// Lists all valid `ios-runner-*.json` state entries in `cache_dir`, sorted by UDID.
+#[must_use]
+pub fn list_ios_runner_states_in(cache_dir: &Path) -> Vec<(PathBuf, IosRunnerState)> {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("ios-runner-") || !name.ends_with(".json") {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(state) = serde_json::from_slice::<IosRunnerState>(&bytes) {
+                out.push((path, state));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.udid.cmp(&b.1.udid));
+    out
+}
+
+/// Lists all valid `ios-runner-*.json` state entries under `$XDG_CACHE_HOME/papz-mobile/`.
+#[allow(dead_code)]
+#[must_use]
+pub fn list_ios_runner_states() -> Vec<(PathBuf, IosRunnerState)> {
+    list_ios_runner_states_in(&papz_cache_dir())
+}
+
+/// Checks whether a host process PID is alive (excluding Linux zombies) without `unsafe` syscalls.
+#[must_use]
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !is_pid_alive(pid) {
+            return false;
+        }
+        // Exclude zombie (`Z`) / dead (`X`) entries lingering in /proc before parent reap.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(after_comm) = stat.rsplit_once(')') {
+                if let Some(state_ch) = after_comm.1.trim_start().chars().next() {
+                    if matches!(state_ch, 'Z' | 'X' | 'x') {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or_else(|_| is_pid_alive(pid))
+    }
+    #[cfg(not(unix))]
+    {
+        is_pid_alive(pid)
+    }
+}
+
+/// Reads `ios-runner-<udid>.json` inside `cache_dir`; if its PID is no longer alive, removes the
+/// stale state file and returns `None`.
+#[must_use]
+pub fn read_live_ios_runner_state_in(cache_dir: &Path, udid: &str) -> Option<IosRunnerState> {
+    let state = read_ios_runner_state_in(cache_dir, udid)?;
+    if is_process_alive(state.pid) {
+        Some(state)
+    } else {
+        let _ = remove_ios_runner_state_in(cache_dir, &state.udid);
+        None
+    }
+}
+
+/// Reads `$XDG_CACHE_HOME/papz-mobile/ios-runner-<udid>.json`, pruning it if its PID is dead.
+#[must_use]
+pub fn read_live_ios_runner_state(udid: &str) -> Option<IosRunnerState> {
+    read_live_ios_runner_state_in(&papz_cache_dir(), udid)
+}
+
+/// Cleanly terminates a managed runner process via `SIGTERM` (with bounded grace + `SIGKILL` fallback)
+/// without `unsafe` syscalls. Returns `Ok(true)` if a running process was signaled, `Ok(false)` if already dead.
+pub fn terminate_managed_pid(pid: u32) -> Result<bool> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    if pid == std::process::id() {
+        bail!("refusing to terminate current papz-mobile process (pid={pid})");
+    }
+    if !is_process_alive(pid) {
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .with_context(|| format!("failed to send SIGTERM to managed iOS runner pid {pid}"))?;
+        if !status.success() && !is_process_alive(pid) {
+            return Ok(false);
+        }
+
+        // Wait up to 2.5s for graceful XCTest/port-forward shutdown before escalating to SIGKILL.
+        let deadline = Instant::now() + Duration::from_millis(2_500);
+        while Instant::now() < deadline {
+            if !is_process_alive(pid) {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let kill_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < kill_deadline {
+            if !is_process_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(true)
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .with_context(|| format!("failed to terminate managed iOS runner pid {pid}"))?;
+        Ok(true)
+    }
+}
+
+/// RAII guard that removes its `ios-runner-<udid>.json` state file on drop iff the file still
+/// belongs to this process's PID (so a restarting runner never loses its state file).
+pub struct IosRunnerStateGuard {
+    cache_dir: PathBuf,
+    udid: String,
+    pid: u32,
+}
+
+impl IosRunnerStateGuard {
+    pub fn write(state: &IosRunnerState) -> Result<(Self, PathBuf)> {
+        Self::write_in(papz_cache_dir(), state)
+    }
+
+    pub fn write_in(cache_dir: PathBuf, state: &IosRunnerState) -> Result<(Self, PathBuf)> {
+        let path = write_ios_runner_state_in(&cache_dir, state)?;
+        Ok((
+            Self {
+                cache_dir,
+                udid: state.udid.clone(),
+                pid: state.pid,
+            },
+            path,
+        ))
+    }
+}
+
+impl Drop for IosRunnerStateGuard {
+    fn drop(&mut self) {
+        if let Some(current) = read_ios_runner_state_in(&self.cache_dir, &self.udid) {
+            if current.pid == self.pid {
+                let _ = remove_ios_runner_state_in(&self.cache_dir, &self.udid);
+            }
+        }
+    }
+}
+
+/// Live liveness + `/health` status for a managed `papz-mobile ios start` runner process.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosManagedRunnerStatus {
+    pub udid: String,
+    pub pid: u32,
+    pub alive: bool,
+    pub bundle_id: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_port: Option<u16>,
+    pub started_at_unix: u64,
+    pub state_path: PathBuf,
+    pub log_path: PathBuf,
+    pub health_reachable: bool,
+    pub health_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<RunnerHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_error: Option<String>,
+}
+
+/// Inspects managed iOS runner state files inside `cache_dir` and probes `/health` on live PIDs.
+pub async fn inspect_managed_ios_runners_in(
+    cache_dir: &Path,
+    udid_filter: Option<&str>,
+) -> Vec<IosManagedRunnerStatus> {
+    let entries: Vec<(PathBuf, IosRunnerState)> =
+        if let Some(udid) = udid_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            match read_ios_runner_state_in(cache_dir, udid) {
+                Some(st) => vec![(ios_runner_state_path_in(cache_dir, udid), st)],
+                None => Vec::new(),
+            }
+        } else {
+            list_ios_runner_states_in(cache_dir)
+        };
+
+    let mut out = Vec::with_capacity(entries.len());
+    for (state_path, st) in entries {
+        let alive = is_process_alive(st.pid);
+        let log_path = ios_runner_log_path_in(cache_dir, &st.udid);
+        let (health_reachable, health_ok, health, health_error) = if alive {
+            let client = PapzIosRunnerClient::new_tcp(&st.host, st.port)
+                .with_timeout(Duration::from_millis(900));
+            match client.health().await {
+                Ok(h) => {
+                    let ok = h.ok;
+                    (true, ok, Some(h), None)
+                }
+                Err(err) => (false, false, None, Some(err.to_string())),
+            }
+        } else {
+            (
+                false,
+                false,
+                None,
+                Some(format!(
+                    "runner process pid={} is not running (stale state file)",
+                    st.pid
+                )),
+            )
+        };
+        out.push(IosManagedRunnerStatus {
+            udid: st.udid,
+            pid: st.pid,
+            alive,
+            bundle_id: st.bundle_id,
+            host: st.host,
+            port: st.port,
+            device_port: st.device_port,
+            started_at_unix: st.started_at_unix,
+            state_path,
+            log_path,
+            health_reachable,
+            health_ok,
+            health,
+            health_error,
+        });
+    }
+    out
+}
+
+/// Inspects managed iOS runner state files under `$XDG_CACHE_HOME/papz-mobile/`.
+pub async fn inspect_managed_ios_runners(
+    udid_filter: Option<&str>,
+) -> Vec<IosManagedRunnerStatus> {
+    inspect_managed_ios_runners_in(&papz_cache_dir(), udid_filter).await
+}
+
+/// Outcome of stopping one managed iOS runner process (or cleaning up its stale state file).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IosRunnerStopOutcome {
+    pub udid: String,
+    pub pid: u32,
+    pub was_alive: bool,
+    pub terminated: bool,
+    pub state_removed: bool,
+    pub state_path: PathBuf,
+}
+
+/// Stops managed iOS runner daemon(s) inside `cache_dir` and removes their state files.
+pub fn stop_managed_ios_runners_in(
+    cache_dir: &Path,
+    udid_filter: Option<&str>,
+    stop_all: bool,
+) -> Result<Vec<IosRunnerStopOutcome>> {
+    let targets: Vec<(PathBuf, IosRunnerState)> =
+        if let Some(udid) = udid_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            match read_ios_runner_state_in(cache_dir, udid) {
+                Some(st) => vec![(ios_runner_state_path_in(cache_dir, udid), st)],
+                None => Vec::new(),
+            }
+        } else {
+            let all = list_ios_runner_states_in(cache_dir);
+            if all.len() > 1 && !stop_all {
+                let udids = all
+                    .iter()
+                    .map(|(_, s)| format!("{} (pid={})", s.udid, s.pid))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "multiple managed iOS runners found ({udids}); pass `--udid <UDID>` or `--all`"
+                );
+            }
+            all
+        };
+
+    let mut outcomes = Vec::with_capacity(targets.len());
+    for (state_path, st) in targets {
+        let was_alive = is_process_alive(st.pid);
+        let terminated = if was_alive {
+            terminate_managed_pid(st.pid)?
+        } else {
+            false
+        };
+        let state_removed = remove_ios_runner_state_in(cache_dir, &st.udid)?;
+        outcomes.push(IosRunnerStopOutcome {
+            udid: st.udid,
+            pid: st.pid,
+            was_alive,
+            terminated,
+            state_removed,
+            state_path,
+        });
+    }
+    Ok(outcomes)
+}
+
+/// Stops managed iOS runner daemon(s) under `$XDG_CACHE_HOME/papz-mobile/`.
+pub fn stop_managed_ios_runners(
+    udid_filter: Option<&str>,
+    stop_all: bool,
+) -> Result<Vec<IosRunnerStopOutcome>> {
+    stop_managed_ios_runners_in(&papz_cache_dir(), udid_filter, stop_all)
+}
+
+/// Diagnostic status of a configured `.mobileprovision` profile path surfaced in `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IosProvisioningProfileStatus {
+    pub source: String,
+    pub path: PathBuf,
+    pub exists: bool,
+    pub readable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Inspects an explicit profile path (or `PAPZ_IOS_MOBILEPROVISION` env var if set).
+///
+/// Returns `None` when neither a configured path nor `PAPZ_IOS_MOBILEPROVISION` is set.
+#[must_use]
+pub fn inspect_ios_provisioning_profile(
+    configured_path: Option<&Path>,
+) -> Option<IosProvisioningProfileStatus> {
+    let (source, path) = if let Some(p) = configured_path.filter(|p| !p.as_os_str().is_empty()) {
+        ("config".to_string(), p.to_path_buf())
+    } else {
+        let raw = std::env::var(PAPZ_IOS_MOBILEPROVISION_ENV).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        (PAPZ_IOS_MOBILEPROVISION_ENV.to_string(), PathBuf::from(trimmed))
+    };
+
+    let meta = std::fs::metadata(&path).ok();
+    let exists = meta.is_some();
+    let is_file = meta.as_ref().is_some_and(std::fs::Metadata::is_file);
+    let size_bytes = meta
+        .as_ref()
+        .filter(|m| m.is_file())
+        .map(std::fs::Metadata::len);
+    let readable = is_file && std::fs::File::open(&path).is_ok();
+
+    let warning = if !exists {
+        Some(format!(
+            "{source} points to missing provisioning profile '{}'",
+            path.display()
+        ))
+    } else if !is_file {
+        Some(format!(
+            "{source} path '{}' is not a regular file",
+            path.display()
+        ))
+    } else if !readable {
+        Some(format!(
+            "{source} provisioning profile '{}' is not readable (check file permissions)",
+            path.display()
+        ))
+    } else if size_bytes == Some(0) {
+        Some(format!(
+            "{source} provisioning profile '{}' is empty (0 bytes)",
+            path.display()
+        ))
+    } else {
+        None
+    };
+
+    Some(IosProvisioningProfileStatus {
+        source,
+        path,
+        exists,
+        readable,
+        size_bytes,
+        warning,
+    })
+}
+
+fn snapshot_cache_path(serial: &str, display_id: Option<u32>) -> PathBuf {
     let safe: String = serial
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -5533,8 +6660,7 @@ fn snapshot_cache_path(serial: &str, display_id: Option<u32>) -> PathBuf {
         Some(did) => format!("_d{did}"),
         None => String::new(),
     };
-    base.join("papz-mobile")
-        .join(format!("snap_{safe}{suffix}.json"))
+    papz_cache_dir().join(format!("snap_{safe}{suffix}.json"))
 }
 
 fn save_cached_snapshot(serial: &str, display_id: Option<u32>, snap: &UiSnapshot) {
@@ -5780,6 +6906,10 @@ pub struct IosDoctorReport {
     pub layer2_devices: IosDevicesLayer,
     pub layer3_runner_transport: IosRunnerTransportLayer,
     pub layer4_runner_health: IosRunnerHealthLayer,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_runners: Vec<IosManagedRunnerStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioning_profile: Option<IosProvisioningProfileStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next_steps: Vec<String>,
 }
@@ -7410,5 +8540,306 @@ mod tests {
         assert!(summary.contains("runner_caps=snapshot,tap,type,screenshot"));
 
         server.abort();
+    }
+
+    fn temp_ios_cache_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "papz-ios-runner-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp ios cache dir");
+        dir
+    }
+
+    #[test]
+    fn ios_runner_state_atomic_write_read_permissions_and_stale_pid_cleanup() {
+        let dir = temp_ios_cache_dir("state");
+
+        // Sanitizer must prevent path traversal in UDID filenames.
+        let safe_name = sanitize_ios_udid_for_filename("../bad/udid:123");
+        assert!(!safe_name.contains('/'));
+        assert!(!safe_name.contains(".."));
+
+        let state = IosRunnerState {
+            pid: std::process::id(),
+            udid: "00008130-TESTUDID01".to_string(),
+            bundle_id: "com.example.runner.xctrunner".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 8468,
+            started_at_unix: 1_700_000_000,
+            device_port: Some(8468),
+            device_id: Some(7),
+        };
+
+        let written_path = write_ios_runner_state_in(&dir, &state).expect("write runner state");
+        assert_eq!(
+            written_path.file_name().and_then(|s| s.to_str()),
+            Some("ios-runner-00008130-TESTUDID01.json")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&written_path)
+                .expect("stat state")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "state file must be 0600");
+        }
+
+        let loaded = read_ios_runner_state_in(&dir, &state.udid).expect("read state");
+        assert_eq!(loaded, state);
+        assert_eq!(
+            read_live_ios_runner_state_in(&dir, &state.udid),
+            Some(state.clone())
+        );
+
+        // RAII guard deletes the state file on drop when PID still matches.
+        {
+            let (_guard, gpath) = IosRunnerStateGuard::write_in(dir.clone(), &state).expect("guard");
+            assert!(gpath.exists());
+        }
+        assert!(read_ios_runner_state_in(&dir, &state.udid).is_none());
+
+        // RAII guard does NOT delete if a newer PID overwrote the state file.
+        {
+            let (_guard, _gpath) =
+                IosRunnerStateGuard::write_in(dir.clone(), &state).expect("guard 2");
+            let mut newer = state.clone();
+            newer.pid = std::process::id().saturating_add(1);
+            write_ios_runner_state_in(&dir, &newer).expect("overwrite newer pid");
+        }
+        assert!(read_ios_runner_state_in(&dir, &state.udid).is_some());
+
+        // Stale dead PID must be detected and pruned by read_live_ios_runner_state_in.
+        let dead_pid = {
+            #[cfg(unix)]
+            {
+                let mut child = std::process::Command::new("true")
+                    .spawn()
+                    .expect("spawn short-lived true process");
+                let pid = child.id();
+                let _ = child.wait();
+                pid
+            }
+            #[cfg(not(unix))]
+            {
+                0u32
+            }
+        };
+        let stale = IosRunnerState {
+            pid: dead_pid,
+            udid: "00008130-STALEUDID".to_string(),
+            bundle_id: "com.example.runner.xctrunner".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 8469,
+            started_at_unix: 1_700_000_001,
+            device_port: Some(8468),
+            device_id: Some(8),
+        };
+        let stale_path = write_ios_runner_state_in(&dir, &stale).expect("write stale");
+        assert!(stale_path.exists());
+        assert!(
+            read_live_ios_runner_state_in(&dir, &stale.udid).is_none(),
+            "dead PID must not be reported live"
+        );
+        assert!(
+            !stale_path.exists(),
+            "stale runner state file must be cleaned up automatically"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ios_managed_runner_status_and_stop_helpers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = temp_ios_cache_dir("status-stop");
+
+        // 1. Spin up mock /health HTTP server for the live runner entry.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock runner health");
+        let addr = listener.local_addr().expect("local addr");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "service": "papz-ios-runner",
+                        "version": "0.2.1",
+                        "bundle_id": "com.example.app",
+                        "os_version": "18.1",
+                        "device_model": "iPhone15,2",
+                        "scale_factor": 3.0
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let live_state = IosRunnerState {
+            pid: std::process::id(),
+            udid: "UDID-LIVE-1".to_string(),
+            bundle_id: "com.example.runner.xctrunner".to_string(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            started_at_unix: 1_700_000_010,
+            device_port: Some(8468),
+            device_id: Some(1),
+        };
+        write_ios_runner_state_in(&dir, &live_state).expect("write live state");
+
+        let stale_state = IosRunnerState {
+            pid: 0,
+            udid: "UDID-STALE-2".to_string(),
+            bundle_id: "com.example.stale.xctrunner".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            started_at_unix: 1_700_000_011,
+            device_port: Some(8468),
+            device_id: Some(2),
+        };
+        write_ios_runner_state_in(&dir, &stale_state).expect("write stale state");
+
+        // 2. Inspect both entries via inspect_managed_ios_runners_in.
+        let statuses = inspect_managed_ios_runners_in(&dir, None).await;
+        assert_eq!(statuses.len(), 2);
+        let live_st = statuses
+            .iter()
+            .find(|s| s.udid == "UDID-LIVE-1")
+            .expect("live entry");
+        assert!(live_st.alive);
+        assert!(live_st.health_reachable);
+        assert!(live_st.health_ok);
+        assert_eq!(live_st.port, addr.port());
+        assert_eq!(live_st.bundle_id, "com.example.runner.xctrunner");
+
+        let stale_st = statuses
+            .iter()
+            .find(|s| s.udid == "UDID-STALE-2")
+            .expect("stale entry");
+        assert!(!stale_st.alive);
+        assert!(!stale_st.health_ok);
+
+        // 3. Multiple runners without --udid or --all must ask caller to disambiguate.
+        assert!(stop_managed_ios_runners_in(&dir, None, false).is_err());
+
+        // 4. Stopping the stale entry removes its state file cleanly.
+        let stale_stop =
+            stop_managed_ios_runners_in(&dir, Some("UDID-STALE-2"), false).expect("stop stale");
+        assert_eq!(stale_stop.len(), 1);
+        assert!(!stale_stop[0].was_alive);
+        assert!(!stale_stop[0].terminated);
+        assert!(stale_stop[0].state_removed);
+        assert!(read_ios_runner_state_in(&dir, "UDID-STALE-2").is_none());
+
+        // 5. Stopping an actually running child process terminates it via SIGTERM & removes state.
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep child");
+            let child_pid = child.id();
+            let child_state = IosRunnerState {
+                pid: child_pid,
+                udid: "UDID-CHILD-3".to_string(),
+                bundle_id: "com.example.child.xctrunner".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 8470,
+                started_at_unix: 1_700_000_012,
+                device_port: Some(8468),
+                device_id: Some(3),
+            };
+            write_ios_runner_state_in(&dir, &child_state).expect("write child state");
+            let child_stop = stop_managed_ios_runners_in(&dir, Some("UDID-CHILD-3"), false)
+                .expect("stop live child");
+            let _ = child.wait();
+            assert_eq!(child_stop.len(), 1);
+            assert!(child_stop[0].was_alive);
+            assert!(child_stop[0].terminated);
+            assert!(child_stop[0].state_removed);
+            assert!(!is_process_alive(child_pid));
+            assert!(read_ios_runner_state_in(&dir, "UDID-CHILD-3").is_none());
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_start_candidate_gate_and_provisioning_profile_doctor_check() {
+        let mut sess = MobileSession::new(MobileConfig::default(), None).expect("session");
+        let direct = IosDevice::direct_runner("ios-runner:127.0.0.1:8468", "127.0.0.1", 8468);
+        let sim = IosDevice::simulator("SIM-UDID-1");
+        let usb = IosDevice::physical_usb("USB-UDID-1", 4);
+
+        assert_eq!(sess.auto_start_candidate_udid(&direct), None);
+        assert_eq!(sess.auto_start_candidate_udid(&sim), None);
+
+        sess.set_ios_auto_start_runner(false);
+        assert_eq!(sess.auto_start_candidate_udid(&usb), None);
+
+        sess.set_ios_auto_start_runner(true);
+        if host_stack_enabled() && ios_auto_start_env_enabled() {
+            assert_eq!(
+                sess.auto_start_candidate_udid(&usb).as_deref(),
+                Some("USB-UDID-1")
+            );
+            // Once marked attempted, the loop guard prevents a second spawn.
+            sess.ios_auto_start_attempted.insert("USB-UDID-1".to_string());
+            assert_eq!(sess.auto_start_candidate_udid(&usb), None);
+        } else {
+            assert_eq!(sess.auto_start_candidate_udid(&usb), None);
+        }
+
+        // Provisioning profile doctor check: valid, empty, and missing paths.
+        let dir = temp_ios_cache_dir("profile");
+        let valid_path = dir.join("dev.mobileprovision");
+        std::fs::write(&valid_path, b"mock-mobileprovision-bytes").expect("write profile");
+        let ok_status =
+            inspect_ios_provisioning_profile(Some(&valid_path)).expect("valid profile status");
+        assert!(ok_status.exists);
+        assert!(ok_status.readable);
+        assert_eq!(ok_status.size_bytes, Some(26));
+        assert!(ok_status.warning.is_none());
+
+        let empty_path = dir.join("empty.mobileprovision");
+        std::fs::write(&empty_path, b"").expect("write empty profile");
+        let empty_status =
+            inspect_ios_provisioning_profile(Some(&empty_path)).expect("empty profile status");
+        assert!(empty_status.exists);
+        assert!(empty_status.warning.as_deref().unwrap_or("").contains("empty"));
+
+        let missing_path = dir.join("missing.mobileprovision");
+        let missing_status =
+            inspect_ios_provisioning_profile(Some(&missing_path)).expect("missing profile status");
+        assert!(!missing_status.exists);
+        assert!(!missing_status.readable);
+        assert!(missing_status
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("missing"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

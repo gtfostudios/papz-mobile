@@ -57,9 +57,12 @@ use papz_mobile_ui::{format_snapshot, UiSelector};
 use serde_json::json;
 use session::{
     empty_devices_hint, empty_devices_hints, inspect_ios_ddi_status, inspect_ios_device_info,
-    parse_ios_runner_client, parse_virtual_display_spec, run_fleet_suites, save_output_bytes,
-    AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions,
-    IosDoctorReport, MobileSession, VoiceSpeakRequest,
+    inspect_managed_ios_runners, ios_runner_log_path, ios_runner_state_path,
+    parse_ios_runner_client, parse_virtual_display_spec, read_ios_runner_state,
+    read_live_ios_runner_state, remove_ios_runner_state, run_fleet_suites, save_output_bytes,
+    stop_managed_ios_runners, terminate_managed_pid, AudioCaptureRequest, AudioRouteKind,
+    DeviceSimulateAction, FleetRunMode, FleetRunOptions, IosDoctorReport, IosRunnerState,
+    IosRunnerStateGuard, MobileSession, VoiceSpeakRequest, PAPZ_MOBILE_IOS_AUTO_START_ENV,
 };
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -1400,7 +1403,7 @@ enum IosAction {
         /// Target iOS device or simulator UDID
         udid: String,
     },
-    /// Launch PapzIosRunner (or custom .xctrunner) over pure-Rust USB XCTest + port forward until Ctrl-C
+    /// Launch PapzIosRunner (or custom .xctrunner) over pure-Rust USB XCTest + port forward
     Start {
         /// Target physical iOS device UDID (auto-selects first USB device if omitted)
         #[arg(long)]
@@ -1414,9 +1417,27 @@ enum IosAction {
         /// On-device HTTP port exposed by PapzIosRunner (default 8468)
         #[arg(long, default_value_t = DEFAULT_RUNNER_PORT)]
         port: u16,
-        /// Max seconds to wait for runner /health readiness after launch (default 45)
-        #[arg(long, default_value_t = 45)]
-        timeout_secs: u64,
+        /// Max seconds to wait for runner /health readiness (default 20 with --daemon, 45 foreground)
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Spawn a detached background runner daemon, wait for /health readiness, and return cleanly
+        #[arg(long, alias = "background")]
+        daemon: bool,
+    },
+    /// Report managed iOS runner daemon liveness, /health status, UDID, port, and bundle ID
+    Status {
+        /// Optional physical iOS device UDID filter (inspects all managed runners if omitted)
+        #[arg(long)]
+        udid: Option<String>,
+    },
+    /// Cleanly terminate a managed iOS runner daemon (SIGTERM) and remove its state file
+    Stop {
+        /// Target physical iOS device UDID (stops the sole managed runner if omitted, or pass --all)
+        #[arg(long)]
+        udid: Option<String>,
+        /// Stop all managed iOS runner daemons
+        #[arg(long)]
+        all: bool,
     },
     /// List installed iOS applications on a USB-connected device via pure-Rust installation_proxy
     Apps {
@@ -5362,7 +5383,10 @@ async fn resolve_broker_target_serial(
     if let Some(serial) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(serial.to_string());
     }
-    let devices = sess.list_devices().await.ok()?;
+    if let Some(runner) = sess.ios_runner_override() {
+        return Some(format!("ios-runner:{runner}"));
+    }
+    let devices = sess.list_all_devices().await.ok()?;
     let mut online = devices
         .into_iter()
         .filter(|d| d.state == DeviceState::Online);
@@ -6879,6 +6903,7 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
             ddi_dir,
             port,
             timeout_secs,
+            daemon,
         } => {
             Box::pin(run_ios_start(
                 sess,
@@ -6887,9 +6912,16 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
                 ddi_dir,
                 port,
                 timeout_secs,
+                daemon,
                 mode,
             ))
             .await?;
+        }
+        IosAction::Status { udid } => {
+            Box::pin(run_ios_status(udid.as_deref().or(sess.active_serial()), mode)).await?;
+        }
+        IosAction::Stop { udid, all } => {
+            run_ios_stop(udid.as_deref(), all, mode)?;
         }
         IosAction::Apps { udid, app_type } => {
             Box::pin(run_ios_apps(sess, udid, &app_type, mode)).await?;
@@ -7261,13 +7293,289 @@ fn resolve_ddi_dir_for_start(explicit_dir: Option<&std::path::Path>) -> Result<P
     );
 }
 
+/// Reads the tail of a daemon log file (bounded) for actionable error diagnostics.
+fn read_log_tail(path: &std::path::Path, max_lines: usize) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n").trim().to_string()
+}
+
+/// Waits for `SIGINT` or (on Unix) `SIGTERM` so `papz-mobile ios stop` shuts down cleanly.
+async fn wait_for_ios_runner_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ios_start_daemon(
+    sess: &MobileSession,
+    target_udid: &str,
+    target_device_id: u32,
+    bundle_id: Option<String>,
+    ddi_dir: Option<PathBuf>,
+    port: u16,
+    timeout_secs: u64,
+    mode: OutputMode,
+) -> Result<()> {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let state_path = ios_runner_state_path(target_udid);
+    let log_path = ios_runner_log_path(target_udid);
+
+    // 1. Idempotency check: reuse an already healthy managed daemon for this UDID.
+    if let Some(existing) = read_live_ios_runner_state(target_udid) {
+        let probe = PapzIosRunnerClient::new_tcp(&existing.host, existing.port)
+            .with_timeout(Duration::from_millis(900));
+        if let Ok(health) = probe.health().await {
+            if health.ok {
+                let local_url = format!("http://{}:{}", existing.host, existing.port);
+                let usb_target = format!("usb:{target_device_id}:{}", existing.device_port.unwrap_or(port));
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "daemon": true,
+                            "already_running": true,
+                            "pid": existing.pid,
+                            "udid": existing.udid,
+                            "device_id": target_device_id,
+                            "bundle_id": existing.bundle_id,
+                            "host": existing.host,
+                            "port": existing.port,
+                            "device_port": existing.device_port.unwrap_or(port),
+                            "local_url": local_url,
+                            "usb_target": usb_target,
+                            "state_path": state_path,
+                            "log_path": log_path,
+                            "health": health
+                        }))?
+                    ),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=ios-start ok=true daemon=true already_running=true pid={} udid={} bundle_id={} local_url={} usb_target={} log={}",
+                        existing.pid,
+                        sanitize_field(&existing.udid),
+                        sanitize_field(&existing.bundle_id),
+                        sanitize_field(&local_url),
+                        sanitize_field(&usb_target),
+                        sanitize_field(&log_path.display().to_string())
+                    ),
+                    OutputMode::Human => {
+                        println!(
+                            "PapzIosRunner daemon already running on {} (pid={})",
+                            existing.udid, existing.pid
+                        );
+                        println!("  Bundle ID:  {}", existing.bundle_id);
+                        println!("  Local URL:  {local_url}");
+                        println!("  State File: {}", state_path.display());
+                        println!("  Log File:   {}", log_path.display());
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // 2. Open restricted 0600 log file for detached child stdout/stderr.
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let log_file = open_opts.open(&log_path).map_err(|e| {
+        anyhow::anyhow!("failed to open iOS runner log {}: {e}", log_path.display())
+    })?;
+    let log_err = log_file.try_clone().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to duplicate iOS runner log handle {}: {e}",
+            log_path.display()
+        )
+    })?;
+
+    // 3. Spawn detached foreground `papz-mobile ios start` child in its own process group.
+    let exe = std::env::current_exe().map_err(|e| {
+        anyhow::anyhow!("failed to resolve current papz-mobile executable path: {e}")
+    })?;
+    let effective_timeout = timeout_secs.clamp(5, 120);
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args([
+        "ios",
+        "start",
+        "--udid",
+        target_udid,
+        "--port",
+        &port.to_string(),
+        "--timeout-secs",
+        &effective_timeout.to_string(),
+        "--json",
+    ])
+    .env(PAPZ_MOBILE_IOS_AUTO_START_ENV, "0")
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(log_file))
+    .stderr(Stdio::from(log_err));
+
+    if let Some(ref bid) = bundle_id {
+        cmd.args(["--bundle-id", bid]);
+    }
+    if let Some(ref dir) = ddi_dir {
+        cmd.arg("--ddi-dir").arg(dir);
+    }
+    if let Some(usbmux) = sess
+        .config
+        .ios
+        .usbmuxd_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.env(papz_mobile_ios::USBMUXD_ADDR_ENV, usbmux);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to spawn detached iOS runner daemon `{}`: {e}",
+            exe.display()
+        )
+    })?;
+    let child_pid = child.id();
+
+    // 4. Wait up to bounded timeout for state file (matching child_pid) + green /health.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(effective_timeout);
+    let (ready_state, health) = loop {
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            let tail = read_log_tail(&log_path, 15);
+            let detail = if tail.is_empty() {
+                format!("exited with {exit_status}")
+            } else {
+                format!("exited with {exit_status}:\n{tail}")
+            };
+            bail!(
+                "detached iOS runner daemon (pid={child_pid}) stopped before becoming ready (log: {}): {detail}",
+                log_path.display()
+            );
+        }
+
+        if let Some(st) = read_ios_runner_state(target_udid) {
+            if st.pid == child_pid {
+                let probe = PapzIosRunnerClient::new_tcp(&st.host, st.port)
+                    .with_timeout(Duration::from_secs(2));
+                if let Ok(h) = probe.health().await {
+                    if h.ok {
+                        break (st, h);
+                    }
+                }
+            }
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            let _ = terminate_managed_pid(child_pid);
+            if read_ios_runner_state(target_udid).is_some_and(|s| s.pid == child_pid) {
+                let _ = remove_ios_runner_state(target_udid);
+            }
+            let tail = read_log_tail(&log_path, 15);
+            let detail = if tail.is_empty() {
+                String::new()
+            } else {
+                format!("\nLog tail ({}):\n{tail}", log_path.display())
+            };
+            bail!(
+                "timed out after {effective_timeout}s waiting for background PapzIosRunner daemon (pid={child_pid}) on {target_udid} to pass /health.{detail}"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+
+    let local_url = format!("http://{}:{}", ready_state.host, ready_state.port);
+    let usb_target = format!("usb:{target_device_id}:{port}");
+    match mode {
+        OutputMode::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "daemon": true,
+                "already_running": false,
+                "pid": ready_state.pid,
+                "udid": ready_state.udid,
+                "device_id": target_device_id,
+                "bundle_id": ready_state.bundle_id,
+                "host": ready_state.host,
+                "port": ready_state.port,
+                "device_port": port,
+                "local_url": local_url,
+                "usb_target": usb_target,
+                "state_path": state_path,
+                "log_path": log_path,
+                "health": health
+            }))?
+        ),
+        OutputMode::Ai => println!(
+            "@papz-mobile cmd=ios-start ok=true daemon=true already_running=false pid={} udid={} device_id={} bundle_id={} local_url={} usb_target={} state={} log={}",
+            ready_state.pid,
+            sanitize_field(&ready_state.udid),
+            target_device_id,
+            sanitize_field(&ready_state.bundle_id),
+            sanitize_field(&local_url),
+            sanitize_field(&usb_target),
+            sanitize_field(&state_path.display().to_string()),
+            sanitize_field(&log_path.display().to_string())
+        ),
+        OutputMode::Human => {
+            println!(
+                "PapzIosRunner daemon started on {} (pid={})",
+                ready_state.udid, ready_state.pid
+            );
+            println!("  Bundle ID:  {}", ready_state.bundle_id);
+            println!("  Local URL:  {local_url}");
+            println!("  USB Target: {usb_target}");
+            println!("  State File: {}", state_path.display());
+            println!("  Log File:   {}", log_path.display());
+            println!("Stop later with `papz-mobile ios stop --udid {}`.", ready_state.udid);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_ios_start(
     sess: &MobileSession,
     udid: Option<String>,
     bundle_id: Option<String>,
     ddi_dir: Option<PathBuf>,
     port: u16,
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
+    daemon: bool,
     mode: OutputMode,
 ) -> Result<()> {
     use std::io::Write as _;
@@ -7276,6 +7584,7 @@ async fn run_ios_start(
     ensure_idevice_host_enabled("ios start")?;
     let host_cfg = resolve_ios_host_provider_config(sess)?;
     let requested_udid = udid.as_deref().or(sess.active_serial());
+    let effective_timeout = timeout_secs.unwrap_or(if daemon { 20 } else { 45 });
 
     // 1. Resolve target USB device from usbmuxd.
     let usb_devices = list_usbmuxd_devices(&host_cfg).await?;
@@ -7301,6 +7610,20 @@ async fn run_ios_start(
                 )
             })?,
     };
+
+    if daemon {
+        return Box::pin(run_ios_start_daemon(
+            sess,
+            &target_dev.udid,
+            target_dev.device_id,
+            bundle_id,
+            ddi_dir,
+            port,
+            effective_timeout,
+            mode,
+        ))
+        .await;
+    }
 
     // 2. Resolve runner bundle ID (explicit --bundle-id or auto-discovered *.xctrunner*).
     let runner_bundle_id = match bundle_id {
@@ -7353,7 +7676,7 @@ async fn run_ios_start(
     // 5. Wait until GET /health responds OK via the forwarded port (abort fast if runner exits).
     let probe_client =
         PapzIosRunnerClient::new_local(local_port).with_timeout(Duration::from_secs(2));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(5));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(effective_timeout.max(5));
     let health = loop {
         if handle.is_finished() {
             handle.wait().await?;
@@ -7367,19 +7690,34 @@ async fn run_ios_start(
         if tokio::time::Instant::now() >= deadline {
             handle.abort();
             bail!(
-                "timed out after {timeout_secs}s waiting for PapzIosRunner /health at {local_url} ({usb_target}). \
+                "timed out after {effective_timeout}s waiting for PapzIosRunner /health at {local_url} ({usb_target}). \
                  Ensure device is unlocked, Developer Mode + Settings -> Developer -> Enable UI Automation are ON, and '{runner_bundle_id}' is trusted."
             );
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
     };
 
-    // 6. Report ready status (Human / --ai / --json) and flush stdout before blocking until Ctrl-C.
+    // 6. Persist cross-process runner state (0600, atomic write) with RAII cleanup on shutdown.
+    let runner_state = IosRunnerState {
+        pid: std::process::id(),
+        udid: target_dev.udid.clone(),
+        bundle_id: runner_bundle_id.clone(),
+        host: "127.0.0.1".to_string(),
+        port: local_port,
+        started_at_unix: now_unix_secs(),
+        device_port: Some(port),
+        device_id: Some(target_dev.device_id),
+    };
+    let (_state_guard, state_path) = IosRunnerStateGuard::write(&runner_state)?;
+
+    // 7. Report ready status (Human / --ai / --json) and flush stdout before blocking until signal.
     match mode {
         OutputMode::Json => println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
+                "daemon": false,
+                "pid": runner_state.pid,
                 "udid": target_dev.udid,
                 "device_id": target_dev.device_id,
                 "bundle_id": runner_bundle_id,
@@ -7388,11 +7726,13 @@ async fn run_ios_start(
                 "local_port": local_port,
                 "local_url": local_url,
                 "usb_target": usb_target,
+                "state_path": state_path,
                 "health": health
             }))?
         ),
         OutputMode::Ai => println!(
-            "@papz-mobile cmd=ios-start ok=true udid={} device_id={} bundle_id={} local_url={} usb_target={} ddi_mounted_now={} os={} model={} version={}",
+            "@papz-mobile cmd=ios-start ok=true pid={} udid={} device_id={} bundle_id={} local_url={} usb_target={} ddi_mounted_now={} os={} model={} version={}",
+            runner_state.pid,
             sanitize_field(&target_dev.udid),
             target_dev.device_id,
             sanitize_field(&runner_bundle_id),
@@ -7404,10 +7744,11 @@ async fn run_ios_start(
             sanitize_field(&health.version)
         ),
         OutputMode::Human => {
-            println!("PapzIosRunner ready on {}", target_dev.udid);
+            println!("PapzIosRunner ready on {} (pid={})", target_dev.udid, runner_state.pid);
             println!("  Bundle ID:  {runner_bundle_id}");
             println!("  Local URL:  {local_url}");
             println!("  USB Target: {usb_target}");
+            println!("  State File: {}", state_path.display());
             println!(
                 "  Device:     {} (iOS {}, scale={:.1}x, runner v{})",
                 health.device_model.as_deref().unwrap_or("-"),
@@ -7423,21 +7764,18 @@ async fn run_ios_start(
                     "already mounted (testmanagerd.remote advertised)"
                 }
             );
-            println!("Running (press Ctrl-C to stop)...");
+            println!("Running (press Ctrl-C or run `papz-mobile ios stop` to stop)...");
         }
     }
     let _ = std::io::stdout().flush();
 
-    // 7. Keep XCTest session + port forward alive until Ctrl-C or runner exit.
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+    // 8. Keep XCTest session + port forward alive until SIGINT/SIGTERM or runner exit.
+    let shutdown = wait_for_ios_runner_shutdown_signal();
+    tokio::pin!(shutdown);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
-            sig = &mut ctrl_c => {
-                if let Err(err) = sig {
-                    eprintln!("Ctrl-C handler error: {err}");
-                }
+            _ = &mut shutdown => {
                 handle.abort();
                 if mode == OutputMode::Human {
                     eprintln!("Stopped PapzIosRunner.");
@@ -7451,6 +7789,150 @@ async fn run_ios_start(
             }
         }
     }
+}
+
+async fn run_ios_status(udid: Option<&str>, mode: OutputMode) -> Result<()> {
+    let statuses = inspect_managed_ios_runners(udid).await;
+    let alive_count = statuses.iter().filter(|s| s.alive).count();
+    let healthy_count = statuses.iter().filter(|s| s.health_ok).count();
+
+    match mode {
+        OutputMode::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "total": statuses.len(),
+                "alive": alive_count,
+                "healthy": healthy_count,
+                "runners": statuses
+            }))?
+        ),
+        OutputMode::Ai => {
+            println!(
+                "@papz-mobile cmd=ios-status total={} alive={} healthy={}",
+                statuses.len(),
+                alive_count,
+                healthy_count
+            );
+            println!(
+                "#ios_runners[{}/{}]\tudid\tpid\talive\thealth\tendpoint\tbundle_id",
+                statuses.len(),
+                statuses.len()
+            );
+            for s in &statuses {
+                let health_str = if s.health_ok {
+                    "ok"
+                } else if s.alive {
+                    "unreachable"
+                } else {
+                    "stale"
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}:{}\t{}",
+                    sanitize_field(&s.udid),
+                    s.pid,
+                    s.alive,
+                    health_str,
+                    sanitize_field(&s.host),
+                    s.port,
+                    sanitize_field(&s.bundle_id)
+                );
+            }
+            if statuses.is_empty() {
+                println!("> hint=\"no managed iOS runner state found; start one with `papz-mobile ios start --daemon`\"");
+            }
+        }
+        OutputMode::Human => {
+            if statuses.is_empty() {
+                println!("No managed iOS runner daemons found.");
+                println!("  Start one with: papz-mobile ios start --daemon");
+            } else {
+                println!(
+                    "Managed iOS runners: {} total ({} alive, {} healthy)",
+                    statuses.len(),
+                    alive_count,
+                    healthy_count
+                );
+                for s in &statuses {
+                    let status_label = if s.health_ok {
+                        "healthy"
+                    } else if s.alive {
+                        "alive (health unreachable)"
+                    } else {
+                        "stale (process exited)"
+                    };
+                    println!(
+                        "  {}  pid={}  {}  http://{}:{}  bundle={}",
+                        s.udid, s.pid, status_label, s.host, s.port, s.bundle_id
+                    );
+                    if let Some(err) = s.health_error.as_deref() {
+                        println!("    detail: {err}");
+                    }
+                    println!("    state:  {}", s.state_path.display());
+                    println!("    log:    {}", s.log_path.display());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_ios_stop(udid: Option<&str>, stop_all: bool, mode: OutputMode) -> Result<()> {
+    let outcomes = stop_managed_ios_runners(udid, stop_all)?;
+    let stopped = outcomes.iter().filter(|o| o.terminated).count();
+    let cleaned = outcomes.iter().filter(|o| o.state_removed).count();
+
+    match mode {
+        OutputMode::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "stopped": stopped,
+                "cleaned": cleaned,
+                "outcomes": outcomes
+            }))?
+        ),
+        OutputMode::Ai => {
+            println!(
+                "@papz-mobile cmd=ios-stop ok=true stopped={} cleaned={}",
+                stopped, cleaned
+            );
+            for o in &outcomes {
+                println!(
+                    "{}\t{}\twas_alive={}\tterminated={}\tstate_removed={}",
+                    sanitize_field(&o.udid),
+                    o.pid,
+                    o.was_alive,
+                    o.terminated,
+                    o.state_removed
+                );
+            }
+        }
+        OutputMode::Human => {
+            if outcomes.is_empty() {
+                println!("No managed iOS runner found to stop.");
+            } else {
+                for o in &outcomes {
+                    if o.terminated {
+                        println!(
+                            "Stopped managed iOS runner on {} (pid={}) and removed {}",
+                            o.udid,
+                            o.pid,
+                            o.state_path.display()
+                        );
+                    } else {
+                        println!(
+                            "Removed stale iOS runner state for {} (pid={} was not running): {}",
+                            o.udid,
+                            o.pid,
+                            o.state_path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run_ios_apps(
@@ -8353,6 +8835,51 @@ fn format_doctor_ai(
         runner_detail
     );
 
+    if !ios.managed_runners.is_empty() {
+        let _ = writeln!(
+            out,
+            "#ios_managed_runners[{}/{}]\tudid\tpid\talive\thealth\tendpoint\tbundle_id",
+            ios.managed_runners.len(),
+            ios.managed_runners.len()
+        );
+        for r in &ios.managed_runners {
+            let health_str = if r.health_ok {
+                "ok"
+            } else if r.alive {
+                "unreachable"
+            } else {
+                "stale"
+            };
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}:{}\t{}",
+                sanitize_field(&r.udid),
+                r.pid,
+                r.alive,
+                health_str,
+                sanitize_field(&r.host),
+                r.port,
+                sanitize_field(&r.bundle_id)
+            );
+        }
+    }
+    if let Some(prof) = ios.provisioning_profile.as_ref() {
+        let _ = writeln!(
+            out,
+            "> ios_provisioning={} source={} exists={} readable={} bytes={}",
+            sanitize_field(&prof.path.display().to_string()),
+            sanitize_field(&prof.source),
+            prof.exists,
+            prof.readable,
+            prof.size_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        );
+        if let Some(warn) = prof.warning.as_deref() {
+            let _ = writeln!(out, "> warning={:?}", warn);
+        }
+    }
+
     if let Some(warn) = ios.layer4_runner_health.memory_warning.as_deref() {
         let _ = writeln!(out, "> warning={:?}", warn);
     }
@@ -8496,6 +9023,39 @@ fn format_doctor_human(
         let _ = writeln!(out, "    [4/4] runner:    skipped (no active iOS runner target)");
         if let Some(hint) = ios.layer4_runner_health.hint.as_deref() {
             let _ = writeln!(out, "                     hint: {hint}");
+        }
+    }
+    if !ios.managed_runners.is_empty() {
+        let _ = writeln!(out, "    managed runners:");
+        for r in &ios.managed_runners {
+            let state = if r.health_ok {
+                "healthy"
+            } else if r.alive {
+                "alive (health unreachable)"
+            } else {
+                "stale (dead pid)"
+            };
+            let _ = writeln!(
+                out,
+                "      - {} pid={} {} http://{}:{} bundle={}",
+                r.udid, r.pid, state, r.host, r.port, r.bundle_id
+            );
+        }
+    }
+    if let Some(prof) = ios.provisioning_profile.as_ref() {
+        let _ = writeln!(
+            out,
+            "    provisioning:    {} (source={}, exists={}, readable={}, bytes={})",
+            prof.path.display(),
+            prof.source,
+            prof.exists,
+            prof.readable,
+            prof.size_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        );
+        if let Some(warn) = prof.warning.as_deref() {
+            let _ = writeln!(out, "                     WARNING: {warn}");
         }
     }
     out
@@ -8990,15 +9550,72 @@ mod tests {
                         ddi_dir,
                         port,
                         timeout_secs,
+                        daemon,
                     },
             } => {
                 assert_eq!(udid.as_deref(), Some("UDID-123"));
                 assert_eq!(bundle_id.as_deref(), Some("com.example.runner.xctrunner"));
                 assert_eq!(ddi_dir, Some(PathBuf::from("/tmp/ddi")));
                 assert_eq!(port, 8100);
-                assert_eq!(timeout_secs, 30);
+                assert_eq!(timeout_secs, Some(30));
+                assert!(!daemon);
             }
             other => panic!("unexpected ios start parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "start",
+            "--udid",
+            "UDID-BG",
+            "--daemon",
+        ]) {
+            Commands::Ios {
+                action:
+                    IosAction::Start {
+                        udid,
+                        timeout_secs,
+                        daemon,
+                        ..
+                    },
+            } => {
+                assert_eq!(udid.as_deref(), Some("UDID-BG"));
+                assert_eq!(timeout_secs, None);
+                assert!(daemon);
+            }
+            other => panic!("unexpected ios start --daemon parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&["papz-mobile", "ios", "start", "--background"]) {
+            Commands::Ios {
+                action: IosAction::Start { daemon, .. },
+            } => assert!(daemon),
+            other => panic!("unexpected ios start --background parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "status",
+            "--udid",
+            "UDID-STAT",
+            "--ai",
+        ]) {
+            Commands::Ios {
+                action: IosAction::Status { udid },
+            } => assert_eq!(udid.as_deref(), Some("UDID-STAT")),
+            other => panic!("unexpected ios status parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&["papz-mobile", "ios", "stop", "--all", "--json"]) {
+            Commands::Ios {
+                action: IosAction::Stop { udid, all },
+            } => {
+                assert_eq!(udid, None);
+                assert!(all);
+            }
+            other => panic!("unexpected ios stop parse: {other:?}"),
         }
 
         match parse_cli_on_large_stack(&["papz-mobile", "ios", "apps", "--type", "all", "--ai"]) {

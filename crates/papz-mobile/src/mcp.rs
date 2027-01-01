@@ -7,9 +7,9 @@
 use crate::broker::build_tab_virtual_display_spec;
 use crate::session::{
     empty_devices_hint, empty_devices_hints, inspect_ios_ddi_status, inspect_ios_device_info,
-    run_fleet_suites, summarize_ios_runner_health, AudioCaptureRequest, AudioRouteKind,
-    DeviceSimulateAction, FleetRunMode, FleetRunOptions, MobileSession, TabState,
-    VoiceSpeakRequest, DEFAULT_TAB_NAME,
+    inspect_managed_ios_runners, run_fleet_suites, stop_managed_ios_runners,
+    summarize_ios_runner_health, AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction,
+    FleetRunMode, FleetRunOptions, MobileSession, TabState, VoiceSpeakRequest, DEFAULT_TAB_NAME,
 };
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
@@ -23,7 +23,14 @@ use papz_mobile_core::{
     SlotMode, SwipeDirection, VirtualDisplaySpec, DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::EmulatorSensor;
-use papz_mobile_ios::{discover_ios_devices, simctl as ios_simctl};
+use papz_mobile_ios::{
+    discover_ios_devices,
+    host::{
+        host_stack_enabled,
+        installer::{list_installed_apps, AppFilter},
+    },
+    simctl as ios_simctl, IosError,
+};
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, ensure_local_broker_running,
     fetch_companion_status, parse_broker_endpoint, request_and_wait_lease, request_companion_lease,
@@ -787,7 +794,7 @@ fn core_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_launch",
-            "Launch an Android app by package (optional activity) or open a deep-link URI.",
+            "Launch an Android app (package/activity) or iOS app (bundle ID), or open a deep-link URI.",
             json!({
                 "type": "object",
                 "properties": {
@@ -802,7 +809,7 @@ fn core_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_stop",
-            "Force-stop a running app package.",
+            "Force-stop/terminate a running Android package or iOS bundle ID.",
             json!({
                 "type": "object",
                 "required": ["package"],
@@ -920,7 +927,7 @@ fn device_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_device_ctl",
-            "Everyday policy-guarded Android device controls: packages, permissions, orientation, demo mode, animations, clipboard, notifications, mock GPS, and per-app locale.",
+            "Everyday policy-guarded device controls (Android & iOS where supported): packages/apps, permissions, orientation, demo mode, animations, clipboard, notifications, mock GPS, and per-app locale.",
             json!({
                 "type": "object",
                 "required": ["action"],
@@ -1026,7 +1033,7 @@ fn device_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_ios_control",
-            "Inspect and control iOS Simulators, USB usbmuxd/lockdownd devices, local Personalized DDI caches, and PapzIosRunner XCTest endpoints.",
+            "Inspect and control iOS Simulators, USB usbmuxd/lockdownd devices, local Personalized DDI caches, managed background runner daemons, installed apps, and PapzIosRunner XCTest/telemetry endpoints.",
             json!({
                 "type": "object",
                 "required": ["action"],
@@ -1037,16 +1044,23 @@ fn device_tool_defs() -> Vec<Value> {
                             "devices",
                             "ddi_status",
                             "info",
+                            "apps",
                             "sim_boot",
                             "sim_shutdown",
                             "sim_demo_bar",
                             "runner_health",
-                            "runner_snap"
+                            "runner_snap",
+                            "runner_telemetry",
+                            "runner_status",
+                            "runner_stop"
                         ]
                     },
-                    "udid": { "type": "string", "description": "iOS Simulator or physical USB device UDID (required for info/sim_boot/sim_shutdown/sim_demo_bar)" },
+                    "udid": { "type": "string", "description": "iOS Simulator or physical USB device UDID (required for info/sim_boot/sim_shutdown/sim_demo_bar; optional filter for apps/runner_status/runner_stop)" },
                     "runner_addr": { "type": "string", "default": "127.0.0.1:8468", "description": "PapzIosRunner endpoint (127.0.0.1:<port> or usb:<device_id>[:<port>])" },
-                    "scale_factor": { "type": "number", "default": 3.0, "description": "Logical-point scale factor for action=runner_snap" }
+                    "scale_factor": { "type": "number", "default": 3.0, "description": "Logical-point scale factor for action=runner_snap" },
+                    "package": { "type": "string", "description": "Optional iOS bundle ID hint for action=runner_telemetry" },
+                    "app_type": { "type": "string", "enum": ["user", "system", "all"], "default": "user", "description": "Application filter for action=apps" },
+                    "all": { "type": "boolean", "default": false, "description": "Stop all managed iOS runner daemons (action=runner_stop)" }
                 }
             }),
         ),
@@ -1723,7 +1737,7 @@ fn classify_mcp_tool_slot(tool_name: &str, args: &Value) -> Option<SlotMode> {
         "mobile_ios_control" => {
             if matches!(
                 args.get("action").and_then(Value::as_str),
-                Some("devices" | "ddi_status")
+                Some("devices" | "ddi_status" | "runner_status")
             ) {
                 return None;
             }
@@ -1831,16 +1845,33 @@ async fn resolve_target_serial_for_broker(
         }
     }
 
-    // Briefly lock session ONLY to clone AdbConfig, then query ADB outside the lock.
-    let adb_cfg = {
+    // Briefly lock session ONLY to check iOS override / active serial and clone AdbConfig.
+    let (ios_override, active_serial, adb_cfg) = {
         let sess = session.lock().await;
-        sess.config.adb.clone()
+        (
+            sess.ios_runner_override().map(ToString::to_string),
+            sess.active_serial().map(ToString::to_string),
+            sess.config.adb.clone(),
+        )
     };
+    if let Some(runner) = ios_override {
+        return Some(format!("ios-runner:{runner}"));
+    }
+    if let Some(serial) = active_serial {
+        return Some(serial);
+    }
     let adb = AdbClient::from_config(&adb_cfg);
     if let Ok(devices) = adb.list_devices().await {
         if let Some(online) = devices.into_iter().find(|d| d.state == DeviceState::Online) {
             return Some(online.serial);
         }
+    }
+    let ios_devs = discover_ios_devices().await;
+    if let Some(online) = ios_devs
+        .into_iter()
+        .find(|d| d.info.state == DeviceState::Online)
+    {
+        return Some(online.info.serial);
     }
     None
 }
@@ -4883,8 +4914,80 @@ async fn dispatch_ios_control(
                 "tree": tree
             }))?)])
         }
+        "apps" => {
+            if !host_stack_enabled() {
+                bail!(
+                    "mobile_ios_control action=apps requires the `idevice-host` Cargo feature (`cargo build -p papz-mobile --features idevice-host`)"
+                );
+            }
+            let filter_str = args
+                .get("app_type")
+                .and_then(Value::as_str)
+                .unwrap_or("user");
+            let filter = match filter_str.trim().to_ascii_lowercase().as_str() {
+                "user" => AppFilter::User,
+                "system" => AppFilter::System,
+                "all" | "any" => AppFilter::All,
+                other => bail!("invalid app_type '{other}' (expected 'user', 'system', or 'all')"),
+            };
+            let host_cfg = {
+                let sess = session.lock().await;
+                sess.ios_host_provider_config()?
+            };
+            let apps = list_installed_apps(udid, filter, &host_cfg).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "type": filter_str,
+                "count": apps.len(),
+                "apps": apps
+            }))?)])
+        }
+        "runner_telemetry" => {
+            let client = {
+                let sess = session.lock().await;
+                sess.build_ios_runner_client_for_addr(&effective_runner_addr)?
+            };
+            let pkg = args.get("package").and_then(Value::as_str);
+            let summary = match client.telemetry(pkg).await {
+                Ok(s) => s,
+                Err(IosError::RunnerHttp { status: 404, .. }) => {
+                    let health = client.health().await?;
+                    papz_mobile_core::TelemetrySummary {
+                        package: pkg.map(ToString::to_string).or(health.bundle_id),
+                        ..papz_mobile_core::TelemetrySummary::default()
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            };
+            Ok(vec![text_block(serde_json::to_string_pretty(&summary)?)])
+        }
+        "runner_status" => {
+            let runners = inspect_managed_ios_runners(udid).await;
+            let alive = runners.iter().filter(|r| r.alive).count();
+            let healthy = runners.iter().filter(|r| r.health_ok).count();
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "total": runners.len(),
+                "alive": alive,
+                "healthy": healthy,
+                "runners": runners
+            }))?)])
+        }
+        "runner_stop" => {
+            if read_only {
+                bail!("read-only mode blocks mutating iOS action 'runner_stop'");
+            }
+            let stop_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let outcomes = stop_managed_ios_runners(udid, stop_all)?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "stopped": outcomes.iter().filter(|o| o.terminated).count(),
+                "cleaned": outcomes.iter().filter(|o| o.state_removed).count(),
+                "outcomes": outcomes
+            }))?)])
+        }
         other => Err(anyhow!(
-            "unknown mobile_ios_control action '{other}' (expected devices, ddi_status, info, sim_boot, sim_shutdown, sim_demo_bar, runner_health, or runner_snap)"
+            "unknown mobile_ios_control action '{other}' (expected devices, ddi_status, info, apps, sim_boot, sim_shutdown, sim_demo_bar, runner_health, runner_snap, runner_telemetry, runner_status, or runner_stop)"
         )),
     }
 }
@@ -6898,5 +7001,366 @@ mod tests {
             .join("\n");
         assert!(partial_text.contains("slept 5ms"));
         assert!(partial_text.contains("Warning: return_snapshot_at_end failed:"));
+    }
+
+    #[tokio::test]
+    async fn mcp_ios_direct_runner_tool_dispatch_parity_and_android_only_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Build a valid 384x512 PNG for mock /screenshot (2.0x Retina for 192x256 pt screen).
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(384, 512, image::Rgba([28, 32, 40, 255]));
+            let dyn_img = image::DynamicImage::ImageRgba8(img);
+            dyn_img
+                .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .expect("encode mock iOS png");
+        }
+        let png_arc = Arc::new(png_bytes);
+        let clip_state = Arc::new(std::sync::Mutex::new(String::new()));
+        let launched_apps = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ios parity server");
+        let addr = listener.local_addr().unwrap();
+
+        let png_srv = Arc::clone(&png_arc);
+        let clip_srv = Arc::clone(&clip_state);
+        let apps_srv = Arc::clone(&launched_apps);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let png = Arc::clone(&png_srv);
+                let clip = Arc::clone(&clip_srv);
+                let apps = Arc::clone(&apps_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let first_line = header_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let target = parts.next().unwrap_or("/").to_string();
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + 4 + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_str = String::from_utf8_lossy(
+                        &buf[header_end + 4..buf.len().min(header_end + 4 + content_len)],
+                    );
+                    let path = target.split('?').next().unwrap_or(&target);
+
+                    let (ctype, body): (&str, Vec<u8>) = match (method.as_str(), path) {
+                        ("GET", "/health") => (
+                            "application/json",
+                            json!({
+                                "ok": true,
+                                "service": "papz-ios-runner",
+                                "version": "0.2.1",
+                                "bundle_id": "com.example.demo",
+                                "os_version": "18.2",
+                                "device_model": "iPhone15,2",
+                                "screen_width": 192,
+                                "screen_height": 256,
+                                "scale_factor": 2.0
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        ("GET", "/snapshot") => (
+                            "application/json",
+                            json!({
+                                "bundle_id": "com.example.demo",
+                                "screen_width": 192,
+                                "screen_height": 256,
+                                "scale_factor": 2.0,
+                                "root": {
+                                    "element_type": "XCUIElementTypeApplication",
+                                    "frame": { "x": 0, "y": 0, "width": 192, "height": 256 },
+                                    "children": [
+                                        {
+                                            "element_type": "XCUIElementTypeButton",
+                                            "identifier": "login_btn",
+                                            "label": "Sign In",
+                                            "enabled": true,
+                                            "hittable": true,
+                                            "frame": { "x": 16, "y": 32, "width": 120, "height": 50 },
+                                            "children": []
+                                        },
+                                        {
+                                            "element_type": "XCUIElementTypeTextField",
+                                            "identifier": "email_field",
+                                            "label": "Email",
+                                            "enabled": true,
+                                            "hittable": true,
+                                            "frame": { "x": 16, "y": 96, "width": 160, "height": 48 },
+                                            "children": []
+                                        }
+                                    ]
+                                }
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        ("GET", "/screenshot") => ("image/png", (*png).clone()),
+                        ("GET", "/clipboard") => {
+                            let val = clip.lock().unwrap().clone();
+                            ("application/json", json!({ "text": val }).to_string().into_bytes())
+                        }
+                        ("POST", "/clipboard") => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&body_str) {
+                                if let Some(t) = v.get("text").and_then(Value::as_str) {
+                                    *clip.lock().unwrap() = t.to_string();
+                                }
+                            }
+                            ("application/json", b"{\"ok\":true}".to_vec())
+                        }
+                        ("POST", "/app/launch") => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&body_str) {
+                                if let Some(b) = v.get("bundle_id").and_then(Value::as_str) {
+                                    apps.lock().unwrap().push(b.to_string());
+                                }
+                            }
+                            ("application/json", b"{\"ok\":true}".to_vec())
+                        }
+                        ("GET", "/telemetry") => (
+                            "application/json",
+                            json!({
+                                "package": "com.example.demo",
+                                "janky_frame_pct": 1.5,
+                                "p50_ms": 8.1,
+                                "p95_ms": 14.2,
+                                "total_pss_kb": 65536,
+                                "recent_crashes": 0
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        _ => ("application/json", b"{\"ok\":true}".to_vec()),
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let mut cfg = MobileConfig::default();
+        cfg.ios.runner_addr = Some(addr.to_string());
+        cfg.clearinghouse.enabled = false;
+        let mut raw_sess = MobileSession::new(cfg, None).expect("session");
+        raw_sess.set_broker_managed(true);
+        let sess = Arc::new(Mutex::new(raw_sess));
+
+        async fn call_tool(
+            sess: &Arc<Mutex<MobileSession>>,
+            id: i64,
+            name: &str,
+            arguments: Value,
+        ) -> Value {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            handle_raw_frame(
+                &req.to_string(),
+                sess,
+                McpMode::Standard,
+                McpCapabilities::all(),
+            )
+            .await
+            .expect("rpc reply")
+            .result
+            .expect("rpc result")
+        }
+
+        // Snapshot, Screenshot, Annotate, Tap, Swipe, Type, Key, Launch, Stop.
+        let snap = call_tool(&sess, 501, "mobile_snapshot", json!({})).await;
+        assert_eq!(snap["isError"], false, "snapshot: {snap}");
+        assert!(snap["content"][0]["text"].as_str().unwrap().contains("Sign In"));
+
+        let shot = call_tool(&sess, 502, "mobile_screenshot", json!({ "format": "png" })).await;
+        assert_eq!(shot["isError"], false, "screenshot: {shot}");
+        assert_eq!(shot["content"].as_array().unwrap().len(), 2);
+
+        let ann = call_tool(&sess, 503, "mobile_annotate", json!({ "format": "png" })).await;
+        assert_eq!(ann["isError"], false, "annotate: {ann}");
+        assert!(ann["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("2 marks"));
+
+        let tap = call_tool(
+            &sess,
+            504,
+            "mobile_tap",
+            json!({ "ref": "e1", "return_snapshot": true }),
+        )
+        .await;
+        assert_eq!(tap["isError"], false, "tap: {tap}");
+
+        let swipe = call_tool(&sess, 505, "mobile_swipe", json!({ "direction": "up" })).await;
+        assert_eq!(swipe["isError"], false, "swipe: {swipe}");
+
+        let typed = call_tool(
+            &sess,
+            506,
+            "mobile_type",
+            json!({ "ref": "e2", "text": "qa@example.com", "clear": true, "submit": true }),
+        )
+        .await;
+        assert_eq!(typed["isError"], false, "type: {typed}");
+
+        let key = call_tool(&sess, 507, "mobile_key", json!({ "key": "home" })).await;
+        assert_eq!(key["isError"], false, "key: {key}");
+
+        // Clipboard + Orientation via mobile_device_ctl.
+        let clip_set = call_tool(
+            &sess,
+            508,
+            "mobile_device_ctl",
+            json!({ "action": "clipboard_set", "text": "ios-clip-ok" }),
+        )
+        .await;
+        assert_eq!(clip_set["isError"], false, "clipboard_set: {clip_set}");
+        let clip_get = call_tool(
+            &sess,
+            509,
+            "mobile_device_ctl",
+            json!({ "action": "clipboard_get" }),
+        )
+        .await;
+        assert_eq!(clip_get["isError"], false, "clipboard_get: {clip_get}");
+        assert_eq!(clip_get["content"][0]["text"], "ios-clip-ok");
+
+        let orient = call_tool(
+            &sess,
+            510,
+            "mobile_device_ctl",
+            json!({ "action": "orientation", "orientation": "landscape" }),
+        )
+        .await;
+        assert_eq!(orient["isError"], false, "orientation: {orient}");
+
+        // Launch, Stop, Audit, and Performance/Telemetry parity on iOS.
+        let launch = call_tool(
+            &sess,
+            511,
+            "mobile_launch",
+            json!({ "package": "com.example.demo" }),
+        )
+        .await;
+        assert_eq!(launch["isError"], false, "launch: {launch}");
+        assert!(launched_apps
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == "com.example.demo"));
+
+        let audit = call_tool(&sess, 512, "mobile_audit", json!({})).await;
+        assert_eq!(audit["isError"], false, "audit: {audit}");
+
+        let jank = call_tool(&sess, 513, "mobile_perf_jank", json!({})).await;
+        assert_eq!(jank["isError"], false, "perf_jank: {jank}");
+        let jank_val: Value =
+            serde_json::from_str(jank["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(jank_val["package"], "com.example.demo");
+        assert_eq!(jank_val["janky_pct"], 1.5);
+
+        let mem = call_tool(&sess, 514, "mobile_perf_meminfo", json!({})).await;
+        assert_eq!(mem["isError"], false, "perf_meminfo: {mem}");
+        let mem_val: Value =
+            serde_json::from_str(mem["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(mem_val["total_pss_kb"], 65536);
+
+        let startup = call_tool(
+            &sess,
+            515,
+            "mobile_perf_startup",
+            json!({ "package": "com.example.demo", "cold": true }),
+        )
+        .await;
+        assert_eq!(startup["isError"], false, "perf_startup: {startup}");
+        let startup_val: Value =
+            serde_json::from_str(startup["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(startup_val["launch_state"], "cold");
+
+        let ios_tel = call_tool(
+            &sess,
+            516,
+            "mobile_ios_control",
+            json!({ "action": "runner_telemetry" }),
+        )
+        .await;
+        assert_eq!(ios_tel["isError"], false, "runner_telemetry: {ios_tel}");
+        let tel_val: Value =
+            serde_json::from_str(ios_tel["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tel_val["total_pss_kb"], 65536);
+
+        let ios_status = call_tool(
+            &sess,
+            517,
+            "mobile_ios_control",
+            json!({ "action": "runner_status" }),
+        )
+        .await;
+        assert_eq!(ios_status["isError"], false, "runner_status: {ios_status}");
+
+        // Android-only actions on iOS must surface clear iOS-aware error messages.
+        let logcat_err = call_tool(&sess, 518, "mobile_logcat", json!({})).await;
+        assert_eq!(logcat_err["isError"], true);
+        let logcat_msg = logcat_err["content"][0]["text"].as_str().unwrap();
+        assert!(logcat_msg.contains("Android-only") && logcat_msg.contains("iOS"));
+
+        let app_list_direct_err = call_tool(
+            &sess,
+            519,
+            "mobile_device_ctl",
+            json!({ "action": "app_list" }),
+        )
+        .await;
+        assert_eq!(app_list_direct_err["isError"], true);
+        assert!(app_list_direct_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ios apps"));
+
+        server.abort();
     }
 }
