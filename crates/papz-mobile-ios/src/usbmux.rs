@@ -25,8 +25,11 @@ use tokio::net::UnixStream;
 pub const USBMUXD_UNIX_SOCKET: &str = "/var/run/usbmuxd";
 /// Default TCP loopback address for `usbmuxd` on Windows (Apple Mobile Device Service) or tunnels.
 pub const USBMUXD_TCP_ADDR: &str = "127.0.0.1:27015";
-/// Optional environment override (`unix:///path/to/sock`, `/path/to/sock`, or `host:port`).
+/// Primary environment override (`unix:///path/to/sock`, `unix:/path`, `/path`, `tcp:host:port`,
+/// `tcp://host:port`, or `host:port`).
 pub const USBMUXD_ADDR_ENV: &str = "PAPZ_USBMUXD_ADDR";
+/// Standard `libimobiledevice` / `idevice` fallback environment variable for `usbmuxd` address.
+pub const USBMUXD_SOCKET_ADDRESS_ENV: &str = "USBMUXD_SOCKET_ADDRESS";
 
 /// Fixed binary header size preceding every `usbmuxd` message.
 pub const USBMUX_HEADER_LEN: usize = 16;
@@ -209,25 +212,131 @@ pub enum UsbmuxEndpoint {
 }
 
 impl UsbmuxEndpoint {
-    /// Resolves the endpoint from `PAPZ_USBMUXD_ADDR` if set, otherwise [`Self::Auto`].
+    /// Parses a raw `PAPZ_USBMUXD_ADDR` or `USBMUXD_SOCKET_ADDRESS` string into a
+    /// [`UsbmuxEndpoint`].
+    ///
+    /// Supports `unix:///path`, `unix:/path`, `UNIX:/path`, bare `/path`, `tcp://host:port`,
+    /// `tcp:host:port`, `TCP:host:port`, and bare `host:port` (e.g. `127.0.0.1:27015` for
+    /// Windows 11 + WSL2 mirrored networking).
     #[must_use]
-    pub fn from_env() -> Self {
-        match std::env::var(USBMUXD_ADDR_ENV) {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    Self::Auto
-                } else if let Some(path) = trimmed.strip_prefix("unix://") {
-                    Self::Unix(PathBuf::from(path))
-                } else if trimmed.starts_with('/') {
-                    Self::Unix(PathBuf::from(trimmed))
-                } else {
-                    Self::Tcp(trimmed.to_string())
-                }
-            }
-            Err(_) => Self::Auto,
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::Auto;
+        }
+        if let Some(rest) = strip_ascii_scheme_prefix(trimmed, "unix://")
+            .or_else(|| strip_ascii_scheme_prefix(trimmed, "unix:"))
+        {
+            let path = rest.trim();
+            return if path.is_empty() {
+                Self::Auto
+            } else {
+                Self::Unix(PathBuf::from(path))
+            };
+        }
+        if let Some(rest) = strip_ascii_scheme_prefix(trimmed, "tcp://")
+            .or_else(|| strip_ascii_scheme_prefix(trimmed, "tcp:"))
+        {
+            let addr = rest.trim();
+            return if addr.is_empty() {
+                Self::Auto
+            } else {
+                Self::Tcp(addr.to_string())
+            };
+        }
+        if trimmed.starts_with('/') {
+            Self::Unix(PathBuf::from(trimmed))
+        } else {
+            Self::Tcp(trimmed.to_string())
         }
     }
+
+    /// Resolves the endpoint from explicit env var values, preferring `PAPZ_USBMUXD_ADDR` and
+    /// falling back to `USBMUXD_SOCKET_ADDRESS`, or [`Self::Auto`] if neither is non-empty.
+    #[must_use]
+    pub fn from_env_values(
+        papz_usbmuxd_addr: Option<&str>,
+        usbmuxd_socket_address: Option<&str>,
+    ) -> Self {
+        if let Some(raw) = papz_usbmuxd_addr.filter(|s| !s.trim().is_empty()) {
+            return Self::parse(raw);
+        }
+        if let Some(raw) = usbmuxd_socket_address.filter(|s| !s.trim().is_empty()) {
+            return Self::parse(raw);
+        }
+        Self::Auto
+    }
+
+    /// Resolves the endpoint from `PAPZ_USBMUXD_ADDR` if set, falling back to
+    /// `USBMUXD_SOCKET_ADDRESS`, otherwise [`Self::Auto`].
+    #[must_use]
+    pub fn from_env() -> Self {
+        let primary = std::env::var(USBMUXD_ADDR_ENV).ok();
+        let fallback = std::env::var(USBMUXD_SOCKET_ADDRESS_ENV).ok();
+        Self::from_env_values(primary.as_deref(), fallback.as_deref())
+    }
+
+    /// Formats this endpoint into a normalized `USBMUXD_SOCKET_ADDRESS` value (`host:port` for
+    /// TCP or `/path/to/sock` for Unix) suitable for downstream `idevice` integration.
+    ///
+    /// Returns `None` for [`Self::Auto`] so callers can defer to the downstream library's
+    /// platform default, or use [`format_usbmuxd_socket_address`] for a concrete default string.
+    #[must_use]
+    pub fn to_usbmuxd_socket_address(&self) -> Option<String> {
+        match self {
+            Self::Auto => None,
+            Self::Unix(path) => {
+                let raw = path.to_string_lossy();
+                let normalized = normalize_unix_path(&raw);
+                (!normalized.is_empty()).then(|| normalized.to_string())
+            }
+            Self::Tcp(addr) => {
+                let normalized = normalize_tcp_addr(addr);
+                (!normalized.is_empty()).then(|| normalized.to_string())
+            }
+        }
+    }
+}
+
+/// Pure helper returning the normalized `USBMUXD_SOCKET_ADDRESS` string (`host:port` or Unix
+/// socket path) for a [`UsbmuxEndpoint`], resolving [`UsbmuxEndpoint::Auto`] to the platform
+/// default (`USBMUXD_UNIX_SOCKET` on Unix, `USBMUXD_TCP_ADDR` on non-Unix).
+#[must_use]
+pub fn format_usbmuxd_socket_address(endpoint: &UsbmuxEndpoint) -> String {
+    endpoint.to_usbmuxd_socket_address().unwrap_or_else(|| {
+        #[cfg(unix)]
+        {
+            USBMUXD_UNIX_SOCKET.to_string()
+        }
+        #[cfg(not(unix))]
+        {
+            USBMUXD_TCP_ADDR.to_string()
+        }
+    })
+}
+
+fn strip_ascii_scheme_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len() && input[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn normalize_tcp_addr(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    strip_ascii_scheme_prefix(trimmed, "tcp://")
+        .or_else(|| strip_ascii_scheme_prefix(trimmed, "tcp:"))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+fn normalize_unix_path(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    strip_ascii_scheme_prefix(trimmed, "unix://")
+        .or_else(|| strip_ascii_scheme_prefix(trimmed, "unix:"))
+        .unwrap_or(trimmed)
+        .trim()
 }
 
 /// Platform-agnostic async stream connected to `usbmuxd` (Unix domain socket or TCP).
@@ -319,6 +428,12 @@ impl UsbmuxClient {
     pub fn with_timeout(mut self, io_timeout: Duration) -> Self {
         self.io_timeout = io_timeout;
         self
+    }
+
+    /// Returns the configured [`UsbmuxEndpoint`].
+    #[must_use]
+    pub fn endpoint(&self) -> &UsbmuxEndpoint {
+        &self.endpoint
     }
 
     /// Opens a fresh control/data connection to `usbmuxd`.
@@ -540,13 +655,14 @@ async fn connect_unix(path: &PathBuf, _io_timeout: Duration) -> Result<UsbmuxStr
 }
 
 async fn connect_tcp(addr: &str, io_timeout: Duration) -> Result<UsbmuxStream, IosError> {
-    match timeout(io_timeout, TcpStream::connect(addr)).await {
+    let normalized = normalize_tcp_addr(addr);
+    match timeout(io_timeout, TcpStream::connect(normalized)).await {
         Ok(Ok(s)) => Ok(UsbmuxStream::Tcp(s)),
         Ok(Err(e)) => Err(IosError::UsbmuxdUnavailable(format!(
-            "could not connect to {addr}: {e}"
+            "could not connect to {normalized}: {e}"
         ))),
         Err(_) => Err(IosError::UsbmuxdUnavailable(format!(
-            "timed out connecting to {addr}"
+            "timed out connecting to {normalized}"
         ))),
     }
 }
@@ -635,5 +751,91 @@ mod tests {
         .with_timeout(Duration::from_millis(200));
         let err = client.list_usb_devices().await.unwrap_err();
         assert!(matches!(err, IosError::UsbmuxdUnavailable(_)));
+    }
+
+    #[test]
+    fn parses_usbmux_endpoint_env_vars_and_precedence() {
+        // Primary PAPZ_USBMUXD_ADDR takes precedence over USBMUXD_SOCKET_ADDRESS.
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(
+                Some("127.0.0.1:27015"),
+                Some("/var/run/usbmuxd")
+            ),
+            UsbmuxEndpoint::Tcp("127.0.0.1:27015".to_string())
+        );
+
+        // Fallback to USBMUXD_SOCKET_ADDRESS when primary is unset or blank.
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(None, Some("tcp:127.0.0.1:27015")),
+            UsbmuxEndpoint::Tcp("127.0.0.1:27015".to_string())
+        );
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(Some("   "), Some("TCP:127.0.0.1:27015")),
+            UsbmuxEndpoint::Tcp("127.0.0.1:27015".to_string())
+        );
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(None, Some("tcp://127.0.0.1:27015")),
+            UsbmuxEndpoint::Tcp("127.0.0.1:27015".to_string())
+        );
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(None, Some("127.0.0.1:27015")),
+            UsbmuxEndpoint::Tcp("127.0.0.1:27015".to_string())
+        );
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(None, Some("UNIX:/var/run/usbmuxd")),
+            UsbmuxEndpoint::Unix(PathBuf::from("/var/run/usbmuxd"))
+        );
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(None, Some("unix:///run/usbmuxd.sock")),
+            UsbmuxEndpoint::Unix(PathBuf::from("/run/usbmuxd.sock"))
+        );
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(None, Some("/var/run/usbmuxd")),
+            UsbmuxEndpoint::Unix(PathBuf::from("/var/run/usbmuxd"))
+        );
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(None, None),
+            UsbmuxEndpoint::Auto
+        );
+        assert_eq!(
+            UsbmuxEndpoint::from_env_values(Some("tcp:"), Some("")),
+            UsbmuxEndpoint::Auto
+        );
+    }
+
+    #[test]
+    fn formats_normalized_usbmuxd_socket_address() {
+        let tcp = UsbmuxEndpoint::Tcp("127.0.0.1:27015".to_string());
+        assert_eq!(
+            tcp.to_usbmuxd_socket_address().as_deref(),
+            Some("127.0.0.1:27015")
+        );
+        assert_eq!(format_usbmuxd_socket_address(&tcp), "127.0.0.1:27015");
+
+        // Even if constructed manually with a scheme prefix, formatting normalizes to `host:port`.
+        let tcp_prefixed = UsbmuxEndpoint::Tcp("tcp:127.0.0.1:27015".to_string());
+        assert_eq!(
+            format_usbmuxd_socket_address(&tcp_prefixed),
+            "127.0.0.1:27015"
+        );
+
+        let unix = UsbmuxEndpoint::Unix(PathBuf::from("/var/run/usbmuxd"));
+        assert_eq!(
+            unix.to_usbmuxd_socket_address().as_deref(),
+            Some("/var/run/usbmuxd")
+        );
+        assert_eq!(format_usbmuxd_socket_address(&unix), "/var/run/usbmuxd");
+
+        assert_eq!(UsbmuxEndpoint::Auto.to_usbmuxd_socket_address(), None);
+        #[cfg(unix)]
+        assert_eq!(
+            format_usbmuxd_socket_address(&UsbmuxEndpoint::Auto),
+            USBMUXD_UNIX_SOCKET
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            format_usbmuxd_socket_address(&UsbmuxEndpoint::Auto),
+            USBMUXD_TCP_ADDR
+        );
     }
 }

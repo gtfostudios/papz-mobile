@@ -13,6 +13,113 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use papz_mobile_core::run_cmd;
 
+/// Legacy Xcode Simulator GUI bundle identifier (`Simulator.app`).
+pub const SIMULATOR_APP_BUNDLE_ID: &str = "com.apple.iphonesimulator";
+/// Xcode 27+ renamed Simulator GUI bundle identifier (`DeviceHub.app`).
+pub const DEVICE_HUB_APP_BUNDLE_ID: &str = "com.apple.dt.Devices";
+/// Supported macOS Simulator GUI bundle identifiers in preference order (`DeviceHub.app` first).
+pub const SIMULATOR_GUI_BUNDLE_IDS: &[&str] =
+    &[DEVICE_HUB_APP_BUNDLE_ID, SIMULATOR_APP_BUNDLE_ID];
+/// Minimum `CoreSimulator.framework` `CFBundleVersion` where legacy Indigo HID is suppressed in
+/// favor of `dtuhidd` (DTUHID).
+pub const CORESIMULATOR_DTUHID_MIN_BUNDLE_VERSION: &str = "1155.4";
+
+/// macOS GUI host application that displays iOS Simulators.
+///
+/// Xcode 27 renamed `Simulator.app` (`com.apple.iphonesimulator`) to `DeviceHub.app`
+/// (`com.apple.dt.Devices`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimulatorGuiApp {
+    /// Xcode 27+ `DeviceHub.app` (`com.apple.dt.Devices`).
+    DeviceHub,
+    /// Classic Xcode `Simulator.app` (`com.apple.iphonesimulator`).
+    Simulator,
+}
+
+impl SimulatorGuiApp {
+    /// Returns the macOS bundle identifier for this GUI app.
+    #[must_use]
+    pub const fn bundle_id(self) -> &'static str {
+        match self {
+            Self::DeviceHub => DEVICE_HUB_APP_BUNDLE_ID,
+            Self::Simulator => SIMULATOR_APP_BUNDLE_ID,
+        }
+    }
+
+    /// Returns the macOS `.app` bundle directory name (`DeviceHub.app` or `Simulator.app`).
+    #[must_use]
+    pub const fn app_bundle_name(self) -> &'static str {
+        match self {
+            Self::DeviceHub => "DeviceHub.app",
+            Self::Simulator => "Simulator.app",
+        }
+    }
+
+    /// Recognizes either `com.apple.dt.Devices` (`DeviceHub.app`) or
+    /// `com.apple.iphonesimulator` (`Simulator.app`).
+    #[must_use]
+    pub fn from_bundle_id(bundle_id: &str) -> Option<Self> {
+        let trimmed = bundle_id.trim();
+        if trimmed.eq_ignore_ascii_case(DEVICE_HUB_APP_BUNDLE_ID) {
+            Some(Self::DeviceHub)
+        } else if trimmed.eq_ignore_ascii_case(SIMULATOR_APP_BUNDLE_ID) {
+            Some(Self::Simulator)
+        } else {
+            None
+        }
+    }
+
+    /// Builds `open` CLI arguments to launch or focus this simulator GUI app (optionally targeting
+    /// `udid` via `-CurrentDeviceUDID`).
+    #[must_use]
+    pub fn open_args(self, udid: Option<&str>) -> Vec<String> {
+        let mut args = vec!["-b".to_string(), self.bundle_id().to_string()];
+        if let Some(u) = udid.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--args".to_string());
+            args.push("-CurrentDeviceUDID".to_string());
+            args.push(u.to_string());
+        }
+        args
+    }
+}
+
+/// Returns `true` if `bundle_id` belongs to either `DeviceHub.app` or `Simulator.app`.
+#[must_use]
+pub fn is_simulator_gui_bundle_id(bundle_id: &str) -> bool {
+    SimulatorGuiApp::from_bundle_id(bundle_id).is_some()
+}
+
+/// Detects which Simulator GUI app exists under an Xcode developer directory (e.g.
+/// `/Applications/Xcode.app/Contents/Developer`), preferring Xcode 27+ `DeviceHub.app` over
+/// legacy `Simulator.app`.
+#[must_use]
+pub fn detect_simulator_gui_app_in_developer_dir(developer_dir: &Path) -> Option<SimulatorGuiApp> {
+    let apps_dir = developer_dir.join("Applications");
+    if apps_dir.join(SimulatorGuiApp::DeviceHub.app_bundle_name()).exists() {
+        return Some(SimulatorGuiApp::DeviceHub);
+    }
+    if apps_dir.join(SimulatorGuiApp::Simulator.app_bundle_name()).exists() {
+        return Some(SimulatorGuiApp::Simulator);
+    }
+    None
+}
+
+/// Returns `true` when the loaded `CoreSimulator.framework` `CFBundleVersion` is `>= 1155.4`,
+/// where legacy Indigo HID events are dropped for the entire boot and `dtuhidd` is required.
+#[must_use]
+pub fn coresimulator_requires_dtuhid(bundle_version: &str) -> bool {
+    let mut parts = bundle_version.trim().split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return false;
+    };
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    (major, minor) >= (1155, 4)
+}
+
 /// Metadata for a single iOS Simulator reported by `xcrun simctl list devices --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IosSimulator {
@@ -57,6 +164,7 @@ impl IosSimulator {
 pub enum PrivacyAction {
     Grant,
     Revoke,
+    Reset,
 }
 
 impl PrivacyAction {
@@ -65,6 +173,67 @@ impl PrivacyAction {
         match self {
             Self::Grant => "grant",
             Self::Revoke => "revoke",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// Dynamic Type content size category for `xcrun simctl ui <udid> content_size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SimContentSize {
+    ExtraSmall,
+    Small,
+    Medium,
+    Large,
+    ExtraLarge,
+    ExtraExtraLarge,
+    ExtraExtraExtraLarge,
+    AccessibilityMedium,
+    AccessibilityLarge,
+    AccessibilityExtraLarge,
+    AccessibilityExtraExtraLarge,
+    AccessibilityExtraExtraExtraLarge,
+    Increment,
+    Decrement,
+}
+
+impl SimContentSize {
+    #[must_use]
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            Self::ExtraSmall => "extra-small",
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+            Self::ExtraLarge => "extra-large",
+            Self::ExtraExtraLarge => "extra-extra-large",
+            Self::ExtraExtraExtraLarge => "extra-extra-extra-large",
+            Self::AccessibilityMedium => "accessibility-medium",
+            Self::AccessibilityLarge => "accessibility-large",
+            Self::AccessibilityExtraLarge => "accessibility-extra-large",
+            Self::AccessibilityExtraExtraLarge => "accessibility-extra-extra-large",
+            Self::AccessibilityExtraExtraExtraLarge => "accessibility-extra-extra-extra-large",
+            Self::Increment => "increment",
+            Self::Decrement => "decrement",
+        }
+    }
+}
+
+/// Video codec option for `xcrun simctl io <udid> recordVideo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SimVideoCodec {
+    H264,
+    Hevc,
+}
+
+impl SimVideoCodec {
+    #[must_use]
+    pub const fn as_arg(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
         }
     }
 }
@@ -143,6 +312,175 @@ pub async fn list_simulators() -> Result<Vec<IosSimulator>, IosError> {
 pub async fn boot(udid: &str) -> Result<(), IosError> {
     let _ = run_simctl(&["boot", udid], 30).await?;
     Ok(())
+}
+
+/// Builds `simctl` arguments for `xcrun simctl bootstatus <udid> -b`.
+///
+/// CoreSimulator reports `.booted` while guest services are still starting; `bootstatus -b`
+/// blocks until the simulator is genuinely usable (and triggers boot if not yet booted).
+#[must_use]
+pub fn bootstatus_args(udid: &str) -> Vec<String> {
+    vec!["bootstatus".to_string(), udid.to_string(), "-b".to_string()]
+}
+
+/// Waits until simulator `udid` has completed boot and core services are ready via
+/// `xcrun simctl bootstatus <udid> -b`.
+pub async fn wait_until_booted(udid: &str, timeout_secs: u64) -> Result<(), IosError> {
+    let args = bootstatus_args(udid);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _ = run_simctl(&refs, timeout_secs.max(5)).await?;
+    Ok(())
+}
+
+/// Launches or focuses the installed macOS Simulator GUI (`DeviceHub.app` on Xcode 27+, falling
+/// back to `Simulator.app`).
+pub async fn open_simulator_gui(udid: Option<&str>) -> Result<SimulatorGuiApp, IosError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = udid;
+        Err(IosError::SimctlUnavailable(
+            "Simulator/DeviceHub GUI launch is only available on macOS hosts".to_string(),
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let udid_owned = udid.map(ToString::to_string);
+        tokio::task::spawn_blocking(move || {
+            let dev_dir_out = run_cmd("xcode-select", &["-p"], None, 5).ok();
+            let detected = dev_dir_out
+                .filter(|o| o.success())
+                .and_then(|o| {
+                    detect_simulator_gui_app_in_developer_dir(Path::new(o.stdout.trim()))
+                });
+            let candidates: Vec<SimulatorGuiApp> = match detected {
+                Some(app) => vec![app],
+                None => vec![SimulatorGuiApp::DeviceHub, SimulatorGuiApp::Simulator],
+            };
+            let mut last_err = String::new();
+            for app in candidates {
+                let open_args = app.open_args(udid_owned.as_deref());
+                let refs: Vec<&str> = open_args.iter().map(String::as_str).collect();
+                match run_cmd("open", &refs, None, 10) {
+                    Ok(out) if out.success() => return Ok(app),
+                    Ok(out) => last_err = out.stderr.trim().to_string(),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(IosError::SimctlUnavailable(format!(
+                "failed to launch DeviceHub.app or Simulator.app: {last_err}"
+            )))
+        })
+        .await
+        .map_err(|e| IosError::Protocol(format!("open simulator GUI task failed: {e}")))?
+    }
+}
+
+/// Builds `simctl` arguments for `xcrun simctl listapps <udid>`.
+#[must_use]
+pub fn listapps_args(udid: &str) -> Vec<String> {
+    vec!["listapps".to_string(), udid.to_string()]
+}
+
+/// Lists installed applications on simulator `udid` via `xcrun simctl listapps <udid>`.
+pub async fn listapps(udid: &str) -> Result<String, IosError> {
+    let args = listapps_args(udid);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_simctl(&refs, 15).await
+}
+
+/// Builds `simctl` arguments for `xcrun simctl privacy <udid> reset <service> [bundle_id]`.
+#[must_use]
+pub fn privacy_reset_args(udid: &str, service: &str, bundle_id: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "privacy".to_string(),
+        udid.to_string(),
+        PrivacyAction::Reset.as_arg().to_string(),
+        service.to_string(),
+    ];
+    if let Some(bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(bid.to_string());
+    }
+    args
+}
+
+/// Resets a TCC privacy permission (`all`, `photos`, `camera`, `location`, etc.) on simulator `udid`.
+pub async fn privacy_reset(
+    udid: &str,
+    service: &str,
+    bundle_id: Option<&str>,
+) -> Result<(), IosError> {
+    let args = privacy_reset_args(udid, service, bundle_id);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _ = run_simctl(&refs, 15).await?;
+    Ok(())
+}
+
+/// Builds `simctl` arguments for `xcrun simctl ui <udid> content_size <size>`.
+#[must_use]
+pub fn ui_content_size_args(udid: &str, size: SimContentSize) -> Vec<String> {
+    vec![
+        "ui".to_string(),
+        udid.to_string(),
+        "content_size".to_string(),
+        size.as_arg().to_string(),
+    ]
+}
+
+/// Sets the Dynamic Type content size category on simulator `udid`.
+pub async fn ui_content_size(udid: &str, size: SimContentSize) -> Result<(), IosError> {
+    let args = ui_content_size_args(udid, size);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _ = run_simctl(&refs, 10).await?;
+    Ok(())
+}
+
+/// Builds `simctl` arguments for `xcrun simctl io <udid> recordVideo [--codec=...] [--force] <path>`.
+#[must_use]
+pub fn record_video_args(
+    udid: &str,
+    output_path: &Path,
+    codec: Option<SimVideoCodec>,
+    force: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "io".to_string(),
+        udid.to_string(),
+        "recordVideo".to_string(),
+    ];
+    if let Some(c) = codec {
+        args.push(format!("--codec={}", c.as_arg()));
+    }
+    if force {
+        args.push("--force".to_string());
+    }
+    args.push(output_path.to_string_lossy().into_owned());
+    args
+}
+
+/// Builds `simctl` arguments for `xcrun simctl spawn <udid> log stream --style ndjson ...`.
+#[must_use]
+pub fn log_stream_ndjson_args(
+    udid: &str,
+    predicate: Option<&str>,
+    level: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "spawn".to_string(),
+        udid.to_string(),
+        "log".to_string(),
+        "stream".to_string(),
+        "--style".to_string(),
+        "ndjson".to_string(),
+    ];
+    if let Some(lvl) = level.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--level".to_string());
+        args.push(lvl.to_string());
+    }
+    if let Some(pred) = predicate.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--predicate".to_string());
+        args.push(pred.to_string());
+    }
+    args
 }
 
 /// Shuts down the simulator identified by `udid`.
@@ -431,5 +769,129 @@ mod tests {
         assert!(sims.is_empty());
         #[cfg(target_os = "macos")]
         let _ = sims;
+    }
+
+    #[test]
+    fn builds_bootstatus_listapps_privacy_content_size_video_and_log_args() {
+        let udid = "11111111-2222-3333-4444-555555555555";
+
+        assert_eq!(bootstatus_args(udid), vec!["bootstatus", udid, "-b"]);
+        assert_eq!(listapps_args(udid), vec!["listapps", udid]);
+
+        assert_eq!(
+            privacy_reset_args(udid, "photos", Some("com.example.app")),
+            vec!["privacy", udid, "reset", "photos", "com.example.app"]
+        );
+        assert_eq!(
+            privacy_reset_args(udid, "all", None),
+            vec!["privacy", udid, "reset", "all"]
+        );
+        assert_eq!(PrivacyAction::Reset.as_arg(), "reset");
+
+        assert_eq!(
+            ui_content_size_args(udid, SimContentSize::AccessibilityExtraLarge),
+            vec!["ui", udid, "content_size", "accessibility-extra-large"]
+        );
+        assert_eq!(
+            ui_content_size_args(udid, SimContentSize::Large),
+            vec!["ui", udid, "content_size", "large"]
+        );
+
+        assert_eq!(
+            record_video_args(udid, Path::new("/tmp/demo.mp4"), Some(SimVideoCodec::H264), true),
+            vec![
+                "io",
+                udid,
+                "recordVideo",
+                "--codec=h264",
+                "--force",
+                "/tmp/demo.mp4"
+            ]
+        );
+        assert_eq!(
+            record_video_args(udid, Path::new("/tmp/demo.mov"), None, false),
+            vec!["io", udid, "recordVideo", "/tmp/demo.mov"]
+        );
+
+        assert_eq!(
+            log_stream_ndjson_args(
+                udid,
+                Some("subsystem == 'com.example.app'"),
+                Some("debug")
+            ),
+            vec![
+                "spawn",
+                udid,
+                "log",
+                "stream",
+                "--style",
+                "ndjson",
+                "--level",
+                "debug",
+                "--predicate",
+                "subsystem == 'com.example.app'"
+            ]
+        );
+        assert_eq!(
+            log_stream_ndjson_args(udid, None, None),
+            vec!["spawn", udid, "log", "stream", "--style", "ndjson"]
+        );
+    }
+
+    #[test]
+    fn supports_devicehub_and_simulator_gui_detection_and_coresimulator_dtuhid_gate() {
+        assert_eq!(
+            SimulatorGuiApp::from_bundle_id("com.apple.dt.Devices"),
+            Some(SimulatorGuiApp::DeviceHub)
+        );
+        assert_eq!(
+            SimulatorGuiApp::from_bundle_id("com.apple.iphonesimulator"),
+            Some(SimulatorGuiApp::Simulator)
+        );
+        assert!(is_simulator_gui_bundle_id("com.apple.dt.Devices"));
+        assert!(is_simulator_gui_bundle_id("com.apple.iphonesimulator"));
+        assert!(!is_simulator_gui_bundle_id("com.apple.Safari"));
+
+        assert_eq!(
+            SimulatorGuiApp::DeviceHub.open_args(Some("SIM-UDID")),
+            vec![
+                "-b",
+                "com.apple.dt.Devices",
+                "--args",
+                "-CurrentDeviceUDID",
+                "SIM-UDID"
+            ]
+        );
+        assert_eq!(
+            SimulatorGuiApp::Simulator.open_args(None),
+            vec!["-b", "com.apple.iphonesimulator"]
+        );
+
+        // Verify preference order: DeviceHub.app wins over legacy Simulator.app when both exist.
+        let uniq = format!(
+            "papz-simctl-gui-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dev_dir = std::env::temp_dir().join(uniq);
+        let apps_dir = dev_dir.join("Applications");
+        std::fs::create_dir_all(apps_dir.join("Simulator.app")).unwrap();
+        assert_eq!(
+            detect_simulator_gui_app_in_developer_dir(&dev_dir),
+            Some(SimulatorGuiApp::Simulator)
+        );
+        std::fs::create_dir_all(apps_dir.join("DeviceHub.app")).unwrap();
+        assert_eq!(
+            detect_simulator_gui_app_in_developer_dir(&dev_dir),
+            Some(SimulatorGuiApp::DeviceHub)
+        );
+        let _ = std::fs::remove_dir_all(&dev_dir);
+
+        assert!(!coresimulator_requires_dtuhid("1010.15"));
+        assert!(!coresimulator_requires_dtuhid("1155.3"));
+        assert!(coresimulator_requires_dtuhid("1155.4"));
+        assert!(coresimulator_requires_dtuhid("1200.0"));
     }
 }
