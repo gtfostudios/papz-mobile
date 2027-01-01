@@ -1,5 +1,5 @@
 //! 3-tier LAN and mobile port discovery for `papz-mobile`:
-//! - Tier 1: Pure-Rust RFC 6762 mDNS (`_papz-mobile._tcp`, `_adb-tls-connect._tcp`, `_adb-tls-pairing._tcp`)
+//! - Tier 1: Pure-Rust RFC 6762 mDNS (`_papz-mobile._tcp`, `_papz-farm._tcp`, `_adb-tls-connect._tcp`, `_adb-tls-pairing._tcp`)
 //! - Tier 2: Fixed-port `8466` (Companion App) + `5555` (TCP ADB) parallel `/24` sweep + optional `stickybeak --json`
 //! - Tier 3: Opt-in paced single-host Wireless ADB ephemeral port finder (`30000..=49151`, CIDR-guarded)
 
@@ -27,6 +27,7 @@ pub const ADB_WIRELESS_PORT_MAX: u16 = 49_151;
 #[serde(rename_all = "snake_case")]
 pub enum DiscoverySource {
     MdnsCompanion,
+    MdnsFarm,
     MdnsAdbConnect,
     MdnsAdbPair,
     CompanionPort,
@@ -40,6 +41,7 @@ impl DiscoverySource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MdnsCompanion => "mdns_companion",
+            Self::MdnsFarm => "mdns_farm",
             Self::MdnsAdbConnect => "mdns_adb_connect",
             Self::MdnsAdbPair => "mdns_adb_pair",
             Self::CompanionPort => "companion_8466",
@@ -64,6 +66,12 @@ pub struct DiscoveredEndpoint {
     pub adb_pair_port: Option<u16>,
     #[serde(default)]
     pub pairing_open: bool,
+    /// Optional 16-hex SHA-256 leaf cert pin prefix advertised by `_papz-farm._tcp.local` TXT records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub farm_pin_prefix: Option<String>,
+    /// Optional host label advertised by `_papz-farm._tcp.local` TXT records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +170,8 @@ pub async fn discover_devices(
                     adb_connect_port: Some(port),
                     adb_pair_port: None,
                     pairing_open: false,
+                    farm_pin_prefix: None,
+                    host_name: None,
                 });
         }
     }
@@ -357,6 +367,8 @@ async fn sweep_fixed_ports(ips: &[Ipv4Addr], companion_port: u16) -> Vec<Discove
                             adb_connect_port: None,
                             adb_pair_port: None,
                             pairing_open: false,
+                            farm_pin_prefix: None,
+                            host_name: None,
                         });
                     }
                 } else {
@@ -370,6 +382,8 @@ async fn sweep_fixed_ports(ips: &[Ipv4Addr], companion_port: u16) -> Vec<Discove
                         adb_connect_port: Some(port),
                         adb_pair_port: None,
                         pairing_open: false,
+                        farm_pin_prefix: None,
+                        host_name: None,
                     });
                 }
             }));
@@ -406,6 +420,8 @@ async fn probe_companion_hello(ip: Ipv4Addr, port: u16) -> Option<DiscoveredEndp
         adb_connect_port: None,
         adb_pair_port: None,
         pairing_open: hello.pairing_open,
+        farm_pin_prefix: None,
+        host_name: None,
     })
 }
 
@@ -447,7 +463,7 @@ pub fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
-/// Pure-Rust RFC 6762 mDNS PTR probe for Companion App & Android Wireless ADB services.
+/// Pure-Rust RFC 6762 mDNS PTR probe for Companion App, LAN Farm hosts, & Android Wireless ADB services.
 async fn probe_mdns_services(listen_window: Duration) -> Vec<DiscoveredEndpoint> {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return Vec::new();
@@ -455,6 +471,7 @@ async fn probe_mdns_services(listen_window: Duration) -> Vec<DiscoveredEndpoint>
     let mcast = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353));
     let services = [
         ("_papz-mobile._tcp.local", DiscoverySource::MdnsCompanion),
+        (crate::farm::FARM_MDNS_SERVICE, DiscoverySource::MdnsFarm),
         ("_adb-tls-connect._tcp.local", DiscoverySource::MdnsAdbConnect),
         ("_adb-tls-pairing._tcp.local", DiscoverySource::MdnsAdbPair),
     ];
@@ -497,8 +514,8 @@ fn build_mdns_ptr_query(service_name: &str) -> Vec<u8> {
     pkt
 }
 
-/// Minimal safe RFC 1035/6762 answer/additional SRV+A parser for mDNS service discovery.
-fn parse_mdns_response(pkt: &[u8], fallback_ip: Ipv4Addr) -> Vec<DiscoveredEndpoint> {
+/// Minimal safe RFC 1035/6762 answer/additional SRV+TXT+A parser for mDNS service discovery.
+pub(crate) fn parse_mdns_response(pkt: &[u8], fallback_ip: Ipv4Addr) -> Vec<DiscoveredEndpoint> {
     if pkt.len() < 12 {
         return Vec::new();
     }
@@ -520,6 +537,7 @@ fn parse_mdns_response(pkt: &[u8], fallback_ip: Ipv4Addr) -> Vec<DiscoveredEndpo
 
     let mut srv_records: Vec<(String, u16, String)> = Vec::new();
     let mut a_records: BTreeMap<String, Ipv4Addr> = BTreeMap::new();
+    let mut txt_records: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     for _ in 0..(an + ns + ar) {
         let Some((name, next)) = read_dns_name(pkt, pos, 0) else {
@@ -546,6 +564,16 @@ fn parse_mdns_response(pkt: &[u8], fallback_ip: Ipv4Addr) -> Vec<DiscoveredEndpo
                 );
                 a_records.insert(name.to_ascii_lowercase(), ip);
             }
+            16 => {
+                // TXT record: sequence of length-prefixed character strings (RFC 1035 §3.3.14).
+                let kv = parse_dns_txt_rdata(&pkt[rdata_start..rdata_end]);
+                if !kv.is_empty() {
+                    txt_records
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .extend(kv);
+                }
+            }
             33 if rdlen >= 7 => {
                 // SRV record: priority(2) weight(2) port(2) target(name)
                 let port = u16::from_be_bytes([pkt[rdata_start + 4], pkt[rdata_start + 5]]);
@@ -563,6 +591,8 @@ fn parse_mdns_response(pkt: &[u8], fallback_ip: Ipv4Addr) -> Vec<DiscoveredEndpo
         let lower = svc_name.to_ascii_lowercase();
         let source = if lower.contains("_papz-mobile._tcp") {
             DiscoverySource::MdnsCompanion
+        } else if lower.contains("_papz-farm._tcp") {
+            DiscoverySource::MdnsFarm
         } else if lower.contains("_adb-tls-connect._tcp") {
             DiscoverySource::MdnsAdbConnect
         } else if lower.contains("_adb-tls-pairing._tcp") {
@@ -574,13 +604,28 @@ fn parse_mdns_response(pkt: &[u8], fallback_ip: Ipv4Addr) -> Vec<DiscoveredEndpo
             .get(&target.to_ascii_lowercase())
             .copied()
             .unwrap_or(fallback_ip);
-        let device_name = svc_name.split('.').next().unwrap_or(&target).to_string();
+        let txt = txt_records.get(&lower);
+        let txt_host = txt
+            .and_then(|m| m.get("host"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let txt_pin = txt
+            .and_then(|m| m.get("pin"))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let fallback_name = svc_name.split('.').next().unwrap_or(&target).to_string();
+        let device_name = txt_host.clone().unwrap_or(fallback_name);
+        let platform = if source == DiscoverySource::MdnsFarm {
+            "farm".to_string()
+        } else {
+            "android".to_string()
+        };
         out.push(DiscoveredEndpoint {
             ip: ip.to_string(),
             port,
             source,
             device_name,
-            platform: "android".to_string(),
+            platform,
             adb_connect_port: if source == DiscoverySource::MdnsAdbConnect {
                 Some(port)
             } else {
@@ -592,9 +637,42 @@ fn parse_mdns_response(pkt: &[u8], fallback_ip: Ipv4Addr) -> Vec<DiscoveredEndpo
                 None
             },
             pairing_open: false,
+            farm_pin_prefix: if source == DiscoverySource::MdnsFarm {
+                txt_pin
+            } else {
+                None
+            },
+            host_name: if source == DiscoverySource::MdnsFarm {
+                txt_host
+            } else {
+                None
+            },
         });
     }
     out
+}
+
+fn parse_dns_txt_rdata(rdata: &[u8]) -> BTreeMap<String, String> {
+    let mut kv = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos < rdata.len() {
+        let len = rdata[pos] as usize;
+        pos += 1;
+        let end = pos.saturating_add(len);
+        if end > rdata.len() {
+            break;
+        }
+        if let Ok(entry) = std::str::from_utf8(&rdata[pos..end]) {
+            if let Some((k, v)) = entry.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    kv.insert(key, v.trim().to_string());
+                }
+            }
+        }
+        pos = end;
+    }
+    kv
 }
 
 fn read_dns_name(pkt: &[u8], start: usize, depth: u8) -> Option<(String, usize)> {
@@ -665,5 +743,42 @@ mod tests {
         let pkt = build_mdns_ptr_query("_adb-tls-connect._tcp.local");
         assert_eq!(pkt[5], 1); // QDCOUNT=1
         assert!(pkt.ends_with(&[0x00, 0x00, 0x0c, 0x80, 0x01]));
+    }
+
+    #[test]
+    fn mdns_farm_response_roundtrip_parses_srv_txt_and_a_records() {
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ip = Ipv4Addr::new(10, 0, 0, 42);
+        let pkt = crate::farm::build_farm_mdns_response("mac-studio", ip, 8469, pin);
+        let endpoints = parse_mdns_response(&pkt, Ipv4Addr::LOCALHOST);
+        assert_eq!(endpoints.len(), 1);
+        let ep = &endpoints[0];
+        assert_eq!(ep.source, DiscoverySource::MdnsFarm);
+        assert_eq!(ep.source.as_str(), "mdns_farm");
+        assert_eq!(ep.ip, "10.0.0.42");
+        assert_eq!(ep.port, 8469);
+        assert_eq!(ep.host_name.as_deref(), Some("mac-studio"));
+        assert_eq!(ep.device_name, "mac-studio");
+        assert_eq!(ep.farm_pin_prefix.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(ep.platform, "farm");
+    }
+
+    #[test]
+    fn discovered_endpoint_json_remains_backwards_compatible() {
+        let legacy_json = r#"{
+            "ip": "10.0.0.5",
+            "port": 8466,
+            "source": "mdns_companion",
+            "device_name": "Pixel 9",
+            "platform": "android",
+            "pairing_open": false
+        }"#;
+        let parsed: DiscoveredEndpoint = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.source, DiscoverySource::MdnsCompanion);
+        assert_eq!(parsed.farm_pin_prefix, None);
+        assert_eq!(parsed.host_name, None);
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("farm_pin_prefix"));
+        assert!(!serialized.contains("host_name"));
     }
 }

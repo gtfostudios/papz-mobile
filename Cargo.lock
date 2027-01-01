@@ -1619,6 +1619,7 @@ name = "papz-mobile-proto"
 version = "0.1.8"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "papz-mobile-core",
  "rustls",

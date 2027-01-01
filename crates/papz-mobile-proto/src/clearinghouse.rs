@@ -394,7 +394,7 @@ fn build_self_signed_p256_cert_der(spki_der: &[u8], key_der: &[u8]) -> Result<Ve
     Ok(der_sequence(&[&tbs_der, &sig_alg, &sig_bits]))
 }
 
-fn build_broker_tls_server_config(
+pub(crate) fn build_broker_tls_server_config(
     cert_der: &[u8],
     key_der: &[u8],
 ) -> Result<Arc<rustls::ServerConfig>, BrokerError> {
@@ -457,7 +457,7 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
     }
 }
 
-fn build_pinned_tls_connector(pin_sha256: &str) -> Result<TlsConnector, BrokerError> {
+pub(crate) fn build_pinned_tls_connector(pin_sha256: &str) -> Result<TlsConnector, BrokerError> {
     let normalized = normalize_sha256_pin(pin_sha256)?;
     let provider = Arc::new(aws_lc_rs::default_provider());
     let verifier = Arc::new(PinnedFingerprintVerifier {
@@ -473,7 +473,7 @@ fn build_pinned_tls_connector(pin_sha256: &str) -> Result<TlsConnector, BrokerEr
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
-fn normalize_sha256_pin(raw: &str) -> Result<String, BrokerError> {
+pub(crate) fn normalize_sha256_pin(raw: &str) -> Result<String, BrokerError> {
     let trimmed = raw
         .trim()
         .strip_prefix("sha256:")

@@ -1,11 +1,13 @@
 //! `papz-mobile-proto`: 3-tier LAN/port discovery (mDNS + fixed-port/stickybeak + paced single-host
 //! Wireless ADB port probe), mutual-auth companion pairing protocol (`pair-host` + reverse WS),
-//! and Clearing House broker transport (local Unix socket + opt-in pinned LAN TLS).
+//! Clearing House broker transport (local Unix socket + opt-in pinned LAN TLS), and LAN Device
+//! Farm pinned-TLS RPC transport (`farm`).
 #![forbid(unsafe_code)]
 
 pub mod clearinghouse;
 pub mod companion;
 pub mod discover;
+pub mod farm;
 pub mod pairing;
 pub mod serve_apk;
 
@@ -28,6 +30,15 @@ pub use companion::{
 pub use discover::{
     discover_devices, probe_single_host_adb_ports, DiscoverOptions, DiscoverReport,
     DiscoveredEndpoint, DiscoverySource, COMPANION_DEFAULT_PORT,
+};
+pub use farm::{
+    build_farm_mdns_response, parse_farm_endpoint, read_farm_frame, run_farm_server,
+    start_farm_server, write_farm_frame, FarmAuthRequest, FarmAuthResponse, FarmBackend,
+    FarmEndpoint, FarmError, FarmFuture, FarmLeaseGrant, FarmLeaseManager, FarmLeaseRecord,
+    FarmPong, FarmRequest, FarmResponse, FarmServerHandle, FarmServerOptions, RemoteDevice,
+    RemoteDeviceEntry, RemoteFarmClient, DEFAULT_FARM_CONNECT_TIMEOUT_MS,
+    DEFAULT_FARM_LEASE_TTL_SECS, DEFAULT_FARM_RPC_TIMEOUT_MS, FARM_DEFAULT_PORT,
+    FARM_MDNS_SERVICE, FARM_PROTOCOL_VERSION, MAX_FARM_FRAME_BYTES,
 };
 pub use pairing::{
     default_paired_store_path, generate_six_digit_code, run_pair_host_server, PairHostOptions,
