@@ -1568,6 +1568,12 @@ pub async fn ensure_local_broker_running(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Detach into its own process group so the broker daemon survives parent subshell exit.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.spawn()
         .map_err(|e| BrokerError::Spawn(format!("failed to spawn {}: {e}", exe_path.display())))?;
 

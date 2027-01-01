@@ -1514,8 +1514,18 @@ enum FleetAction {
     },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        // Match Linux's 8 MiB main-thread stack so JoinSet parallel-tab MCP/suite workers never
+        // overflow the default 2 MiB Tokio worker stack in unoptimized debug builds.
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .expect("failed to build Tokio runtime");
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
     let cli = Cli::parse();
     let env_ai = std::env::var("GTFO_OUTPUT")
         .map(|v| v.eq_ignore_ascii_case("ai"))
