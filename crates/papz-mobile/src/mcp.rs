@@ -18,10 +18,11 @@ use papz_mobile_adb::{AdbClient, AudioUsage};
 use papz_mobile_core::clearinghouse::validate_tab_name;
 use papz_mobile_core::{
     classify_operation, default_broker_socket_path, default_fleet_lock_dir,
-    default_lease_store_path, format_broker_status_ai, format_lease_ai, list_active_locks,
-    parse_duration_secs, reap_stale_locks, CidrSet, ClaimOutcome, ClaimRequest,
-    ClearingHouseConfig, CropRegion, DeviceState, LeaseScope, QueuePriority, SessionLeaseStore,
-    SlotMode, SwipeDirection, VirtualDisplaySpec, DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
+    default_lease_store_path, default_local_approver_key_path, format_broker_status_ai,
+    format_lease_ai, list_active_locks, now_unix_secs, parse_duration_secs, reap_stale_locks,
+    AdminCommandClaims, CidrSet, ClaimOutcome, ClaimRequest, ClearingHouseConfig, CropRegion,
+    DeviceState, LeaseScope, LocalApproverKey, QueuePriority, SessionLeaseStore, SlotMode,
+    SwipeDirection, VirtualDisplaySpec, DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_ios::{
@@ -35,8 +36,9 @@ use papz_mobile_ios::{
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, ensure_local_broker_running,
     fetch_companion_status, parse_broker_endpoint, request_and_wait_lease, request_companion_lease,
-    BrokerEndpoint, ClearingHouseClient, ClearingHouseLeaseGuard, DiscoverOptions,
-    LeaseRequestParams, PairedDeviceRecord, PairedDeviceStore, COMPANION_DEFAULT_PORT,
+    send_signed_admin_command, BrokerEndpoint, ClearingHouseClient, ClearingHouseLeaseGuard,
+    DiscoverOptions, LeaseRequestParams, PairedDeviceRecord, PairedDeviceStore,
+    COMPANION_DEFAULT_PORT,
 };
 use papz_mobile_ui::{format_snapshot, CompactDelta, UiSelector};
 use serde::{Deserialize, Serialize};
@@ -865,12 +867,23 @@ fn core_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_companion",
-            "Interact with paired Companion App devices: status, redacted paired_devices ledger, or request_lease.",
+            "Interact with paired Companion App devices and cryptographic Session Leases: status, paired_devices, request_lease, leases, revoke_lease, clear_leases, or remote_admin.",
             json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "paired_devices", "request_lease"] },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status",
+                            "paired_devices",
+                            "request_lease",
+                            "leases",
+                            "revoke_lease",
+                            "clear_leases",
+                            "remote_admin"
+                        ]
+                    },
                     "device": { "type": "string", "description": "Optional device_id, name, or IP filter" },
                     "connect": { "type": "boolean", "default": false, "description": "Auto-connect discovered Wireless ADB port (action=status)" },
                     "scope": { "type": "string", "enum": ["read_only", "control", "install", "admin"], "default": "control" },
@@ -878,7 +891,11 @@ fn core_tool_defs() -> Vec<Value> {
                     "packages": { "type": "array", "items": { "type": "string" }, "description": "Optional allowed package patterns for lease" },
                     "reason": { "type": "string", "default": "AI development & QA session" },
                     "wait": { "type": "boolean", "default": false },
-                    "timeout_s": { "type": "integer", "default": 120 }
+                    "timeout_s": { "type": "integer", "default": 120 },
+                    "lease_id": { "type": "string", "description": "Session lease ID to revoke (action=revoke_lease)" },
+                    "include_expired": { "type": "boolean", "default": false, "description": "Include expired leases when listing (action=leases)" },
+                    "admin_action": { "type": "string", "description": "Signed remote admin action (e.g. pause, resume, require_lease, add_cidr, remove_cidr, revoke_host) for action=remote_admin" },
+                    "arg": { "type": "string", "description": "Optional argument for action=remote_admin" }
                 }
             }),
         ),
@@ -1750,7 +1767,7 @@ fn classify_mcp_tool_slot(tool_name: &str, args: &Value) -> Option<SlotMode> {
         "mobile_companion" => {
             if matches!(
                 args.get("action").and_then(Value::as_str),
-                Some("paired_devices")
+                Some("paired_devices" | "leases" | "revoke_lease" | "clear_leases")
             ) {
                 return None;
             }
@@ -4336,8 +4353,96 @@ async fn dispatch_companion(
             };
             Ok(vec![text_block(serde_json::to_string_pretty(&res)?)])
         }
+        "leases" => {
+            let include_expired = args
+                .get("include_expired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let lease_store = SessionLeaseStore::open(default_lease_store_path());
+            let now = now_unix_secs();
+            let leases: Vec<_> = lease_store
+                .list()?
+                .into_iter()
+                .filter(|l| include_expired || l.claims.expires_at > now)
+                .map(|l| {
+                    json!({
+                        "lease_id": l.claims.lease_id,
+                        "device_id": l.claims.target_device_id,
+                        "scope": l.claims.scope.as_wire(),
+                        "auth_level": l.claims.auth_level.as_wire(),
+                        "remaining_secs": l.claims.remaining_secs(now),
+                        "expires_at": l.claims.expires_at,
+                        "approver_id": l.claims.approver_id,
+                        "allowed_packages": l.claims.allowed_packages,
+                    })
+                })
+                .collect();
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "store": lease_store.path(),
+                "count": leases.len(),
+                "leases": leases,
+            }))?)])
+        }
+        "revoke_lease" => {
+            let lease_id = args
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("action=revoke_lease requires non-empty 'lease_id'"))?;
+            let lease_store = SessionLeaseStore::open(default_lease_store_path());
+            let revoked = lease_store.revoke(lease_id)?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "revoked": revoked,
+                "lease_id": lease_id,
+            }))?)])
+        }
+        "clear_leases" => {
+            let lease_store = SessionLeaseStore::open(default_lease_store_path());
+            lease_store.clear_all()?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "cleared": true,
+                "store": lease_store.path(),
+            }))?)])
+        }
+        "remote_admin" => {
+            let admin_action = args
+                .get("admin_action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("action=remote_admin requires non-empty 'admin_action'"))?;
+            let key_path = default_local_approver_key_path();
+            if !key_path.exists() {
+                bail!("no workstation approver key found; run `papz-mobile pair-approver <code> --host <ip>` first");
+            }
+            let key = LocalApproverKey::load_or_create(&key_path, "workstation-approver")?;
+            let device_filter = args.get("device").and_then(Value::as_str);
+            let record = select_paired_companion(&store, device_filter)?;
+            let allowed = {
+                let sess = session.lock().await;
+                CidrSet::from_entries(&sess.config.network.allowed_wireless_cidrs)
+                    .map_err(|e| anyhow!("invalid allowed_wireless_cidrs: {e}"))?
+            };
+            let now = now_unix_secs();
+            let signed = key.sign_admin(AdminCommandClaims {
+                approver_id: key.approver_id.clone(),
+                target_device_id: record.device_id.clone(),
+                action: admin_action.to_string(),
+                arg: args
+                    .get("arg")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                issued_at: now,
+                expires_at: now + 60,
+                nonce: String::new(),
+            })?;
+            let res = send_signed_admin_command(&record, &signed, &allowed).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&res)?)])
+        }
         other => Err(anyhow!(
-            "unknown mobile_companion action '{other}' (expected status, paired_devices, or request_lease)"
+            "unknown mobile_companion action '{other}' (expected status, paired_devices, request_lease, leases, revoke_lease, clear_leases, or remote_admin)"
         )),
     }
 }
@@ -7559,5 +7664,37 @@ mod tests {
                 .unwrap()
                 .contains("idevice-host"));
         }
+    }
+
+    #[tokio::test]
+    async fn companion_mcp_lease_actions_bypass_broker_and_list_cleanly() {
+        assert_eq!(
+            classify_mcp_tool_slot("mobile_companion", &json!({ "action": "leases" })),
+            None
+        );
+        assert_eq!(
+            classify_mcp_tool_slot(
+                "mobile_companion",
+                &json!({ "action": "revoke_lease", "lease_id": "missing" })
+            ),
+            None
+        );
+
+        let sess = Arc::new(Mutex::new(
+            MobileSession::new(papz_mobile_core::MobileConfig::default(), None).unwrap(),
+        ));
+        let list_reply = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":801,"method":"tools/call","params":{"name":"mobile_companion","arguments":{"action":"leases"}}}"#,
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("leases reply");
+        let list_res = list_reply.result.expect("leases result");
+        assert_eq!(list_res["isError"], false);
+        let parsed: Value =
+            serde_json::from_str(list_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed["leases"].is_array());
     }
 }

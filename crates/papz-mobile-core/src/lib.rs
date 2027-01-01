@@ -8,6 +8,7 @@ pub mod clearinghouse;
 pub mod config;
 pub mod driver;
 pub mod fleet;
+pub mod history;
 pub mod inventory;
 pub mod lease;
 pub mod net;
@@ -32,6 +33,11 @@ pub use config::{
     default_farm_token_path, AdbConfig, CaptureConfig, ClearingHouseConfig, ConfigError,
     FarmConfig, InventoryConfig, IosConfig, LoadedConfig, McpConfig, MobileConfig, NetworkConfig,
     PolicyConfig,
+};
+pub use history::{
+    default_baselines_dir, default_data_dir, default_history_path, generate_run_id,
+    normalize_baseline_name, BaselineMetadata, BaselineStore, HistoryError, RunHistoryEntry,
+    RunHistoryStore,
 };
 pub use inventory::{default_inventory_path, slugify, DeviceInventory, InventoryDevice};
 pub use driver::{

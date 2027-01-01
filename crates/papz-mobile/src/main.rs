@@ -21,10 +21,10 @@ use papz_mobile_core::{
     default_fleet_lock_dir, default_lease_store_path, default_local_approver_key_path,
     format_broker_status_ai, format_lease_ai, list_active_locks, now_unix_ms, now_unix_secs,
     parse_duration_secs, reap_stale_locks, redact_secrets, scrub_untrusted_text,
-    AdminCommandClaims, BrokerEndpointInfo, BrokerStatusSnapshot, CidrSet, ClaimRequest,
-    CropRegion, DeviceState, LeaseScope, LocalApproverKey, MobileConfig, Platform, QueuePriority,
-    SchedulerConfig, SessionLeaseStore, SlotMode, SwipeDirection, VideoStreamConfig,
-    DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
+    AdminCommandClaims, BaselineStore, BrokerEndpointInfo, BrokerStatusSnapshot, CidrSet,
+    ClaimRequest, CropRegion, DeviceState, LeaseScope, LocalApproverKey, MobileConfig, Platform,
+    QueuePriority, RunHistoryEntry, RunHistoryStore, SchedulerConfig, SessionLeaseStore, SlotMode,
+    SwipeDirection, VideoStreamConfig, DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_ios::{
@@ -938,6 +938,16 @@ enum Commands {
         #[command(subcommand)]
         action: FleetAction,
     },
+    /// Inspect or clear local append-only QA run history (`list`, `show`, `clear`)
+    History {
+        #[command(subcommand)]
+        action: HistoryAction,
+    },
+    /// Manage named visual-regression SSIM baselines (`save`, `list`, `diff`, `delete`)
+    Baseline {
+        #[command(subcommand)]
+        action: BaselineAction,
+    },
     /// Papz Clearing House multi-agent device broker (`start`, `daemon`, `status`, `queue`, `claim`, `heartbeat`, `release`, `stop`)
     Ch {
         #[command(subcommand)]
@@ -1670,6 +1680,65 @@ enum IosRunnerAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum HistoryAction {
+    /// List recent persisted QA test, qa-matrix, and baseline-diff runs (newest first)
+    List {
+        /// Maximum number of runs to return (0 = all)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Optional substring filter on device serial or alias
+        #[arg(long)]
+        device: Option<String>,
+        /// Optional filter on run kind (`test`, `qa-matrix`, `baseline-diff`)
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// Show full details for one persisted run by run_id (or prefix)
+    Show {
+        /// Run identifier (exact or prefix, e.g. `run-1700000000-a1b2c3`)
+        run_id: String,
+    },
+    /// Clear the local run-history JSONL log
+    Clear,
+}
+
+#[derive(Debug, Subcommand)]
+enum BaselineAction {
+    /// Capture the current settled screen and save it as a named visual baseline
+    Save {
+        /// Human-readable baseline name (normalized to `[a-z0-9_-]`)
+        name: String,
+    },
+    /// List all saved named visual baselines and their metadata
+    List,
+    /// Capture the current screen and compare it against a saved named baseline using 8x8 SSIM
+    Diff {
+        /// Saved baseline name to compare against
+        name: String,
+        /// Minimum acceptable mean SSIM threshold (default: 0.95)
+        #[arg(long, default_value_t = 0.95)]
+        min_ssim: f64,
+        /// Overwrite the saved baseline with the newly captured screen
+        #[arg(long)]
+        update: bool,
+        /// Optional output path for a thermal diff heatmap PNG
+        #[arg(long)]
+        heatmap: Option<PathBuf>,
+        /// Optional output path for a 3-panel side-by-side diff strip PNG
+        #[arg(long)]
+        diff_strip: Option<PathBuf>,
+        /// Optional output path for a self-contained visual diff HTML report
+        #[arg(long = "html")]
+        html_out: Option<PathBuf>,
+    },
+    /// Delete a saved named visual baseline and its metadata
+    Delete {
+        /// Baseline name to remove
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum FleetAction {
     /// List active cross-process RAII device fleet locks (optionally reaping stale locks first)
     Locks {
@@ -2049,6 +2118,10 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 | Commands::Vdisplay { .. }
                 | Commands::Ios { .. }
                 | Commands::Fleet { .. }
+                | Commands::History { .. }
+                | Commands::Baseline {
+                    action: BaselineAction::List | BaselineAction::Delete { .. }
+                }
                 | Commands::Voice {
                     action: VoiceAction::Providers
                 }
@@ -3802,6 +3875,27 @@ async fn run_cli_command(
                         }
                     }
                     print_suite_report(mode, "test", &report)?;
+                    let mut artifacts = Vec::new();
+                    if let Some(p) = &report.trace_path {
+                        artifacts.push(p.display().to_string());
+                    }
+                    if let Some(p) = &report.video_path {
+                        artifacts.push(p.display().to_string());
+                    }
+                    let _ = RunHistoryStore::default_store().append(&RunHistoryEntry {
+                        run_id: String::new(),
+                        timestamp_unix: now_unix_secs(),
+                        kind: "test".to_string(),
+                        name: Some(report.name.clone()),
+                        device: sess.active_serial().map(ToString::to_string),
+                        platform: None,
+                        passed: report.passed,
+                        failed: report.failed,
+                        ok: report.ok,
+                        duration_ms: report.elapsed_ms,
+                        mean_ssim: None,
+                        artifacts,
+                    });
                     if !report.ok {
                         bail!(
                             "test suite {:?} failed ({}/{} steps failed)",
@@ -4785,6 +4879,7 @@ async fn run_cli_command(
                     .collect::<Result<Vec<_>>>()?,
                 _ => Vec::new(),
             };
+            let qa_started = std::time::Instant::now();
             let report = sess
                 .qa_matrix(
                     None,
@@ -4796,6 +4891,30 @@ async fn run_cli_command(
                     &vd_specs,
                 )
                 .await?;
+            let qa_elapsed_ms = qa_started.elapsed().as_millis() as u64;
+            let qa_failed = report.entries.iter().filter(|e| e.errors > 0).count();
+            let qa_passed = report.entries.len().saturating_sub(qa_failed);
+            let mut qa_artifacts = Vec::new();
+            if let Some(p) = &report.contact_sheet_path {
+                qa_artifacts.push(p.display().to_string());
+            }
+            if let Some(p) = &report.html_report_path {
+                qa_artifacts.push(p.display().to_string());
+            }
+            let _ = RunHistoryStore::default_store().append(&RunHistoryEntry {
+                run_id: String::new(),
+                timestamp_unix: now_unix_secs(),
+                kind: "qa-matrix".to_string(),
+                name: Some(out_dir.display().to_string()),
+                device: sess.active_serial().map(ToString::to_string),
+                platform: None,
+                passed: qa_passed,
+                failed: qa_failed,
+                ok: qa_failed == 0,
+                duration_ms: qa_elapsed_ms,
+                mean_ssim: None,
+                artifacts: qa_artifacts,
+            });
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputMode::Ai => {
@@ -5612,6 +5731,12 @@ async fn run_cli_command(
         Commands::Fleet { action } => {
             run_fleet_command(sess, action, mode).await?;
         }
+        Commands::History { action } => {
+            run_history_command(action, mode)?;
+        }
+        Commands::Baseline { action } => {
+            run_baseline_command(sess, action, mode).await?;
+        }
         Commands::Mcp { .. }
         | Commands::DumpConfig
         | Commands::ServeApk { .. }
@@ -5653,6 +5778,10 @@ fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)
         | Commands::ReplayInfo { .. }
         | Commands::Fleet { .. }
         | Commands::Ios { .. }
+        | Commands::History { .. }
+        | Commands::Baseline {
+            action: BaselineAction::List | BaselineAction::Delete { .. },
+        }
         | Commands::Watch { .. }
         | Commands::Voice {
             action: VoiceAction::Providers,
@@ -5703,6 +5832,12 @@ fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)
         Commands::AssertAudit { .. } => Some(("audit", None)),
         Commands::Audit { package, .. } => Some(("audit", package.clone())),
         Commands::VisualRegression { .. } => Some(("diff", None)),
+        Commands::Baseline {
+            action: BaselineAction::Save { .. },
+        } => Some(("screenshot", None)),
+        Commands::Baseline {
+            action: BaselineAction::Diff { .. },
+        } => Some(("diff", None)),
         Commands::Batch { package, .. } => Some(("batch", package.clone())),
         Commands::Test {
             package,
@@ -8994,6 +9129,378 @@ fn run_ios_sign_check_cmd(
             }
             println!();
             print!("{}", report.guidance);
+        }
+    }
+    Ok(())
+}
+
+fn run_history_command(action: HistoryAction, mode: OutputMode) -> Result<()> {
+    let store = RunHistoryStore::default_store();
+    match action {
+        HistoryAction::List {
+            limit,
+            device,
+            kind,
+        } => {
+            let entries = store.list(limit, device.as_deref(), kind.as_deref())?;
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "store": store.path(),
+                        "count": entries.len(),
+                        "entries": entries,
+                    }))?
+                ),
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=history-list count={} store={}",
+                        entries.len(),
+                        sanitize_field(&store.path().display().to_string())
+                    );
+                    println!(
+                        "#history[{}/{}]\trun_id\tts\tkind\tname\tdevice\tok\tpassed\tfailed\tms\tssim",
+                        entries.len(),
+                        entries.len()
+                    );
+                    for e in &entries {
+                        let ssim = e
+                            .mean_ssim
+                            .map(|v| format!("{v:.5}"))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            sanitize_field(&e.run_id),
+                            e.timestamp_unix,
+                            sanitize_field(&e.kind),
+                            sanitize_field(e.name.as_deref().unwrap_or("-")),
+                            sanitize_field(e.device.as_deref().unwrap_or("-")),
+                            e.ok,
+                            e.passed,
+                            e.failed,
+                            e.duration_ms,
+                            ssim
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    if entries.is_empty() {
+                        println!("No recorded runs in {}.", store.path().display());
+                    } else {
+                        for e in &entries {
+                            let status = if e.ok { "PASS" } else { "FAIL" };
+                            let ssim = e
+                                .mean_ssim
+                                .map(|v| format!(" ssim={v:.5}"))
+                                .unwrap_or_default();
+                            println!(
+                                "  [{}] {}  kind={}  name={}  device={}  pass/fail={}/{}  {}ms{}",
+                                status,
+                                e.run_id,
+                                e.kind,
+                                e.name.as_deref().unwrap_or("-"),
+                                e.device.as_deref().unwrap_or("-"),
+                                e.passed,
+                                e.failed,
+                                e.duration_ms,
+                                ssim
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        HistoryAction::Show { run_id } => {
+            let entry = store
+                .get(&run_id)?
+                .ok_or_else(|| anyhow::anyhow!("run '{run_id}' not found in history"))?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&entry)?),
+                OutputMode::Ai => {
+                    let ssim = entry
+                        .mean_ssim
+                        .map(|v| format!("{v:.5}"))
+                        .unwrap_or_else(|| "-".to_string());
+                    println!(
+                        "@papz-mobile cmd=history-show run_id={} ts={} kind={} name={} device={} ok={} passed={} failed={} ms={} ssim={} artifacts={}",
+                        sanitize_field(&entry.run_id),
+                        entry.timestamp_unix,
+                        sanitize_field(&entry.kind),
+                        sanitize_field(entry.name.as_deref().unwrap_or("-")),
+                        sanitize_field(entry.device.as_deref().unwrap_or("-")),
+                        entry.ok,
+                        entry.passed,
+                        entry.failed,
+                        entry.duration_ms,
+                        ssim,
+                        entry.artifacts.len()
+                    );
+                    for a in &entry.artifacts {
+                        println!("  artifact={}", sanitize_field(a));
+                    }
+                }
+                OutputMode::Human => {
+                    println!("Run {} ({})", entry.run_id, entry.kind);
+                    println!("  ok:       {}", entry.ok);
+                    println!("  name:     {}", entry.name.as_deref().unwrap_or("-"));
+                    println!("  device:   {}", entry.device.as_deref().unwrap_or("-"));
+                    println!("  pass/fail:{}/{}", entry.passed, entry.failed);
+                    println!("  elapsed:  {}ms", entry.duration_ms);
+                    if let Some(s) = entry.mean_ssim {
+                        println!("  ssim:     {s:.5}");
+                    }
+                    if !entry.artifacts.is_empty() {
+                        println!("  artifacts:");
+                        for a in &entry.artifacts {
+                            println!("    - {a}");
+                        }
+                    }
+                }
+            }
+        }
+        HistoryAction::Clear => {
+            let removed = store.clear()?;
+            print_simple(
+                mode,
+                "history-clear",
+                &format!("cleared {removed} history entry(ies)"),
+                json!({ "cleared": true, "removed": removed, "store": store.path() }),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_baseline_command(
+    sess: &mut MobileSession,
+    action: BaselineAction,
+    mode: OutputMode,
+) -> Result<()> {
+    let store = BaselineStore::default_store();
+    match action {
+        BaselineAction::Save { name } => {
+            let png = sess.capture_raw_png(None, true).await?;
+            let (device, platform, package, screen) = match sess.probe_details(None).await {
+                Ok(d) => (
+                    Some(d.info.serial),
+                    Some(d.info.platform.to_string()),
+                    d.foreground_package,
+                    match (d.screen_width, d.screen_height) {
+                        (Some(w), Some(h)) => Some(format!("{w}x{h}")),
+                        _ => None,
+                    },
+                ),
+                Err(_) => (sess.active_serial().map(ToString::to_string), None, None, None),
+            };
+            let meta = store.save(&name, &png, device, platform, package, screen)?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&meta)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=baseline-save name={} bytes={} sha256={} device={} screen={} path={}",
+                    sanitize_field(&meta.name),
+                    meta.bytes,
+                    &meta.sha256[..12.min(meta.sha256.len())],
+                    sanitize_field(meta.device.as_deref().unwrap_or("-")),
+                    sanitize_field(meta.screen.as_deref().unwrap_or("-")),
+                    sanitize_field(
+                        &meta
+                            .image_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    )
+                ),
+                OutputMode::Human => println!(
+                    "Saved baseline '{}' ({} bytes, sha256={}) -> {}",
+                    meta.name,
+                    meta.bytes,
+                    &meta.sha256[..12.min(meta.sha256.len())],
+                    meta.image_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                ),
+            }
+        }
+        BaselineAction::List => {
+            let items = store.list()?;
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "dir": store.dir(),
+                        "count": items.len(),
+                        "baselines": items,
+                    }))?
+                ),
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=baseline-list count={} dir={}",
+                        items.len(),
+                        sanitize_field(&store.dir().display().to_string())
+                    );
+                    println!(
+                        "#baselines[{}/{}]\tname\tbytes\tdevice\tplatform\tscreen\tupdated\tsha256",
+                        items.len(),
+                        items.len()
+                    );
+                    for b in &items {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            sanitize_field(&b.name),
+                            b.bytes,
+                            sanitize_field(b.device.as_deref().unwrap_or("-")),
+                            sanitize_field(b.platform.as_deref().unwrap_or("-")),
+                            sanitize_field(b.screen.as_deref().unwrap_or("-")),
+                            b.updated_at_unix,
+                            &b.sha256[..12.min(b.sha256.len())]
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    if items.is_empty() {
+                        println!("No saved baselines in {}.", store.dir().display());
+                    } else {
+                        for b in &items {
+                            println!(
+                                "  {}  {}B  device={}  screen={}  sha256={}",
+                                b.name,
+                                b.bytes,
+                                b.device.as_deref().unwrap_or("-"),
+                                b.screen.as_deref().unwrap_or("-"),
+                                &b.sha256[..12.min(b.sha256.len())]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        BaselineAction::Diff {
+            name,
+            min_ssim,
+            update,
+            heatmap,
+            diff_strip,
+            html_out,
+        } => {
+            let started = std::time::Instant::now();
+            let baseline_path = store.image_path(&name)?;
+            if !update && !baseline_path.exists() {
+                bail!(
+                    "baseline '{name}' not found (save it first with `papz-mobile baseline save {name}` or pass --update)"
+                );
+            }
+            if let Some(parent) = baseline_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let outcome = sess
+                .visual_regression_ex(
+                    None,
+                    &baseline_path,
+                    update,
+                    None,
+                    heatmap.as_deref(),
+                    diff_strip.as_deref(),
+                    html_out.as_deref(),
+                )
+                .await?;
+            if outcome.baseline_updated {
+                if let Ok(png) = std::fs::read(&baseline_path) {
+                    let _ = store.save(
+                        &name,
+                        &png,
+                        sess.active_serial().map(ToString::to_string),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            let pass = outcome.baseline_updated || outcome.mean_ssim >= min_ssim;
+            let mut artifacts = Vec::new();
+            if let Some(p) = &outcome.heatmap_path {
+                artifacts.push(p.display().to_string());
+            }
+            if let Some(p) = &outcome.diff_strip_path {
+                artifacts.push(p.display().to_string());
+            }
+            if let Some(p) = &outcome.html_report_path {
+                artifacts.push(p.display().to_string());
+            }
+            let _ = RunHistoryStore::default_store().append(&RunHistoryEntry {
+                run_id: String::new(),
+                timestamp_unix: now_unix_secs(),
+                kind: "baseline-diff".to_string(),
+                name: Some(name.clone()),
+                device: sess.active_serial().map(ToString::to_string),
+                platform: None,
+                passed: usize::from(pass),
+                failed: usize::from(!pass),
+                ok: pass,
+                duration_ms: started.elapsed().as_millis() as u64,
+                mean_ssim: Some(outcome.mean_ssim),
+                artifacts,
+            });
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "name": name,
+                        "pass": pass,
+                        "baseline_updated": outcome.baseline_updated,
+                        "mean_ssim": outcome.mean_ssim,
+                        "min_block_ssim": outcome.min_block_ssim,
+                        "min_ssim": min_ssim,
+                        "changed_blocks": outcome.changed_blocks,
+                        "total_blocks": outcome.total_blocks,
+                        "heatmap_path": outcome.heatmap_path,
+                        "diff_strip_path": outcome.diff_strip_path,
+                        "html_report_path": outcome.html_report_path,
+                    }))?
+                ),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=baseline-diff name={} pass={} updated={} mean_ssim={:.5} min_ssim={:.5} changed={}/{} heatmap={}",
+                    sanitize_field(&name),
+                    pass,
+                    outcome.baseline_updated,
+                    outcome.mean_ssim,
+                    min_ssim,
+                    outcome.changed_blocks,
+                    outcome.total_blocks,
+                    outcome
+                        .heatmap_path
+                        .as_ref()
+                        .map(|p| sanitize_field(&p.display().to_string()))
+                        .unwrap_or_else(|| "-".to_string())
+                ),
+                OutputMode::Human => println!(
+                    "Baseline '{}' diff: pass={} updated={} mean_ssim={:.5} (min={:.5}) changed_blocks={}/{}",
+                    name,
+                    pass,
+                    outcome.baseline_updated,
+                    outcome.mean_ssim,
+                    min_ssim,
+                    outcome.changed_blocks,
+                    outcome.total_blocks
+                ),
+            }
+            if !pass {
+                bail!(
+                    "baseline '{}' visual regression failed: mean_ssim={:.5} < min_ssim={:.5}",
+                    name,
+                    outcome.mean_ssim,
+                    min_ssim
+                );
+            }
+        }
+        BaselineAction::Delete { name } => {
+            let removed = store.delete(&name)?;
+            print_simple(
+                mode,
+                "baseline-delete",
+                &format!("deleted={removed} name={name}"),
+                json!({ "deleted": removed, "name": name }),
+            )?;
         }
     }
     Ok(())
