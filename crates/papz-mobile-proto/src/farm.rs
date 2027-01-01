@@ -1086,18 +1086,24 @@ pub async fn start_farm_server(
     let mdns_port = local_addr.port();
 
     // 6. Spawn supervisor task owning TCP accept loop and optional mDNS responder.
+    // Clone shutdown receivers BEFORE spawning so an immediate `handle.shutdown()`
+    // cannot mark `true` as seen before child tasks subscribe.
+    let mut accept_shutdown = shutdown_rx.clone();
+    let mdns_shutdown = shutdown_rx.clone();
     let join_handle = tokio::spawn(async move {
         let mdns_task = mdns_socket.map(|sock| {
-            let rx = state.shutdown_tx.subscribe();
             tokio::spawn(async move {
-                run_mdns_responder(sock, mdns_host, mdns_ip, mdns_port, mdns_pin, rx).await;
+                run_mdns_responder(sock, mdns_host, mdns_ip, mdns_port, mdns_pin, mdns_shutdown)
+                    .await;
             })
         });
 
         let accept_state = Arc::clone(&state);
-        let mut accept_shutdown = accept_state.shutdown_tx.subscribe();
         let accept_task = tokio::spawn(async move {
             loop {
+                if *accept_shutdown.borrow() {
+                    break;
+                }
                 tokio::select! {
                     accept_res = tcp_listener.accept() => {
                         match accept_res {
@@ -1130,8 +1136,8 @@ pub async fn start_farm_server(
                             }
                         }
                     }
-                    _ = accept_shutdown.changed() => {
-                        if *accept_shutdown.borrow() {
+                    changed = accept_shutdown.changed() => {
+                        if changed.is_err() || *accept_shutdown.borrow() {
                             break;
                         }
                     }
@@ -1274,10 +1280,13 @@ where
     // 2. Dispatch framed FarmRequest RPCs until EOF, error, or server shutdown.
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         let frame_res = tokio::select! {
             res = read_farm_frame::<_, FarmRequest>(&mut stream) => res,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
                 continue;
@@ -1622,6 +1631,10 @@ async fn run_mdns_responder(
     pin_sha256: String,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
     let response_pkt = build_farm_mdns_response(&host_name, ip, port, &pin_sha256);
     let mcast_target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
 
@@ -1634,6 +1647,9 @@ async fn run_mdns_responder(
 
     let mut buf = [0u8; 4096];
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
             recv_res = sock.recv_from(&mut buf) => {
                 if let Ok((n, src)) = recv_res {
@@ -1646,8 +1662,8 @@ async fn run_mdns_responder(
             _ = announce_ticker.tick() => {
                 let _ = sock.send_to(&response_pkt, mcast_target).await;
             }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
@@ -3252,5 +3268,32 @@ mod tests {
             .check_device_access("DEV-1", Some(&g.lease_id), 1, 11_000)
             .expect_err("stale lease_id must fail closed");
         assert!(matches!(err, FarmError::LeaseNotFound { .. }));
+    }
+
+    #[tokio::test]
+    async fn immediate_shutdown_without_prior_rpc_completes_promptly() {
+        let dir = temp_test_dir("immediate-shutdown");
+        let backend = Arc::new(MockFarmBackend::new());
+        let opts = FarmServerOptions {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            allowed_cidrs: vec!["127.0.0.0/8".to_string()],
+            token: Some("immediate-shutdown-token".to_string()),
+            tls_cert_path: Some(dir.join("farm.crt.pem")),
+            tls_key_path: Some(dir.join("farm.key.pem")),
+            host_name: "shutdown-race-host".to_string(),
+            require_lease: false,
+            default_lease_ttl_secs: 60,
+            advertise_mdns: false,
+        };
+        let handle = start_farm_server(opts, backend)
+            .await
+            .expect("start test farm server");
+
+        tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+            .await
+            .expect("immediate shutdown must complete without hanging")
+            .expect("farm server shutdown cleanly");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
