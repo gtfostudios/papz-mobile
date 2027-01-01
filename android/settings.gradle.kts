@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "papz-mobile-android"
 include(":app")
+include(":papz-bridge")

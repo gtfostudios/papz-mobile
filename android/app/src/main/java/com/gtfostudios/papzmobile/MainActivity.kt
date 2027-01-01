@@ -44,6 +44,7 @@ class MainActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
         )
         CompanionState.init(this)
+        PapzDebugBridgeHook.init(this)
         AppUpdater.pruneCachedApks(this)
         AppUpdater.init(this, CompanionState.snapshot().notifyUpdates)
         handleIncomingIntent(intent)

@@ -43,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.gtfostudios.papzmobile.BuildConfig
@@ -103,7 +104,9 @@ fun SettingsScreen(
                 icon = Icons.Outlined.Close,
                 contentDescription = "Close settings",
                 onClick = onClose,
-                modifier = Modifier.align(Alignment.CenterEnd),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .testTag("btn_settings_close"),
             )
         }
 
@@ -117,6 +120,7 @@ fun SettingsScreen(
                         description = "Ask for an Approver-signed biometric lease before AI agents can control this dev phone.",
                         checked = ui.requireLease,
                         onCheckedChange = { CompanionState.setRequireLease(it) },
+                        switchTestTag = "toggle_require_lease",
                     )
                     ZincInsetDivider()
                 } else {
@@ -139,6 +143,7 @@ fun SettingsScreen(
                     leadingIcon = Icons.Outlined.PhoneAndroid,
                     trailingText = if (ui.appMode == AppMode.CONTROLLER) "Controller" else "Dev Target",
                     showChevron = true,
+                    modifier = Modifier.testTag("row_operating_mode"),
                     onClick = {
                         if (ui.appMode == AppMode.CONTROLLER) {
                             onRequestSwitchToDevTarget()
@@ -160,6 +165,22 @@ fun SettingsScreen(
                     leadingIcon = Icons.Outlined.Info,
                     trailingText = "${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})",
                     trailingTabular = true,
+                    modifier = Modifier.testTag("row_version"),
+                )
+
+                ZincInsetDivider()
+                ZincRow(
+                    title = "Native Rust engine",
+                    subtitle = if (ui.rustEngineLoaded) {
+                        "16 KB JNI active · CIDR & pairing verified in Rust"
+                    } else {
+                        ui.rustEngineError ?: "Running pure-Kotlin fallback"
+                    },
+                    leadingDotColor = if (ui.rustEngineLoaded) ZincColors.SuccessEmerald else ZincColors.TextMuted,
+                    trailingText = ui.rustEngineInfo,
+                    trailingMonospace = true,
+                    modifier = Modifier.testTag("row_rust_engine"),
+                    onClick = { CompanionState.probeRustEngine() },
                 )
 
                 if (BuildConfig.UPDATER_ENABLED && AppUpdater.isSupported) {
@@ -195,6 +216,7 @@ fun SettingsScreen(
                         trailingTextColor = updateColor,
                         trailingTabular = true,
                         showChevron = true,
+                        modifier = Modifier.testTag("row_check_updates"),
                         onClick = {
                             when (val st = updateStatus) {
                                 is UpdateStatus.Available -> scope.launch { AppUpdater.downloadAndInstall(context, st.info) }
@@ -240,6 +262,7 @@ fun SettingsScreen(
                         leadingIcon = Icons.Outlined.Tune,
                         trailingText = feedLabel,
                         showChevron = true,
+                        modifier = Modifier.testTag("row_update_feed"),
                         onClick = {
                             feedDraft = ui.customUpdateFeedUrl
                             showFeedDialog = true
@@ -256,6 +279,7 @@ fun SettingsScreen(
                         },
                         checked = ui.notifyUpdates,
                         onCheckedChange = { CompanionState.setNotifyUpdates(context, it) },
+                        switchTestTag = "toggle_notify_updates",
                     )
 
                     ZincInsetDivider()
@@ -264,6 +288,7 @@ fun SettingsScreen(
                         description = "Verify SHA-256 on unmetered Wi-Fi so tapping the notification installs immediately.",
                         checked = ui.wifiPreDownloadUpdates,
                         onCheckedChange = { CompanionState.setWifiPreDownloadUpdates(it) },
+                        switchTestTag = "toggle_wifi_predownload",
                     )
                 }
 
@@ -272,6 +297,7 @@ fun SettingsScreen(
                     title = "Developer options",
                     leadingIcon = Icons.Outlined.DeveloperMode,
                     showChevron = true,
+                    modifier = Modifier.testTag("row_developer_options"),
                     onClick = { openDeveloperOptions(context) },
                 )
 
@@ -279,6 +305,7 @@ fun SettingsScreen(
                 ZincRow(
                     title = "Copy debug info",
                     leadingIcon = Icons.Outlined.ContentCopy,
+                    modifier = Modifier.testTag("row_copy_debug_info"),
                     onClick = {
                         val info = buildString {
                             appendLine("app=Papz${if (BuildConfig.UPDATER_ENABLED) " Beta" else ""}")
@@ -286,6 +313,8 @@ fun SettingsScreen(
                             appendLine("mode=${ui.appMode.wire}")
                             appendLine("local_test=${ui.localTestActive}")
                             appendLine("fcm_configured=${BuildConfig.FCM_CONFIGURED}")
+                            appendLine("rust_jni_loaded=${ui.rustEngineLoaded}")
+                            appendLine("rust_engine=${ui.rustEngineInfo}")
                             appendLine("android=API ${Build.VERSION.SDK_INT} (${Build.MODEL})")
                             appendLine("device_id=${ui.deviceId}")
                             appendLine("approver_id=${ui.approverId}")
@@ -301,6 +330,7 @@ fun SettingsScreen(
                     title = "Open source licenses",
                     leadingIcon = Icons.Outlined.Description,
                     showChevron = true,
+                    modifier = Modifier.testTag("row_licenses"),
                     onClick = { showLicensesDialog = true },
                 )
             }

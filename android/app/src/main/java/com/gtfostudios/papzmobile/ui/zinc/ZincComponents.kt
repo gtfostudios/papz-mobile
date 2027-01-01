@@ -41,6 +41,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -273,6 +276,7 @@ fun ZincToggleRow(
     modifier: Modifier = Modifier,
     description: String? = null,
     enabled: Boolean = true,
+    switchTestTag: String? = null,
 ) {
     Column(
         modifier = modifier
@@ -293,10 +297,14 @@ fun ZincToggleRow(
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(12.dp))
+            val switchModifier = Modifier
+                .semantics { contentDescription = title }
+                .let { base -> if (switchTestTag != null) base.testTag(switchTestTag) else base }
             Switch(
                 checked = checked,
                 onCheckedChange = onCheckedChange,
                 enabled = enabled,
+                modifier = switchModifier,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color.White,
                     checkedTrackColor = ZincColors.AccentBlue,
@@ -412,7 +420,7 @@ fun ZincQrPairCard(
                             contentColor = ZincColors.TextPrimary,
                         ),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("btn_qr_copy_cli"),
                     ) {
                         Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -428,7 +436,7 @@ fun ZincQrPairCard(
                             contentColor = ZincColors.OnPrimary,
                         ),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("btn_qr_copy_link"),
                     ) {
                         Icon(Icons.Outlined.Link, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -439,6 +447,7 @@ fun ZincQrPairCard(
                 TextButton(
                     onClick = onCancel,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("btn_qr_cancel"),
                 ) {
                     Text(
                         text = "Cancel Code",
@@ -460,7 +469,7 @@ fun ZincQrPairCard(
                         containerColor = ZincColors.PrimaryBlue,
                         contentColor = ZincColors.OnPrimary,
                     ),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("btn_qr_generate"),
                 ) {
                     Text("Generate 6-Digit Pairing Code", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                 }

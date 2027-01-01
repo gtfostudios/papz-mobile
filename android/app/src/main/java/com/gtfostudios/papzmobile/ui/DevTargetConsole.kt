@@ -44,13 +44,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.gtfostudios.papzmobile.jni.PapzRustBridge
 import com.gtfostudios.papzmobile.net.CompanionServer
 import com.gtfostudios.papzmobile.security.AppMode
 import com.gtfostudios.papzmobile.security.Ipv4Cidr
@@ -67,6 +70,7 @@ import com.gtfostudios.papzmobile.ui.zinc.ZincRow
 import com.gtfostudios.papzmobile.ui.zinc.ZincStatusDot
 import com.gtfostudios.papzmobile.ui.zinc.withTabularNumbers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Mobile Dark Zinc Dev Target Companion screen (Screen 3):
@@ -81,6 +85,7 @@ fun DevTargetConsole(
     onOpenSettings: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var showFirewallSheet by remember { mutableStateOf(false) }
     var showHostsSheet by remember { mutableStateOf(false) }
@@ -156,11 +161,13 @@ fun DevTargetConsole(
                     icon = Icons.Outlined.SwapHoriz,
                     contentDescription = "Switch to Controller Mode",
                     onClick = { CompanionState.setAppMode(context, AppMode.CONTROLLER) },
+                    modifier = Modifier.testTag("btn_switch_controller"),
                 )
                 ZincCircleIconButton(
                     icon = Icons.Outlined.Settings,
                     contentDescription = "Settings",
                     onClick = onOpenSettings,
+                    modifier = Modifier.testTag("btn_settings"),
                 )
             }
         }
@@ -249,7 +256,7 @@ fun DevTargetConsole(
                             containerColor = if (ui.paused) ZincColors.PrimaryBlue else ZincColors.DestructiveRed,
                             contentColor = ZincColors.OnDestructive,
                         ),
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("btn_kill_switch"),
                     ) {
                         Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
@@ -268,7 +275,7 @@ fun DevTargetConsole(
                             containerColor = ZincColors.PrimaryBlue,
                             contentColor = ZincColors.OnPrimary,
                         ),
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("btn_start_service"),
                     ) {
                         Text("Start Service", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                     }
@@ -313,7 +320,7 @@ fun DevTargetConsole(
                                 containerColor = ZincColors.PrimaryBlue,
                                 contentColor = ZincColors.OnPrimary,
                             ),
-                            modifier = Modifier.weight(1f).height(48.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("btn_approve_lease"),
                         ) {
                             Text("Approve ${req.ttlSecs / 60}m", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                         }
@@ -325,7 +332,7 @@ fun DevTargetConsole(
                                 containerColor = ZincColors.ButtonNeutral,
                                 contentColor = ZincColors.TextPrimary,
                             ),
-                            modifier = Modifier.height(48.dp),
+                            modifier = Modifier.height(48.dp).testTag("btn_deny_lease"),
                         ) {
                             Text("Deny", maxLines = 1, softWrap = false)
                         }
@@ -375,6 +382,7 @@ fun DevTargetConsole(
                 trailingText = ui.allowedCidrs.size.toString(),
                 trailingTabular = true,
                 showChevron = true,
+                modifier = Modifier.testTag("row_firewall_cidrs"),
                 onClick = { showFirewallSheet = true },
             )
             ZincInsetDivider()
@@ -383,6 +391,7 @@ fun DevTargetConsole(
                 trailingText = ui.pairedHosts.size.toString(),
                 trailingTabular = true,
                 showChevron = true,
+                modifier = Modifier.testTag("row_paired_hosts"),
                 onClick = { showHostsSheet = true },
             )
         }
@@ -451,18 +460,21 @@ fun DevTargetConsole(
                         placeholder = { Text("192.168.1.0/24") },
                         singleLine = true,
                         isError = cidrError != null,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).testTag("input_cidr"),
                     )
                     Button(
                         onClick = {
-                            val parsed = Ipv4Cidr.parse(cidrInput)
-                            if (parsed == null) {
-                                cidrError = "Invalid IPv4 or CIDR"
-                            } else if (!parsed.isPrivateOrLocal()) {
-                                pendingPublicCidr = parsed.canonical
-                            } else {
-                                CompanionState.addAllowedCidr(parsed.canonical)
-                                cidrInput = ""
+                            val candidate = cidrInput
+                            scope.launch {
+                                val validated = PapzRustBridge.validateCidrWithFallback(candidate)
+                                if (!validated.valid) {
+                                    cidrError = "Invalid IP or CIDR"
+                                } else if (!validated.isPrivateOrLocal) {
+                                    pendingPublicCidr = validated.normalized
+                                } else {
+                                    CompanionState.addValidatedCidr(validated.normalized)
+                                    cidrInput = ""
+                                }
                             }
                         },
                         shape = RoundedCornerShape(12.dp),
@@ -470,7 +482,7 @@ fun DevTargetConsole(
                             containerColor = ZincColors.PrimaryBlue,
                             contentColor = ZincColors.OnPrimary,
                         ),
-                        modifier = Modifier.height(52.dp),
+                        modifier = Modifier.height(52.dp).testTag("btn_cidr_add"),
                     ) {
                         Text("Add", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                     }
@@ -662,7 +674,7 @@ fun DevTargetConsole(
                         contentColor = ZincColors.OnDestructive,
                     ),
                     onClick = {
-                        CompanionState.addAllowedCidr(cidr)
+                        CompanionState.addValidatedCidr(cidr)
                         cidrInput = ""
                         pendingPublicCidr = null
                     },

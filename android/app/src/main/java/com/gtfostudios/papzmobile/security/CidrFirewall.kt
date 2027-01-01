@@ -1,5 +1,6 @@
 package com.gtfostudios.papzmobile.security
 
+import com.gtfostudios.papzmobile.jni.PapzRustBridge
 import java.net.Inet4Address
 import java.net.InetAddress
 
@@ -82,6 +83,19 @@ data class Ipv4Cidr(
 
 object CidrFirewall {
     fun isAllowed(peer: InetAddress, allowedCidrs: List<String>): Boolean {
+        if (peer.isLoopbackAddress) return true
+        val peerIp = peer.hostAddress
+        if (!peerIp.isNullOrBlank() && PapzRustBridge.isLoaded) {
+            // Runs on CompanionServer IO worker thread; delegates IPv4/IPv6 matching to papz-mobile-core.
+            val nativeResult = PapzRustBridge.checkIpAllowedSync(peerIp, allowedCidrs)
+            if (nativeResult.isSuccess) {
+                return nativeResult.getOrNull()?.allowed == true
+            }
+        }
+        return isAllowedKotlinFallback(peer, allowedCidrs)
+    }
+
+    internal fun isAllowedKotlinFallback(peer: InetAddress, allowedCidrs: List<String>): Boolean {
         if (peer.isLoopbackAddress) return true
         for (raw in allowedCidrs) {
             val cidr = Ipv4Cidr.parse(raw) ?: continue

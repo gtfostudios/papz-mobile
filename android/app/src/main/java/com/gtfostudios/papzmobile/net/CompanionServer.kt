@@ -2,6 +2,7 @@ package com.gtfostudios.papzmobile.net
 
 import android.os.Build
 import com.gtfostudios.papzmobile.BuildConfig
+import com.gtfostudios.papzmobile.jni.PapzRustBridge
 import com.gtfostudios.papzmobile.security.AppMode
 import com.gtfostudios.papzmobile.security.ApproverCrypto
 import com.gtfostudios.papzmobile.security.CidrFirewall
@@ -528,11 +529,12 @@ class CompanionServer(
                 "AI access resumed by ${approver.approverName}"
             }
             "add_cidr" -> {
-                if (!CompanionState.addAllowedCidr(arg)) {
+                val validated = PapzRustBridge.validateCidrSync(arg)
+                if (!validated.valid || !CompanionState.addValidatedCidr(validated.normalized)) {
                     writeJson(output, 400, "Bad Request", JSONObject().put("error", "invalid CIDR '$arg'"))
                     return
                 }
-                "Added allowed CIDR $arg"
+                "Added allowed CIDR ${validated.normalized}"
             }
             "remove_cidr" -> {
                 CompanionState.removeAllowedCidr(arg)

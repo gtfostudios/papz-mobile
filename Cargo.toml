@@ -9,6 +9,7 @@ members = [
     "crates/papz-mobile-proto",
     "crates/papz-mobile-emu",
     "crates/papz-mobile-ios",
+    "crates/papz-mobile-jni",
     "crates/papz-mobile",
 ]
 default-members = ["crates/papz-mobile"]

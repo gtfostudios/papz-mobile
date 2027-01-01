@@ -1,0 +1,18 @@
+[package]
+name = "papz-mobile-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Android JNI cdylib bridge exposing papz-mobile-core CIDR, pairing, and SHA-256 cert-pin primitives"
+
+[lib]
+name = "papz_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64.workspace = true
+jni = "0.21"
+papz-mobile-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

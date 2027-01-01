@@ -20,8 +20,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.fragment.app.FragmentActivity
 import com.gtfostudios.papzmobile.BuildConfig
 import com.gtfostudios.papzmobile.security.AppMode
@@ -34,6 +38,7 @@ import com.gtfostudios.papzmobile.update.AppUpdater
  * Root Mobile Dark Zinc router coordinating Controller Home / Device Detail,
  * Dev Target Companion, and the Standardized Settings overlay.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun CompanionScreen(activity: FragmentActivity) {
     val context = LocalContext.current
@@ -52,6 +57,9 @@ fun CompanionScreen(activity: FragmentActivity) {
     }
 
     Scaffold(
+        modifier = Modifier
+            .semantics { testTagsAsResourceId = true }
+            .testTag("papz_root"),
         containerColor = ZincColors.Canvas,
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { padding ->
@@ -114,12 +122,16 @@ fun CompanionScreen(activity: FragmentActivity) {
                         containerColor = ZincColors.PrimaryBlue,
                         contentColor = ZincColors.OnPrimary,
                     ),
+                    modifier = Modifier.testTag("btn_confirm_switch_dev_target"),
                 ) {
                     Text("Switch to Dev Target")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmSwitchToDevTarget = false }) {
+                TextButton(
+                    onClick = { confirmSwitchToDevTarget = false },
+                    modifier = Modifier.testTag("btn_cancel_switch_dev_target"),
+                ) {
                     Text("Stay in Controller", color = ZincColors.TextMuted)
                 }
             },

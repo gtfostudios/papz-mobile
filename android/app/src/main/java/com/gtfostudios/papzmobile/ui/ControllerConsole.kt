@@ -67,16 +67,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.gtfostudios.papzmobile.BuildConfig
+import com.gtfostudios.papzmobile.jni.PapzRustBridge
 import com.gtfostudios.papzmobile.net.CompanionServer
 import com.gtfostudios.papzmobile.net.ControllerClient
 import com.gtfostudios.papzmobile.net.RemoteTargetOverview
 import com.gtfostudios.papzmobile.security.ApproverCrypto
-import com.gtfostudios.papzmobile.security.Ipv4Cidr
 import com.gtfostudios.papzmobile.security.ManagedTargetRecord
 import com.gtfostudios.papzmobile.service.CompanionState
 import com.gtfostudios.papzmobile.service.CompanionUiState
@@ -251,7 +252,7 @@ fun ControllerConsole(
                                     containerColor = if (selected) ZincColors.Control else ZincColors.ButtonNeutral,
                                     contentColor = if (selected) ZincColors.AccentBlue else ZincColors.TextPrimary,
                                 ),
-                                modifier = Modifier.weight(1f).height(46.dp),
+                                modifier = Modifier.weight(1f).height(46.dp).testTag("btn_local_ttl_$mins"),
                             ) {
                                 Text(
                                     text = "${mins}m",
@@ -277,7 +278,7 @@ fun ControllerConsole(
                         )
                     },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("input_local_fence"),
                 )
 
                 // Wireless Debugging readiness shortcut
@@ -289,6 +290,7 @@ fun ControllerConsole(
                         leadingIcon = Icons.Outlined.DeveloperMode,
                         trailingText = "Open",
                         showChevron = true,
+                        modifier = Modifier.testTag("row_local_wireless_adb"),
                         onClick = { openDeveloperOptions(context) },
                     )
                 }
@@ -308,7 +310,7 @@ fun ControllerConsole(
                         containerColor = ZincColors.PrimaryBlue,
                         contentColor = ZincColors.OnPrimary,
                     ),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("btn_local_start_confirm"),
                 ) {
                     Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
@@ -420,15 +422,17 @@ fun ControllerConsole(
                     label = { Text("Dev Phone IP") },
                     placeholder = { Text("192.168.1.50") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("input_pair_ip"),
                 )
                 OutlinedTextField(
                     value = pairCode,
-                    onValueChange = { pairCode = it.filter { ch -> ch.isDigit() }.take(6) },
+                    onValueChange = { raw ->
+                        pairCode = raw.filter { ch -> ch.isDigit() || ch == '-' || ch == ' ' }.take(9)
+                    },
                     label = { Text("6-Digit Code") },
-                    placeholder = { Text("482910") },
+                    placeholder = { Text("482-910") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("input_pair_code"),
                 )
                 if (expectedFpPrefix.isNotBlank()) {
                     Text(
@@ -449,52 +453,61 @@ fun ControllerConsole(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    val pairCodeDigits = pairCode.count { it.isDigit() }
                     Button(
-                        enabled = !pairingBusy && targetIp.isNotBlank() && pairCode.length == 6,
+                        enabled = !pairingBusy && targetIp.isNotBlank() && pairCodeDigits == 6,
                         onClick = {
-                            // Risk-tiered biometric gate: pairing expands trusted devices on the Controller phone.
-                            ApproverCrypto.confirmActionWithBiometric(
-                                activity = activity,
-                                title = "Pair Dev Target Phone",
-                                subtitle = "Authorize pairing ${targetIp.trim()}:$targetPort",
-                                onConfirmed = {
-                                    pairingBusy = true
-                                    pairStatus = null
-                                    scope.launch {
-                                        val identity = ApproverCrypto.loadOrCreateIdentity(context)
-                                        val name = "${Build.MODEL} (Controller)"
-                                        ControllerClient.pairAsApprover(
-                                            hostIp = targetIp.trim(),
-                                            port = targetPort,
-                                            code = pairCode.trim(),
-                                            approverId = identity.approverId,
-                                            approverName = name,
-                                            pubkeySpkiB64 = identity.pubkeySpkiB64,
-                                            expectedCertSha256Prefix = expectedFpPrefix.ifBlank { null },
-                                        ).onSuccess { rec ->
-                                            CompanionState.upsertManagedTarget(rec)
-                                            selectedHomeId = rec.deviceId
-                                            pairCode = ""
-                                            expectedFpPrefix = ""
-                                            targetPort = CompanionServer.DEFAULT_PORT
-                                            pairStatus = "Paired with ${rec.deviceName}"
-                                            refreshAllTargets()
-                                            showPairSheet = false
-                                        }.onFailure { err ->
-                                            pairStatus = "Pairing failed: ${err.message}"
+                            scope.launch {
+                                val validated = PapzRustBridge.validatePairingCodeWithFallback(pairCode)
+                                if (!validated.valid) {
+                                    pairStatus = "Pairing failed: enter a valid 6-digit code"
+                                    return@launch
+                                }
+                                val normalizedCode = validated.normalized
+                                // Risk-tiered biometric gate: pairing expands trusted devices on the Controller phone.
+                                ApproverCrypto.confirmActionWithBiometric(
+                                    activity = activity,
+                                    title = "Pair Dev Target Phone",
+                                    subtitle = "Authorize pairing ${targetIp.trim()}:$targetPort",
+                                    onConfirmed = {
+                                        pairingBusy = true
+                                        pairStatus = null
+                                        scope.launch {
+                                            val identity = ApproverCrypto.loadOrCreateIdentity(context)
+                                            val name = "${Build.MODEL} (Controller)"
+                                            ControllerClient.pairAsApprover(
+                                                hostIp = targetIp.trim(),
+                                                port = targetPort,
+                                                code = normalizedCode,
+                                                approverId = identity.approverId,
+                                                approverName = name,
+                                                pubkeySpkiB64 = identity.pubkeySpkiB64,
+                                                expectedCertSha256Prefix = expectedFpPrefix.ifBlank { null },
+                                            ).onSuccess { rec ->
+                                                CompanionState.upsertManagedTarget(rec)
+                                                selectedHomeId = rec.deviceId
+                                                pairCode = ""
+                                                expectedFpPrefix = ""
+                                                targetPort = CompanionServer.DEFAULT_PORT
+                                                pairStatus = "Paired with ${rec.deviceName}"
+                                                refreshAllTargets()
+                                                showPairSheet = false
+                                            }.onFailure { err ->
+                                                pairStatus = "Pairing failed: ${err.message}"
+                                            }
+                                            pairingBusy = false
                                         }
-                                        pairingBusy = false
-                                    }
-                                },
-                                onError = { msg -> pairStatus = msg },
-                            )
+                                    },
+                                    onError = { msg -> pairStatus = msg },
+                                )
+                            }
                         },
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = ZincColors.PrimaryBlue,
                             contentColor = ZincColors.OnPrimary,
                         ),
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("btn_pair_submit"),
                     ) {
                         Text(
                             text = if (pairingBusy) "Pairing..." else "Pair Dev Target",
@@ -524,7 +537,7 @@ fun ControllerConsole(
                             containerColor = ZincColors.ButtonNeutral,
                             contentColor = ZincColors.TextPrimary,
                         ),
-                        modifier = Modifier.height(48.dp),
+                        modifier = Modifier.height(48.dp).testTag("btn_pair_paste"),
                     ) {
                         Icon(Icons.Outlined.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
@@ -634,6 +647,7 @@ private fun ControllerHomeScreen(
                 icon = Icons.Outlined.Settings,
                 contentDescription = "Settings",
                 onClick = onOpenSettings,
+                modifier = Modifier.testTag("btn_settings"),
             )
         }
 
@@ -706,7 +720,7 @@ private fun ControllerHomeScreen(
                                 containerColor = ZincColors.PrimaryBlue,
                                 contentColor = ZincColors.OnPrimary,
                             ),
-                            modifier = Modifier.weight(1f).height(48.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("btn_approve_remote_lease"),
                         ) {
                             Text("Approve (Biometric)", maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                         }
@@ -726,7 +740,7 @@ private fun ControllerHomeScreen(
                                 containerColor = ZincColors.ButtonNeutral,
                                 contentColor = ZincColors.TextPrimary,
                             ),
-                            modifier = Modifier.height(48.dp),
+                            modifier = Modifier.height(48.dp).testTag("btn_deny_remote_lease"),
                         ) {
                             Text("Deny", maxLines = 1, softWrap = false, fontWeight = FontWeight.Medium)
                         }
@@ -789,7 +803,7 @@ private fun ControllerHomeScreen(
                                     contentColor = ZincColors.OnDestructive,
                                 ),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                                modifier = Modifier.weight(1f).height(48.dp),
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("btn_local_test_stop"),
                             ) {
                                 Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -804,7 +818,7 @@ private fun ControllerHomeScreen(
                                     contentColor = ZincColors.TextPrimary,
                                 ),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                                modifier = Modifier.height(48.dp),
+                                modifier = Modifier.height(48.dp).testTag("btn_local_test_pair"),
                             ) {
                                 Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -819,7 +833,7 @@ private fun ControllerHomeScreen(
                                     contentColor = ZincColors.TextPrimary,
                                 ),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                                modifier = Modifier.height(48.dp),
+                                modifier = Modifier.height(48.dp).testTag("btn_local_test_extend"),
                             ) {
                                 Text("Extend", maxLines = 1, softWrap = false)
                             }
@@ -835,6 +849,7 @@ private fun ControllerHomeScreen(
                         trailingText = "Start",
                         trailingTextColor = ZincColors.AccentBlue,
                         showChevron = true,
+                        modifier = Modifier.testTag("row_local_test_start"),
                         onClick = onOpenLocalTest,
                     )
                 }
@@ -850,6 +865,7 @@ private fun ControllerHomeScreen(
                         icon = Icons.Outlined.QrCode2,
                         contentDescription = "Pair new dev phone",
                         onClick = onOpenPair,
+                        modifier = Modifier.testTag("btn_pair_qr"),
                     )
                 },
             )
@@ -889,7 +905,7 @@ private fun ControllerHomeScreen(
                                 containerColor = ZincColors.PrimaryBlue,
                                 contentColor = ZincColors.OnPrimary,
                             ),
-                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("btn_pair_dev_target"),
                         ) {
                             Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
@@ -922,12 +938,13 @@ private fun ControllerHomeScreen(
                             title = ov?.deviceName ?: target.deviceName,
                             subtitle = sub,
                             leadingDotColor = dotColor,
+                            modifier = Modifier.testTag("row_target_${target.deviceId}"),
                             onClick = { onSelectDevice(target.deviceId) },
                             trailingContent = {
                                 Box {
                                     IconButton(
                                         onClick = { menuOpen = true },
-                                        modifier = Modifier.size(34.dp),
+                                        modifier = Modifier.size(34.dp).testTag("btn_target_menu_${target.deviceId}"),
                                     ) {
                                         Icon(
                                             imageVector = Icons.Outlined.MoreVert,
@@ -992,7 +1009,7 @@ private fun ControllerHomeScreen(
                         contentColor = ZincColors.OnDestructive,
                     ),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                    modifier = Modifier.weight(1f).height(48.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("btn_kill_switch"),
                 ) {
                     Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -1025,7 +1042,7 @@ private fun ControllerHomeScreen(
                         contentColor = if (leaseRequired) ZincColors.AccentBlue else ZincColors.TextPrimary,
                     ),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
-                    modifier = Modifier.weight(1f).height(48.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("btn_require_lease"),
                 ) {
                     Icon(Icons.Outlined.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -1051,6 +1068,7 @@ private fun DeviceDetailScreen(
     onRefresh: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showAddCidrDialog by remember { mutableStateOf(false) }
     var cidrDraft by remember { mutableStateOf("") }
 
@@ -1072,6 +1090,7 @@ private fun DeviceDetailScreen(
                 icon = Icons.AutoMirrored.Outlined.ArrowBack,
                 contentDescription = "Back",
                 onClick = onBack,
+                modifier = Modifier.testTag("btn_detail_back"),
             )
 
             Text(
@@ -1129,6 +1148,7 @@ private fun DeviceDetailScreen(
                     description = "Ask for your fingerprint or screen lock before AI agents can control this phone.",
                     checked = leaseRequired,
                     enabled = overview != null,
+                    switchTestTag = "toggle_detail_require_lease",
                     onCheckedChange = { next ->
                         sendRemoteAdminWithApproval(
                             activity = activity,
@@ -1151,6 +1171,7 @@ private fun DeviceDetailScreen(
                     leadingIcon = Icons.Outlined.PowerSettingsNew,
                     leadingIconTint = if (isPaused) ZincColors.SuccessEmerald else ZincColors.DestructiveText,
                     destructive = !isPaused,
+                    modifier = Modifier.testTag("row_detail_kill_switch"),
                     onClick = if (overview != null) {
                         {
                             sendRemoteAdminWithApproval(
@@ -1192,6 +1213,7 @@ private fun DeviceDetailScreen(
                         enabled = overview != null,
                         onClick = { showAddCidrDialog = true },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.testTag("btn_detail_add_cidr"),
                     ) {
                         Icon(Icons.Outlined.Add, contentDescription = null, tint = ZincColors.AccentBlue, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(3.dp))
@@ -1299,36 +1321,40 @@ private fun DeviceDetailScreen(
                 OutlinedTextField(
                     value = cidrDraft,
                     onValueChange = { cidrDraft = it },
-                    label = { Text("IPv4 or CIDR") },
+                    label = { Text("IP or CIDR") },
                     placeholder = { Text("192.168.1.0/24") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("input_detail_cidr"),
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val parsed = Ipv4Cidr.parse(cidrDraft)
-                        if (parsed == null) {
-                            Toast.makeText(context, "Invalid IPv4/CIDR", Toast.LENGTH_SHORT).show()
-                        } else {
-                            showAddCidrDialog = false
-                            sendRemoteAdminWithApproval(
-                                activity = activity,
-                                target = target,
-                                action = "add_cidr",
-                                arg = parsed.canonical,
-                                onDone = {
-                                    cidrDraft = ""
-                                    onRefresh()
-                                },
-                            )
+                        val candidate = cidrDraft
+                        scope.launch {
+                            val validated = PapzRustBridge.validateCidrWithFallback(candidate)
+                            if (!validated.valid) {
+                                Toast.makeText(context, "Invalid IP/CIDR", Toast.LENGTH_SHORT).show()
+                            } else {
+                                showAddCidrDialog = false
+                                sendRemoteAdminWithApproval(
+                                    activity = activity,
+                                    target = target,
+                                    action = "add_cidr",
+                                    arg = validated.normalized,
+                                    onDone = {
+                                        cidrDraft = ""
+                                        onRefresh()
+                                    },
+                                )
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ZincColors.PrimaryBlue,
                         contentColor = ZincColors.OnPrimary,
                     ),
+                    modifier = Modifier.testTag("btn_detail_cidr_confirm"),
                 ) {
                     Text("Add")
                 }

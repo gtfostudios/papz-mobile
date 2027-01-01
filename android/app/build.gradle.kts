@@ -95,6 +95,13 @@ android {
         buildConfig = true
     }
 
+    packaging {
+        jniLibs {
+            // Keep native .so libraries uncompressed and 16 KB page-aligned inside the APK ZIP.
+            useLegacyPackaging = false
+        }
+    }
+
     lint {
         // androidx.lifecycle 2.8.6 lint detector crashes against Kotlin 2.4 Analysis API;
         // this app uses StateFlow/Compose exclusively (no LiveData).
@@ -129,10 +136,17 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui-tooling-preview")
 
+    // Debug-only Compose QA bridge (ZERO bytecode or manifest entries in release / Play builds).
+    debugImplementation(project(":papz-bridge"))
+
     // Beta-only OTA notifications (FCM push trigger + WorkManager fallback; strictly excluded from `play` flavor).
     "betaImplementation"("androidx.work:work-runtime-ktx:2.10.0")
     "betaImplementation"(platform("com.google.firebase:firebase-bom:33.16.0"))
     "betaImplementation"("com.google.firebase:firebase-messaging")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
+    testImplementation("org.json:json:20240303")
 }
 
 // Keep Google Services processing strictly scoped to the `beta` flavor so `:app:bundlePlayRelease`

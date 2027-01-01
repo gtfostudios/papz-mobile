@@ -1,6 +1,8 @@
 package com.gtfostudios.papzmobile.service
 
 import android.content.Context
+import android.util.Log
+import com.gtfostudios.papzmobile.jni.PapzRustBridge
 import com.gtfostudios.papzmobile.net.NsdBeacon
 import com.gtfostudios.papzmobile.security.AppMode
 import com.gtfostudios.papzmobile.security.ApproverCrypto
@@ -12,10 +14,14 @@ import com.gtfostudios.papzmobile.security.TrustedApproverRecord
 import com.gtfostudios.papzmobile.security.VaultData
 import com.gtfostudios.papzmobile.ui.PairDeepLink
 import com.gtfostudios.papzmobile.update.AppUpdater
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -99,6 +105,11 @@ data class CompanionUiState(
     val activeLeases: List<ActiveLeaseRecord> = emptyList(),
     val blockedIps: List<String> = emptyList(),
     val lastSeenPeerIp: String? = null,
+    val rustEngineLoaded: Boolean = false,
+    val rustEngineInfo: String = "pending",
+    val rustEngineVersion: String = "",
+    val rustEngineAbi: Int = 0,
+    val rustEngineError: String? = null,
 ) {
     fun isPairingActive(nowMs: Long = System.currentTimeMillis()): Boolean =
         pairingCode != null && nowMs < pairingExpiresAtMs
@@ -117,6 +128,8 @@ data class RedeemedPair(
  * Controller/Approver Mode, and Jetpack Compose UI.
  */
 object CompanionState {
+    private const val JNI_LOG_TAG = "PapzRustBridge"
+    private val jniScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(CompanionUiState())
     val state: StateFlow<CompanionUiState> = _state.asStateFlow()
 
@@ -174,6 +187,42 @@ object CompanionState {
                 trustedApprovers = approvers,
                 managedTargets = loaded.managedTargets,
             )
+        }
+        probeRustEngine()
+    }
+
+    /** Probes `libpapz_jni.so` off the UI thread (`Dispatchers.IO`) and updates diagnostics state. */
+    fun probeRustEngine() {
+        jniScope.launch {
+            PapzRustBridge.ping()
+                .onSuccess { info ->
+                    Log.i(
+                        JNI_LOG_TAG,
+                        "ping ok engine=${info.engine} version=${info.version} abi=${info.abiContract}",
+                    )
+                    _state.update {
+                        it.copy(
+                            rustEngineLoaded = true,
+                            rustEngineInfo = "${info.engine} v${info.version} (abi ${info.abiContract})",
+                            rustEngineVersion = info.version,
+                            rustEngineAbi = info.abiContract,
+                            rustEngineError = null,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "native bridge unavailable"
+                    Log.w(JNI_LOG_TAG, "ping unavailable (using Kotlin fallback): $msg")
+                    _state.update {
+                        it.copy(
+                            rustEngineLoaded = false,
+                            rustEngineInfo = "Kotlin fallback",
+                            rustEngineVersion = "",
+                            rustEngineAbi = 0,
+                            rustEngineError = msg,
+                        )
+                    }
+                }
         }
     }
 
@@ -390,7 +439,11 @@ object CompanionState {
             _state.update { it.copy(pairingCode = null, pairingExpiresAtMs = 0L) }
             return null
         }
-        if (!KeystoreVault.constantTimeEquals(code, activeCode)) {
+        val validatedCode = PapzRustBridge.validatePairingCodeSync(code)
+        if (!validatedCode.valid) {
+            return null
+        }
+        if (!KeystoreVault.constantTimeEquals(validatedCode.normalized, activeCode)) {
             return null
         }
 
@@ -434,14 +487,22 @@ object CompanionState {
     @Synchronized
     fun addAllowedCidr(rawCidr: String): Boolean {
         val parsed = Ipv4Cidr.parse(rawCidr) ?: return false
+        return addValidatedCidr(parsed.canonical)
+    }
+
+    /** Persists a CIDR already normalized/validated (e.g. IPv4 or IPv6 via `PapzRustBridge`). */
+    @Synchronized
+    fun addValidatedCidr(canonicalCidr: String): Boolean {
+        val clean = canonicalCidr.trim()
+        if (clean.isEmpty()) return false
         val cur = _state.value
-        if (parsed.canonical in cur.allowedCidrs) return true
-        val nextCidrs = cur.allowedCidrs + parsed.canonical
+        if (clean in cur.allowedCidrs) return true
+        val nextCidrs = cur.allowedCidrs + clean
         val nextUi = cur.copy(
             allowedCidrs = nextCidrs,
             blockedIps = cur.blockedIps.filterNot { ip ->
                 val parsedIp = Ipv4Cidr.parse(ip)
-                parsedIp != null && parsed.canonical == parsedIp.canonical
+                parsedIp != null && clean == parsedIp.canonical
             },
         )
         persist(nextUi)

@@ -2,7 +2,7 @@
 
 > **Status:** Alpha (`v0.1.8`, 100% Standalone Public Workspace)  
 > **Family:** Sister project to [`papz`](https://github.com/gtfostudios/papz) (Web)  
-> **Safety Posture:** `#![forbid(unsafe_code)]` across all workspace crates
+> **Safety Posture:** `#![forbid(unsafe_code)]` across all 9 non-JNI crates (`papz-mobile-jni` isolates FFI behind a single `catch_unwind` barrier over `#[forbid(unsafe_code)] pub mod ops`)
 
 ---
 
@@ -16,6 +16,7 @@ papz-mobile/
 ├── helper/                           # ~105 KiB embedded app_process DEX helper v0.5.0 (control + PMV1 video + PMA1 audio + on-device TTS/STT)
 ├── ios/PapzIosRunner/                # Clean-room Swift XCTest loopback runner (:8468) + native Apple AVSpeechSynthesizer TTS & SpeechAnalyzer/SFSpeechRecognizer STT
 ├── config/papz-mobile.example.toml   # TOML v1.1 reference config
+├── scripts/build-android-jni.sh      # 16 KB page-aligned NDK build + apk-audit check for arm64-v8a/x86_64 libpapz_jni.so
 └── crates/
     ├── papz-mobile-core/             # Platform-agnostic types, DeviceDriver traits, 4-tier TOML config,
     │                                 # PolicyGuard, ECDSA P-256 session leases, RAII fleet locks/sharding, standalone CIDR/GCRA/sec/lock
@@ -26,6 +27,7 @@ papz-mobile/
     │                                 # cropped CoordScaleHint shots, piccy contact sheets, 3-up diff strips & HTML5 reports
     ├── papz-mobile-flutter/          # Direct Dart VM Service WebSocket JSON-RPC client (widget tree, hot reload, ext.papz.*)
     ├── papz-mobile-ios/              # Pure-Rust usbmuxd/lockdownd clients, iOS 17-26+ RSD/DDI cache, macOS simctl, & PapzIosRunner HTTP/1.1 client
+    ├── papz-mobile-jni/              # Android JNI cdylib/rlib bridge (PapzRustBridge, catch_unwind barrier, #[forbid(unsafe_code)] ops)
     ├── papz-mobile-media/            # Live H.264 WebCodecs + WebP watch/takeover server, PMV1 GOP ring buffer,
     │                                 # MP4 muxer, .papztrace bundles, .lmirec, PMA1 audio DSP/TTS-STT & GPX/KML interpolation
     ├── papz-mobile-proto/            # 3-tier LAN discovery, pinned-TLS :8466 companion client, and serve-apk server
