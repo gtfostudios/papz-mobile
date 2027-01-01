@@ -532,6 +532,7 @@ pub struct ResolvedFarmServePlan {
     pub lease_ttl_secs: u64,
     pub require_lease: bool,
     pub advertise_mdns: bool,
+    pub idle_sleep_secs: u64,
 }
 
 /// Resolves bind address, CIDR allowlist, P-256 TLS identity + SHA-256 pin, and 0600 bearer
@@ -548,6 +549,7 @@ pub fn prepare_farm_server_options(
     host_name_override: Option<&str>,
     lease_ttl_override: Option<u64>,
     require_lease: bool,
+    idle_sleep_override: Option<u64>,
 ) -> Result<ResolvedFarmServePlan> {
     let raw_bind = non_empty(bind_override).unwrap_or(cfg.listen_addr.as_str());
     let listen_addr: SocketAddr = raw_bind.parse().with_context(|| {
@@ -585,6 +587,13 @@ pub fn prepare_farm_server_options(
         bail!("--lease-ttl {lease_ttl_secs} out of allowed range 1..=3600 seconds");
     }
 
+    let idle_sleep_secs = idle_sleep_override.unwrap_or(cfg.idle_sleep_secs);
+    if idle_sleep_secs != 0 && !(10..=86_400).contains(&idle_sleep_secs) {
+        bail!(
+            "--idle-sleep-secs {idle_sleep_secs} must be 0 (disabled) or within 10..=86400 seconds"
+        );
+    }
+
     let advertise_mdns = !no_mdns && cfg.advertise_mdns;
 
     let server_options = FarmServerOptions {
@@ -597,6 +606,7 @@ pub fn prepare_farm_server_options(
         require_lease,
         default_lease_ttl_secs: lease_ttl_secs,
         advertise_mdns,
+        idle_sleep: (idle_sleep_secs > 0).then(|| std::time::Duration::from_secs(idle_sleep_secs)),
     };
 
     Ok(ResolvedFarmServePlan {
@@ -610,6 +620,7 @@ pub fn prepare_farm_server_options(
         lease_ttl_secs,
         require_lease,
         advertise_mdns,
+        idle_sleep_secs,
     })
 }
 
@@ -620,6 +631,7 @@ pub fn write_farm_ready_file(
     path: &Path,
     handle: &FarmServerHandle,
     token_path: &Path,
+    idle_sleep_secs: u64,
 ) -> Result<()> {
     let payload = json!({
         "listen_addr": handle.listen_addr.to_string(),
@@ -628,6 +640,7 @@ pub fn write_farm_ready_file(
         "cert_path": handle.cert_path,
         "host_name": handle.host_name,
         "mdns_active": handle.mdns_active,
+        "idle_sleep_secs": idle_sleep_secs,
     });
     let serialized =
         serde_json::to_vec_pretty(&payload).context("failed to serialize farm ready file JSON")?;
@@ -1195,6 +1208,7 @@ mod tests {
             Some("test-lab-host"),
             Some(120),
             true,
+            Some(240),
         )
         .expect("prepare farm server options");
 
@@ -1203,6 +1217,7 @@ mod tests {
         assert_eq!(plan.key_path, key_path);
         assert_eq!(plan.host_name, "test-lab-host");
         assert!(!plan.advertise_mdns);
+        assert_eq!(plan.idle_sleep_secs, 240);
         assert!(token_path.exists());
         assert!(cert_path.exists());
         assert!(key_path.exists());
@@ -1216,7 +1231,8 @@ mod tests {
         let handle = start_farm_server(plan.server_options, backend)
             .await
             .expect("start farm server");
-        write_farm_ready_file(&ready_path, &handle, &plan.token_path).expect("write ready file");
+        write_farm_ready_file(&ready_path, &handle, &plan.token_path, plan.idle_sleep_secs)
+            .expect("write ready file");
 
         let ready_raw = std::fs::read_to_string(&ready_path).expect("read ready file");
         assert!(
@@ -1228,6 +1244,7 @@ mod tests {
         assert_eq!(ready_json["pin_sha256"], handle.pin_sha256);
         assert_eq!(ready_json["host_name"], "test-lab-host");
         assert_eq!(ready_json["mdns_active"], false);
+        assert_eq!(ready_json["idle_sleep_secs"], 240);
 
         // Verify a client can connect using the ready-file metadata + token file.
         let ep = parse_farm_endpoint(
@@ -1262,6 +1279,7 @@ mod tests {
             Some("e2e-farm-host"),
             Some(60),
             true,
+            None,
         )
         .expect("prepare plan");
 

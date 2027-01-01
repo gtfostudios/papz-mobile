@@ -805,9 +805,23 @@ impl IosDevice {
             max_depth: Some(caps.recommended_max_depth),
             max_nodes: Some(caps.recommended_max_nodes),
         };
-        self.runner_client()
+        let snap = self
+            .runner_client()
             .snapshot_with_options(caps.scale_factor, &opts)
-            .await
+            .await?;
+        if is_ios_lock_screen_snapshot(&snap)
+            && self.launch_app("com.apple.springboard").await.is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Ok(awake_snap) = self
+                .runner_client()
+                .snapshot_with_options(caps.scale_factor, &opts)
+                .await
+            {
+                return Ok(awake_snap);
+            }
+        }
+        Ok(snap)
     }
 
     /// Double-taps at logical point `(x, y)`.
@@ -1109,7 +1123,16 @@ impl DeviceDriver for IosDevice {
     }
 
     async fn dump_ui_hierarchy(&self, _display_id: Option<u32>) -> Result<String, Self::Error> {
-        self.runner_client().snapshot_raw().await
+        let raw = self.runner_client().snapshot_raw().await?;
+        if is_ios_lock_screen_raw(&raw)
+            && self.launch_app("com.apple.springboard").await.is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Ok(awake_raw) = self.runner_client().snapshot_raw().await {
+                return Ok(awake_raw);
+            }
+        }
+        Ok(raw)
     }
 
     async fn tap(&self, x: i32, y: i32, _display_id: Option<u32>) -> Result<(), Self::Error> {
@@ -1139,8 +1162,49 @@ impl DeviceDriver for IosDevice {
         key: MobileKey,
         _display_id: Option<u32>,
     ) -> Result<(), Self::Error> {
+        if key == MobileKey::Wakeup && self.launch_app("com.apple.springboard").await.is_ok() {
+            return Ok(());
+        }
         self.runner_client().press_key(key).await
     }
+}
+
+/// Returns `true` when an iOS [`UiSnapshot`] shows the SpringBoard Lock Screen / CoverSheet
+/// (`"Press home to open"` / `"Swipe up to unlock"` / `call-to-action-label`).
+#[must_use]
+pub fn is_ios_lock_screen_snapshot(snap: &UiSnapshot) -> bool {
+    if snap.package.as_deref() != Some("com.apple.springboard") {
+        return false;
+    }
+    snap.nodes.iter().any(|node| {
+        if node.resource_id == "call-to-action-label" {
+            return true;
+        }
+        let label = if !node.label.is_empty() {
+            node.label.as_str()
+        } else {
+            node.content_desc.as_str()
+        };
+        let lower = label.to_ascii_lowercase();
+        lower.contains("press home to open")
+            || lower.contains("swipe up to unlock")
+            || lower.contains("swipe up to open")
+    })
+}
+
+/// Returns `true` when a raw `PapzIosRunner` JSON snapshot represents the SpringBoard Lock Screen.
+#[must_use]
+pub fn is_ios_lock_screen_raw(raw_json: &str) -> bool {
+    if !raw_json.contains("com.apple.springboard") {
+        return false;
+    }
+    if raw_json.contains("call-to-action-label") {
+        return true;
+    }
+    let lower = raw_json.to_ascii_lowercase();
+    lower.contains("press home to open")
+        || lower.contains("swipe up to unlock")
+        || lower.contains("swipe up to open")
 }
 
 impl SystemStateExt for IosDevice {
@@ -1648,5 +1712,58 @@ mod tests {
             status: 500,
             body: "internal".to_string(),
         }));
+    }
+
+    #[test]
+    fn lock_screen_detectors_match_home_and_faceid_prompts_only_on_springboard() {
+        assert!(is_ios_lock_screen_raw(
+            r#"{"bundle_id":"com.apple.springboard","nodes":[{"identifier":"call-to-action-label","label":"Press home to open"}]}"#
+        ));
+        assert!(is_ios_lock_screen_raw(
+            r#"{"bundle_id":"com.apple.springboard","nodes":[{"label":"Swipe up to unlock"}]}"#
+        ));
+        assert!(!is_ios_lock_screen_raw(
+            r#"{"bundle_id":"com.apple.springboard","nodes":[{"label":"Safari"}]}"#
+        ));
+        assert!(!is_ios_lock_screen_raw(
+            r#"{"bundle_id":"com.example.app","nodes":[{"identifier":"call-to-action-label"}]}"#
+        ));
+
+        let mut lock_snap = UiSnapshot {
+            platform: Platform::Ios,
+            package: Some("com.apple.springboard".to_string()),
+            screen_width: 768,
+            screen_height: 1024,
+            total_raw_nodes: 1,
+            nodes: vec![papz_mobile_core::UiNode {
+                ref_id: "e1".to_string(),
+                role: "button".to_string(),
+                label: "Press home to open".to_string(),
+                content_desc: String::new(),
+                resource_id: "call-to-action-label".to_string(),
+                class_name: "XCUIElementTypeButton".to_string(),
+                package: "com.apple.springboard".to_string(),
+                bounds: papz_mobile_core::Rect::new(289, 43, 479, 68),
+                depth: 1,
+                clickable: true,
+                editable: false,
+                scrollable: false,
+                checkable: false,
+                checked: false,
+                enabled: true,
+                focused: false,
+                selected: false,
+                password: false,
+            }],
+            display_id: None,
+            scale_factor: Some(2.0),
+            coord_unit: Some(papz_mobile_core::CoordUnit::LogicalPt),
+            blocking_dialog: None,
+            keyboard_visible: false,
+        };
+        assert!(is_ios_lock_screen_snapshot(&lock_snap));
+
+        lock_snap.package = Some("com.apple.Preferences".to_string());
+        assert!(!is_ios_lock_screen_snapshot(&lock_snap));
     }
 }

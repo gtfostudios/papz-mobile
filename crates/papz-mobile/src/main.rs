@@ -951,6 +951,9 @@ enum Commands {
         /// Require clients to explicitly acquire a device lease before executing device RPCs
         #[arg(long)]
         require_lease: bool,
+        /// Put unleased idle devices to sleep after N seconds (10..=86400; 0 disables) and auto-wake on next RPC
+        #[arg(long)]
+        idle_sleep_secs: Option<u64>,
         /// Atomically write non-secret JSON readiness metadata once listening (zero secrets written)
         #[arg(long)]
         ready_file: Option<PathBuf>,
@@ -1768,6 +1771,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         host_name,
         lease_ttl,
         require_lease,
+        idle_sleep_secs,
         ready_file,
     } = cli.command
     {
@@ -1782,6 +1786,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             host_name.as_deref(),
             lease_ttl,
             require_lease,
+            idle_sleep_secs,
         )?;
         let backend = Arc::new(farm::LocalFarmBackend::new(loaded.config));
         let handle = start_farm_server(plan.server_options, backend)
@@ -1789,7 +1794,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         if let Some(ref ready_path) = ready_file {
-            farm::write_farm_ready_file(ready_path, &handle, &plan.token_path)?;
+            farm::write_farm_ready_file(ready_path, &handle, &plan.token_path, plan.idle_sleep_secs)?;
         }
 
         print_farm_serve_started(
@@ -1799,6 +1804,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             &plan.allowed_cidrs,
             plan.lease_ttl_secs,
             plan.require_lease,
+            plan.idle_sleep_secs,
         )?;
         return farm::run_farm_foreground_until_signal(handle).await;
     }
@@ -5693,6 +5699,7 @@ fn print_farm_serve_started(
     allowed_cidrs: &[String],
     lease_ttl_secs: u64,
     require_lease: bool,
+    idle_sleep_secs: u64,
 ) -> Result<()> {
     let connect_host = if handle.listen_addr.ip().is_unspecified() {
         "<host-lan-ip>".to_string()
@@ -5715,12 +5722,13 @@ fn print_farm_serve_started(
                     "mdns_active": handle.mdns_active,
                     "lease_ttl_secs": lease_ttl_secs,
                     "require_lease": require_lease,
+                    "idle_sleep_secs": idle_sleep_secs,
                 }))?
             );
         }
         OutputMode::Ai => {
             println!(
-                "@papz-mobile cmd=serve listen={} host={} pin_sha256={} token_file={} mdns={} require_lease={} ttl_s={} cidrs={}",
+                "@papz-mobile cmd=serve listen={} host={} pin_sha256={} token_file={} mdns={} require_lease={} ttl_s={} idle_sleep_s={} cidrs={}",
                 sanitize_field(&handle.listen_addr.to_string()),
                 sanitize_field(&handle.host_name),
                 sanitize_field(&handle.pin_sha256),
@@ -5728,6 +5736,7 @@ fn print_farm_serve_started(
                 handle.mdns_active,
                 require_lease,
                 lease_ttl_secs,
+                idle_sleep_secs,
                 sanitize_field(&allowed_cidrs.join(",")),
             );
         }
@@ -5745,6 +5754,9 @@ fn print_farm_serve_started(
                 "  lease_policy:  ttl={}s, require_lease={}",
                 lease_ttl_secs, require_lease
             );
+            if idle_sleep_secs > 0 {
+                println!("  idle_sleep:    {}s (auto-wake on next RPC)", idle_sleep_secs);
+            }
             println!("  Connect from a LAN client:");
             println!(
                 "    papz-mobile --remote tls://{connect_host}:{port} --remote-pin {} --remote-token \"$(cat '{}')\" devices",
@@ -11299,6 +11311,8 @@ mod tests {
             "--lease-ttl",
             "180",
             "--require-lease",
+            "--idle-sleep-secs",
+            "240",
             "--ready-file",
             "/tmp/farm-ready.json",
         ]) {
@@ -11309,6 +11323,7 @@ mod tests {
                 host_name,
                 lease_ttl,
                 require_lease,
+                idle_sleep_secs,
                 ready_file,
                 ..
             } => {
@@ -11318,6 +11333,7 @@ mod tests {
                 assert_eq!(host_name.as_deref(), Some("lab-mac"));
                 assert_eq!(lease_ttl, Some(180));
                 assert!(require_lease);
+                assert_eq!(idle_sleep_secs, Some(240));
                 assert_eq!(ready_file, Some(PathBuf::from("/tmp/farm-ready.json")));
             }
             other => panic!("unexpected serve parse: {other:?}"),

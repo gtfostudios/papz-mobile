@@ -21,13 +21,13 @@ use base64::Engine as _;
 use papz_mobile_core::{
     build_lan_cidr_set, ct_eq_str, default_broker_tls_dir, is_lan_peer_allowed, now_unix_ms,
     random_bytes_32, random_token_b64url, sha256_hex, DeviceDetails, DeviceDriver, DeviceInfo,
-    DeviceOrientation, DriverCapabilities, MobileKey, Platform, SystemStateExt, TelemetryExt,
-    TelemetrySummary,
+    DeviceOrientation, DeviceState, DriverCapabilities, MobileKey, Platform, SystemStateExt,
+    TelemetryExt, TelemetrySummary,
 };
 use rustls_pki_types::ServerName;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -920,6 +920,9 @@ pub struct FarmServerOptions {
     pub require_lease: bool,
     pub default_lease_ttl_secs: u64,
     pub advertise_mdns: bool,
+    /// Optional idle duration after which unleased devices are sent `MobileKey::Sleep` and
+    /// automatically woken via `MobileKey::Wakeup` on the next device RPC (`None` = disabled).
+    pub idle_sleep: Option<Duration>,
 }
 
 impl Default for FarmServerOptions {
@@ -940,6 +943,7 @@ impl Default for FarmServerOptions {
             require_lease: false,
             default_lease_ttl_secs: DEFAULT_FARM_LEASE_TTL_SECS,
             advertise_mdns: true,
+            idle_sleep: None,
         }
     }
 }
@@ -956,6 +960,7 @@ impl fmt::Debug for FarmServerOptions {
             .field("require_lease", &self.require_lease)
             .field("default_lease_ttl_secs", &self.default_lease_ttl_secs)
             .field("advertise_mdns", &self.advertise_mdns)
+            .field("idle_sleep", &self.idle_sleep)
             .finish()
     }
 }
@@ -1009,9 +1014,17 @@ impl FarmServerHandle {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DeviceActivityEntry {
+    last_activity: Instant,
+    asleep: bool,
+}
+
 struct FarmServerState {
     backend: Arc<dyn FarmBackend>,
     leases: Mutex<FarmLeaseManager>,
+    activity: Mutex<HashMap<String, DeviceActivityEntry>>,
+    wake_settle: Duration,
     expected_token: String,
     host_name: String,
     started_at: Instant,
@@ -1064,12 +1077,21 @@ pub async fn start_farm_server(
     };
     let mdns_active = mdns_socket.is_some();
 
+    let idle_sleep = opts.idle_sleep.filter(|d| !d.is_zero());
+    // Settle briefly after auto-waking a sleeping device so the display backlight and SpringBoard
+    // transition finish before screenshots or taps; scale down for sub-second test timeouts.
+    let wake_settle = idle_sleep
+        .map(|d| (d / 2).min(Duration::from_millis(300)))
+        .unwrap_or(Duration::from_millis(300));
+
     let state = Arc::new(FarmServerState {
         backend,
         leases: Mutex::new(FarmLeaseManager::new(
             opts.default_lease_ttl_secs,
             opts.require_lease,
         )),
+        activity: Mutex::new(HashMap::new()),
+        wake_settle,
         expected_token: token.clone(),
         host_name: host_name.clone(),
         started_at: Instant::now(),
@@ -1085,16 +1107,24 @@ pub async fn start_farm_server(
     };
     let mdns_port = local_addr.port();
 
-    // 6. Spawn supervisor task owning TCP accept loop and optional mDNS responder.
-    // Clone shutdown receivers BEFORE spawning so an immediate `handle.shutdown()`
-    // cannot mark `true` as seen before child tasks subscribe.
+    // 6. Spawn supervisor task owning TCP accept loop, optional mDNS responder, and optional
+    // idle-sleep sweeper. Clone shutdown receivers BEFORE spawning so an immediate
+    // `handle.shutdown()` cannot mark `true` as seen before child tasks subscribe.
     let mut accept_shutdown = shutdown_rx.clone();
     let mdns_shutdown = shutdown_rx.clone();
+    let idle_shutdown = shutdown_rx.clone();
+    let idle_state = Arc::clone(&state);
     let join_handle = tokio::spawn(async move {
         let mdns_task = mdns_socket.map(|sock| {
             tokio::spawn(async move {
                 run_mdns_responder(sock, mdns_host, mdns_ip, mdns_port, mdns_pin, mdns_shutdown)
                     .await;
+            })
+        });
+
+        let idle_task = idle_sleep.map(|idle_timeout| {
+            tokio::spawn(async move {
+                run_idle_sleep_sweeper(idle_state, idle_timeout, idle_shutdown).await;
             })
         });
 
@@ -1152,6 +1182,9 @@ pub async fn start_farm_server(
         }
         let _ = accept_task.await;
         if let Some(t) = mdns_task {
+            let _ = t.await;
+        }
+        if let Some(t) = idle_task {
             let _ = t.await;
         }
         Ok(())
@@ -1352,16 +1385,28 @@ async fn dispatch_farm_request(
             agent_id,
             ttl_secs,
         } => {
-            let mut leases = state.leases.lock().await;
-            match leases.acquire(&serial, &agent_id, conn_id, ttl_secs, now_unix_ms()) {
-                Ok(grant) => FarmResponse::LeaseGranted(grant),
+            let res = {
+                let mut leases = state.leases.lock().await;
+                leases.acquire(&serial, &agent_id, conn_id, ttl_secs, now_unix_ms())
+            };
+            match res {
+                Ok(grant) => {
+                    ensure_device_awake(state, &serial, true).await;
+                    FarmResponse::LeaseGranted(grant)
+                }
                 Err(err) => err.to_wire_response(),
             }
         }
         FarmRequest::RenewLease { lease_id, ttl_secs } => {
-            let mut leases = state.leases.lock().await;
-            match leases.renew(&lease_id, conn_id, ttl_secs, now_unix_ms()) {
-                Ok(grant) => FarmResponse::LeaseGranted(grant),
+            let res = {
+                let mut leases = state.leases.lock().await;
+                leases.renew(&lease_id, conn_id, ttl_secs, now_unix_ms())
+            };
+            match res {
+                Ok(grant) => {
+                    ensure_device_awake(state, &grant.serial, false).await;
+                    FarmResponse::LeaseGranted(grant)
+                }
                 Err(err) => err.to_wire_response(),
             }
         }
@@ -1376,6 +1421,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.device_details(&serial).await {
                 Ok(details) => FarmResponse::Details(details),
                 Err(err) => err.to_wire_response(),
@@ -1389,6 +1435,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state
                 .backend
                 .capture_screenshot_png(&serial, display_id)
@@ -1406,6 +1453,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.dump_ui_hierarchy(&serial, display_id).await {
                 Ok(xml) => FarmResponse::Hierarchy(xml),
                 Err(err) => err.to_wire_response(),
@@ -1421,6 +1469,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.tap(&serial, x, y, display_id).await {
                 Ok(()) => FarmResponse::Ok,
                 Err(err) => err.to_wire_response(),
@@ -1439,6 +1488,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state
                 .backend
                 .swipe(&serial, x1, y1, x2, y2, duration_ms, display_id)
@@ -1457,6 +1507,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.input_text(&serial, &text, display_id).await {
                 Ok(()) => FarmResponse::Ok,
                 Err(err) => err.to_wire_response(),
@@ -1471,8 +1522,19 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            let is_sleep_key = matches!(key, MobileKey::Sleep | MobileKey::Power);
+            if !is_sleep_key && key != MobileKey::Wakeup {
+                ensure_device_awake(state, &serial, true).await;
+            }
             match state.backend.press_key(&serial, key, display_id).await {
-                Ok(()) => FarmResponse::Ok,
+                Ok(()) => {
+                    if is_sleep_key {
+                        mark_device_asleep(state, &serial).await;
+                    } else {
+                        ensure_device_awake(state, &serial, false).await;
+                    }
+                    FarmResponse::Ok
+                }
                 Err(err) => err.to_wire_response(),
             }
         }
@@ -1484,6 +1546,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.launch_app(&serial, &package).await {
                 Ok(msg) => FarmResponse::Message(msg),
                 Err(err) => err.to_wire_response(),
@@ -1497,6 +1560,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, false).await;
             match state.backend.force_stop_app(&serial, &package).await {
                 Ok(()) => FarmResponse::Ok,
                 Err(err) => err.to_wire_response(),
@@ -1510,6 +1574,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.open_url(&serial, &url).await {
                 Ok(()) => FarmResponse::Ok,
                 Err(err) => err.to_wire_response(),
@@ -1519,6 +1584,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.get_clipboard(&serial).await {
                 Ok(text) => FarmResponse::Text(text),
                 Err(err) => err.to_wire_response(),
@@ -1532,6 +1598,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.set_clipboard(&serial, &text).await {
                 Ok(()) => FarmResponse::Ok,
                 Err(err) => err.to_wire_response(),
@@ -1545,6 +1612,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, true).await;
             match state.backend.set_orientation(&serial, orientation).await {
                 Ok(()) => FarmResponse::Ok,
                 Err(err) => err.to_wire_response(),
@@ -1558,6 +1626,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, false).await;
             match state.backend.set_demo_mode(&serial, enabled).await {
                 Ok(()) => FarmResponse::Ok,
                 Err(err) => err.to_wire_response(),
@@ -1571,6 +1640,7 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, false).await;
             match state
                 .backend
                 .collect_telemetry(&serial, package.as_deref())
@@ -1588,9 +1658,126 @@ async fn dispatch_farm_request(
             if let Err(err) = check_lease(state, &serial, lease_id.as_deref(), conn_id).await {
                 return err.to_wire_response();
             }
+            ensure_device_awake(state, &serial, false).await;
             match state.backend.list_packages(&serial, third_party_only).await {
                 Ok(pkgs) => FarmResponse::Packages(pkgs),
                 Err(err) => err.to_wire_response(),
+            }
+        }
+    }
+}
+
+async fn mark_device_asleep(state: &Arc<FarmServerState>, serial: &str) {
+    let mut map = state.activity.lock().await;
+    map.insert(
+        serial.to_string(),
+        DeviceActivityEntry {
+            last_activity: Instant::now(),
+            asleep: true,
+        },
+    );
+}
+
+async fn ensure_device_awake(state: &Arc<FarmServerState>, serial: &str, trigger_wake: bool) {
+    let was_asleep = {
+        let mut map = state.activity.lock().await;
+        let entry = map
+            .entry(serial.to_string())
+            .or_insert_with(|| DeviceActivityEntry {
+                last_activity: Instant::now(),
+                asleep: false,
+            });
+        entry.last_activity = Instant::now();
+        let prev = entry.asleep;
+        if trigger_wake {
+            entry.asleep = false;
+        }
+        prev
+    };
+
+    if trigger_wake && was_asleep {
+        let _ = state
+            .backend
+            .press_key(serial, MobileKey::Wakeup, None)
+            .await;
+        if !state.wake_settle.is_zero() {
+            tokio::time::sleep(state.wake_settle).await;
+        }
+    }
+}
+
+/// Periodically puts idle, unleased farm devices to sleep via `MobileKey::Sleep` so displays turn
+/// off cleanly when unused; the next device RPC automatically wakes them via `ensure_device_awake`.
+async fn run_idle_sleep_sweeper(
+    state: Arc<FarmServerState>,
+    idle_timeout: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let sweep_interval = (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(15));
+    let mut tick = tokio::time::interval(sweep_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = tick.tick() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let Ok(devices) = state.backend.list_devices().await else {
+                    continue;
+                };
+                let now = Instant::now();
+                let now_ms = now_unix_ms();
+                let live_serials: std::collections::HashSet<String> = devices
+                    .iter()
+                    .filter(|(info, _)| info.state == DeviceState::Online)
+                    .map(|(info, _)| info.serial.clone())
+                    .collect();
+
+                let mut to_sleep: Vec<String> = Vec::new();
+                {
+                    let mut activity = state.activity.lock().await;
+                    let mut leases = state.leases.lock().await;
+                    activity.retain(|serial, _| live_serials.contains(serial));
+                    for serial in &live_serials {
+                        let entry = activity
+                            .entry(serial.clone())
+                            .or_insert_with(|| DeviceActivityEntry {
+                                last_activity: now,
+                                asleep: false,
+                            });
+                        if leases.active_lease_info(serial, now_ms).is_some() {
+                            entry.last_activity = now;
+                            continue;
+                        }
+                        if !entry.asleep && now.duration_since(entry.last_activity) >= idle_timeout {
+                            entry.asleep = true;
+                            to_sleep.push(serial.clone());
+                        }
+                    }
+                }
+
+                for serial in to_sleep {
+                    if state
+                        .backend
+                        .press_key(&serial, MobileKey::Sleep, None)
+                        .await
+                        .is_err()
+                    {
+                        let mut activity = state.activity.lock().await;
+                        if let Some(entry) = activity.get_mut(&serial) {
+                            entry.asleep = false;
+                        }
+                    }
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
             }
         }
     }
@@ -2905,6 +3092,7 @@ mod tests {
             require_lease,
             default_lease_ttl_secs: 120,
             advertise_mdns: false,
+            idle_sleep: None,
         };
         let handle = start_farm_server(opts, backend.clone())
             .await
@@ -3284,6 +3472,7 @@ mod tests {
             require_lease: false,
             default_lease_ttl_secs: 60,
             advertise_mdns: false,
+            idle_sleep: None,
         };
         let handle = start_farm_server(opts, backend)
             .await
@@ -3294,6 +3483,118 @@ mod tests {
             .expect("immediate shutdown must complete without hanging")
             .expect("farm server shutdown cleanly");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn farm_idle_sleep_skips_leased_device_sleeps_idle_and_auto_wakes_on_next_rpc() {
+        let dir = temp_test_dir("idle-sleep");
+        let mut raw_backend = MockFarmBackend::new();
+        raw_backend.devices.push((
+            DeviceInfo {
+                serial: "IOS-IPAD-1".to_string(),
+                platform: Platform::Ios,
+                transport: Transport::Usb,
+                state: DeviceState::Online,
+                model: Some("iPad7,6".to_string()),
+                product: Some("iPad".to_string()),
+                device_name: Some("Lab iPad".to_string()),
+                transport_id: Some("2".to_string()),
+            },
+            DriverCapabilities::default(),
+        ));
+        let backend = Arc::new(raw_backend);
+        let opts = FarmServerOptions {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            allowed_cidrs: vec!["127.0.0.0/8".to_string()],
+            token: Some("idle-sleep-token".to_string()),
+            tls_cert_path: Some(dir.join("farm.crt.pem")),
+            tls_key_path: Some(dir.join("farm.key.pem")),
+            host_name: "idle-sleep-host".to_string(),
+            require_lease: false,
+            default_lease_ttl_secs: 60,
+            advertise_mdns: false,
+            idle_sleep: Some(Duration::from_millis(120)),
+        };
+        let handle = start_farm_server(opts, backend.clone())
+            .await
+            .expect("start idle-sleep farm server");
+
+        let ep = parse_farm_endpoint(
+            &format!("tls://{}", handle.listen_addr),
+            &handle.token,
+            &handle.pin_sha256,
+        )
+        .expect("parse endpoint");
+        let client = RemoteFarmClient::connect(&ep, "idle-tester")
+            .await
+            .expect("connect");
+
+        // 1. Hold a lease on IOS-IPAD-1 while PIXEL-FARM-01 remains unleased.
+        let lease = client
+            .acquire_lease("IOS-IPAD-1", "idle-tester", Some(30))
+            .await
+            .expect("acquire lease on IOS-IPAD-1");
+
+        // Wait past idle timeout: PIXEL-FARM-01 should receive Sleep, IOS-IPAD-1 MUST NOT.
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        {
+            let st = backend.state.lock().await;
+            assert!(
+                st.keys
+                    .iter()
+                    .any(|(s, k, _)| s == "PIXEL-FARM-01" && *k == MobileKey::Sleep),
+                "idle unleased PIXEL-FARM-01 must be put to sleep; keys={:?}",
+                st.keys
+            );
+            assert!(
+                !st.keys
+                    .iter()
+                    .any(|(s, k, _)| s == "IOS-IPAD-1" && *k == MobileKey::Sleep),
+                "leased IOS-IPAD-1 must NOT be put to sleep; keys={:?}",
+                st.keys
+            );
+        }
+
+        // 2. Sending an interactive RPC to sleeping PIXEL-FARM-01 automatically sends Wakeup first.
+        client
+            .tap("PIXEL-FARM-01", 10, 20, None, None)
+            .await
+            .expect("tap wakes PIXEL-FARM-01");
+        {
+            let st = backend.state.lock().await;
+            assert!(
+                st.keys
+                    .iter()
+                    .any(|(s, k, _)| s == "PIXEL-FARM-01" && *k == MobileKey::Wakeup),
+                "tap on sleeping PIXEL-FARM-01 must auto-wake; keys={:?}",
+                st.keys
+            );
+            assert!(st
+                .taps
+                .iter()
+                .any(|(s, x, y, _)| s == "PIXEL-FARM-01" && *x == 10 && *y == 20));
+        }
+
+        // 3. Releasing IOS-IPAD-1's lease allows it to sleep after the idle timeout.
+        client
+            .release_lease(&lease.lease_id)
+            .await
+            .expect("release lease");
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        {
+            let st = backend.state.lock().await;
+            assert!(
+                st.keys
+                    .iter()
+                    .any(|(s, k, _)| s == "IOS-IPAD-1" && *k == MobileKey::Sleep),
+                "unleased IOS-IPAD-1 must sleep after idle timeout; keys={:?}",
+                st.keys
+            );
+        }
+
+        drop(client);
+        handle.shutdown().await.expect("shutdown server");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

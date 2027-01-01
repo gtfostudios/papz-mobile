@@ -1025,7 +1025,12 @@ public final class PapzRunnerServer {
                     _ = XCUIDevice.shared.perform(lockSel)
                 }
             case "wake":
-                XCUIDevice.shared.press(.home)
+                // Activating the foreground target (or SpringBoard) wakes the display AND
+                // dismisses passcode-free Lock Screens on both Home-button iPads and modern
+                // Face ID devices, whereas `XCUIDevice.press(.home)` alone stalls on
+                // "Press home to open" on iPadOS 17+.
+                let wakeBundle = self.activeBundleId ?? Self.defaultSpringboardBundleId
+                XCUIApplication(bundleIdentifier: wakeBundle).activate()
             default:
                 break
             }

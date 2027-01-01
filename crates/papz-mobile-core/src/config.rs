@@ -280,6 +280,10 @@ pub struct FarmConfig {
     pub advertise_mdns: bool,
     /// Default device lease TTL in seconds for farm clients (must be `>= 10`).
     pub default_lease_ttl_secs: u64,
+    /// Optional idle timeout in seconds after which unleased farm devices are put to sleep
+    /// (`MobileKey::Sleep`) and automatically woken on the next RPC (`0` = disabled).
+    #[serde(default)]
+    pub idle_sleep_secs: u64,
     /// Optional human-readable host name advertised by the farm daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_name: Option<String>,
@@ -304,6 +308,7 @@ impl Default for FarmConfig {
             tls_key_path: None,
             advertise_mdns: true,
             default_lease_ttl_secs: 300,
+            idle_sleep_secs: 0,
             host_name: None,
         }
     }
@@ -749,6 +754,12 @@ impl MobileConfig {
                 self.farm.default_lease_ttl_secs
             ));
         }
+        if self.farm.idle_sleep_secs != 0 && !(10..=86_400).contains(&self.farm.idle_sleep_secs) {
+            errors.push(format!(
+                "farm.idle_sleep_secs: {} must be 0 (disabled) or within 10..=86400",
+                self.farm.idle_sleep_secs
+            ));
+        }
         if let Some(pin) = &self.farm.remote_tls_pin_sha256 {
             let trimmed = pin.trim();
             if !trimmed.is_empty() {
@@ -1120,6 +1131,7 @@ usbmuxd_addr = "127.0.0.1:27015"
         assert_eq!(cfg.farm.allowed_cidrs.len(), 5);
         assert!(cfg.farm.advertise_mdns);
         assert_eq!(cfg.farm.default_lease_ttl_secs, 300);
+        assert_eq!(cfg.farm.idle_sleep_secs, 0);
         assert!(cfg.farm.remote_url.is_none());
         assert!(cfg.farm.remote_token_path.is_none());
         assert!(cfg.farm.remote_tls_pin_sha256.is_none());
@@ -1175,6 +1187,7 @@ host_name = "lab-rack-1"
         let mut bad = MobileConfig::default();
         bad.farm.allowed_cidrs.push("not-a-cidr".to_string());
         bad.farm.default_lease_ttl_secs = 9;
+        bad.farm.idle_sleep_secs = 5;
         bad.farm.remote_tls_pin_sha256 = Some("sha256:short".to_string());
         bad.farm.remote_url = Some("http://192.168.1.50:8469".to_string());
 
@@ -1182,6 +1195,7 @@ host_name = "lab-rack-1"
         let msg = err.to_string();
         assert!(msg.contains("farm.allowed_cidrs"));
         assert!(msg.contains("farm.default_lease_ttl_secs"));
+        assert!(msg.contains("farm.idle_sleep_secs"));
         assert!(msg.contains("farm.remote_tls_pin_sha256"));
         assert!(msg.contains("farm.remote_url"));
     }
