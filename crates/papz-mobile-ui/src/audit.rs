@@ -817,13 +817,51 @@ fn row_uniform_match_fraction(
     }
 }
 
+/// Computes the vertical pixel span `[y_min, y_max)` of the active window from non-system UI
+/// snapshot nodes so pixel scans automatically ignore dimmed backgrounds behind `ModalBottomSheet`
+/// or `Dialog` scrims.
+fn active_window_y_bounds_px(
+    snapshot: &UiSnapshot,
+    logical_h: u32,
+    img_h: u32,
+) -> (u32, u32) {
+    let sy = f64::from(img_h) / f64::from(logical_h.max(1));
+    let mut min_top = i32::MAX;
+    let mut max_bottom = 0i32;
+    for n in &snapshot.nodes {
+        if n.package == "com.android.systemui" || n.bounds.is_empty() {
+            continue;
+        }
+        // Ignore full-screen backdrop scrim nodes that cover the entire viewport with no label.
+        if n.bounds.top <= 0
+            && n.bounds.bottom >= logical_h as i32 - 4
+            && n.label.trim().is_empty()
+            && !n.scrollable
+        {
+            continue;
+        }
+        min_top = min_top.min(n.bounds.top);
+        max_bottom = max_bottom.max(n.bounds.bottom);
+    }
+    if min_top >= max_bottom || min_top == i32::MAX {
+        return (0, img_h);
+    }
+    let y0 = (f64::from(min_top) * sy).floor().clamp(0.0, f64::from(img_h)) as u32;
+    let y1 = (f64::from(max_bottom) * sy)
+        .ceil()
+        .clamp(f64::from(y0), f64::from(img_h)) as u32;
+    (y0, y1)
+}
+
 /// Scans an image for interior horizontal hairline dividers (`1..=3px` thick, spanning >60% of
 /// image width, with identical background color immediately above and below the hairline so card
-/// outer borders are excluded).
+/// outer borders are excluded). Restricted to `[win_y0, win_y1)` to skip dimmed scrim regions.
 fn detect_horizontal_hairlines(
     img: &RgbaImage,
     logical_h: u32,
     density_dpi: u32,
+    win_y0: u32,
+    win_y1: u32,
 ) -> Vec<DetectedHairline> {
     let (img_w, img_h) = img.dimensions();
     if img_w < 32 || img_h < 64 {
@@ -831,9 +869,11 @@ fn detect_horizontal_hairlines(
     }
     let py_to_dp = (f64::from(logical_h) / f64::from(img_h)) * 160.0 / f64::from(density_dpi.max(1));
     let vp_h_dp = f64::from(img_h) * py_to_dp;
-    let y_min = ((36.0 / py_to_dp).round() as u32).clamp(4, img_h.saturating_sub(8));
-    let y_max = (((vp_h_dp - 80.0).max(40.0) / py_to_dp).round() as u32)
-        .clamp(y_min, img_h.saturating_sub(6));
+    let default_y_min = ((36.0 / py_to_dp).round() as u32).clamp(4, img_h.saturating_sub(8));
+    let default_y_max = (((vp_h_dp - 80.0).max(40.0) / py_to_dp).round() as u32)
+        .clamp(default_y_min, img_h.saturating_sub(6));
+    let y_min = default_y_min.max(win_y0.saturating_add(4)).min(img_h.saturating_sub(6));
+    let y_max = default_y_max.min(win_y1.saturating_sub(4)).max(y_min);
     let min_span = ((f64::from(img_w) * 0.60).ceil() as u32).max(16);
     let max_thickness = (3.0_f64.max((2.0 / py_to_dp).ceil())).min(5.0) as u32;
 
@@ -944,7 +984,10 @@ fn check_excessive_divider_gap(
 ) {
     let mut flagged_toggle_divider_ys: Vec<u32> = Vec::new();
     let hairlines = img
-        .map(|rgba| detect_horizontal_hairlines(rgba, logical_h, density_dpi))
+        .map(|rgba| {
+            let (win_y0, win_y1) = active_window_y_bounds_px(snapshot, logical_h, rgba.height());
+            detect_horizontal_hairlines(rgba, logical_h, density_dpi, win_y0, win_y1)
+        })
         .unwrap_or_default();
 
     // 1. Flag hairline dividers drawn between adjacent Switch / Toggleable rows inside a toggle group.
@@ -1057,14 +1100,16 @@ fn check_excessive_divider_gap(
             }
 
             let dead_dp = f64::from(empty_rows) * py_to_dp;
-            if hit_content && dead_dp > 12.0 {
+            // Account for standard 10dp row padding + ~4-6dp font ascent/line-height top bearing
+            // (~14-18.5dp measured ink-to-hairline distance on clean rows); flag >21dp dead space.
+            if hit_content && dead_dp > 21.0 {
                 let y_dp = f64::from(hl.y_start) * py_to_dp;
                 findings.push(AuditFinding {
                     severity,
                     rule: "excessive-divider-gap".to_string(),
                     ref_id: format!("divider@y{:.0}dp", y_dp),
                     detail: format!(
-                        "horizontal divider at y={:.0}dp has {:.1}dp empty background dead space underneath (> 12dp; tighten post-divider top padding to <= 8-10dp)",
+                        "horizontal divider at y={:.0}dp has {:.1}dp empty background dead space underneath (> 21dp ink-to-hairline; tighten post-divider top padding to <= 8-10dp)",
                         y_dp, dead_dp
                     ),
                 });
@@ -1207,6 +1252,17 @@ fn check_excessive_row_or_card_padding(
     }
 
     // 4b-1. Section-header-to-card/row gap > 18dp (catches double-stacked header + card top spacing).
+    let active_min_top_dp = snapshot
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.package != "com.android.systemui"
+                && !n.bounds.is_empty()
+                && !(n.bounds.top <= 0 && n.bounds.bottom >= logical_h as i32 - 4 && n.label.trim().is_empty())
+        })
+        .map(|n| px_to_dp(n.bounds.top, density_dpi))
+        .fold(f64::INFINITY, f64::min);
+
     for header in &snapshot.nodes {
         if header.package == "com.android.systemui"
             || header.bounds.is_empty()
@@ -1224,13 +1280,39 @@ fn check_excessive_row_or_card_padding(
         let (_, h_dp) = header.bounds.dp_size(density_dpi);
         let left_dp = px_to_dp(header.bounds.left, density_dpi);
         let top_dp = px_to_dp(header.bounds.top, density_dpi);
+        // Guard: exclude 20sp+ bold sheet/screen titles (h_dp >= 25dp) or the top title inside a
+        // modal bottom sheet / centered dialog (active window starting >= 200dp down screen).
+        let is_modal_top_title = active_min_top_dp.is_finite()
+            && active_min_top_dp >= 200.0
+            && (top_dp - active_min_top_dp) <= 40.0;
         if text.is_empty()
             || text.chars().count() > 36
             || text.contains('\n')
-            || h_dp > 28.0
+            || h_dp >= 25.0
             || left_dp > 40.0
             || top_dp < 56.0
+            || is_modal_top_title
         {
+            continue;
+        }
+
+        // Guard: exclude key-value row labels (e.g., ZincValueRow "Loaded Data" | "8 rules · 7 labels")
+        // where a sibling non-clickable text node shares the same horizontal row on the right.
+        let header_cy = (header.bounds.top + header.bounds.bottom) / 2;
+        let has_inline_value_sibling = snapshot.nodes.iter().any(|other| {
+            other.ref_id != header.ref_id
+                && other.package != "com.android.systemui"
+                && !other.bounds.is_empty()
+                && !other.clickable
+                && !other.checkable
+                && !other.label.trim().is_empty()
+                && other.bounds.left >= header.bounds.right - 4
+                && {
+                    let ocy = (other.bounds.top + other.bounds.bottom) / 2;
+                    px_to_dp((ocy - header_cy).abs(), density_dpi) <= 16.0
+                }
+        });
+        if has_inline_value_sibling {
             continue;
         }
 
@@ -1254,7 +1336,9 @@ fn check_excessive_row_or_card_padding(
 
         if let Some(target) = nearest_card_or_row {
             let gap_dp = px_to_dp(target.bounds.top - header.bounds.bottom, density_dpi);
-            if gap_dp > 18.0 && gap_dp <= 56.0 {
+            // Allow extra headroom (~8dp floating-label clearance) when the next node is an EditText.
+            let max_gap_dp = if is_editable_input_node(target) { 24.0 } else { 18.0 };
+            if gap_dp > max_gap_dp && gap_dp <= 56.0 {
                 // Guard: skip if another visible node already occupies the space between header and target.
                 let occupied = snapshot.nodes.iter().any(|n| {
                     n.ref_id != header.ref_id
@@ -1270,8 +1354,8 @@ fn check_excessive_row_or_card_padding(
                         rule: "excessive-row-or-card-padding".to_string(),
                         ref_id: header.ref_id.clone(),
                         detail: format!(
-                            "section header {:?} has {:.1}dp dead vertical gap before next card/row (> 18dp; target 6-12dp header-to-card spacing)",
-                            text, gap_dp
+                            "section header {:?} has {:.1}dp dead vertical gap before next card/row (> {:.0}dp; target 6-12dp header-to-card spacing)",
+                            text, gap_dp, max_gap_dp
                         ),
                     });
                 }
@@ -1279,9 +1363,9 @@ fn check_excessive_row_or_card_padding(
         }
     }
 
-    // 4b-2. Card top border to first visible ink/chip > 18dp (pixel scan for double-stacked card top padding).
+    // 4b-2. Card top border to first visible ink/chip > 21dp (pixel scan for double-stacked card top padding).
     if let Some(rgba) = img {
-        check_card_top_dead_space_pixels(rgba, logical_h, density_dpi, severity, findings);
+        check_card_top_dead_space_pixels(snapshot, rgba, logical_h, density_dpi, severity, findings);
     }
 }
 
@@ -1331,6 +1415,7 @@ fn measure_row_ink_height_dp(
 }
 
 fn check_card_top_dead_space_pixels(
+    snapshot: &UiSnapshot,
     img: &RgbaImage,
     logical_h: u32,
     density_dpi: u32,
@@ -1343,11 +1428,15 @@ fn check_card_top_dead_space_pixels(
     }
     let py_to_dp = (f64::from(logical_h) / f64::from(img_h)) * 160.0 / f64::from(density_dpi.max(1));
     let vp_h_dp = f64::from(img_h) * py_to_dp;
-    let y_min = ((48.0 / py_to_dp).round() as u32).clamp(4, img_h.saturating_sub(8));
-    let y_max = (((vp_h_dp - 80.0).max(52.0) / py_to_dp).round() as u32)
-        .clamp(y_min, img_h.saturating_sub(8));
+    let (win_y0, win_y1) = active_window_y_bounds_px(snapshot, logical_h, img_h);
+    let default_y_min = ((48.0 / py_to_dp).round() as u32).clamp(4, img_h.saturating_sub(8));
+    let default_y_max = (((vp_h_dp - 80.0).max(52.0) / py_to_dp).round() as u32)
+        .clamp(default_y_min, img_h.saturating_sub(8));
+    let y_min = default_y_min.max(win_y0.saturating_add(2)).min(img_h.saturating_sub(8));
+    let y_max = default_y_max.min(win_y1.saturating_sub(4)).max(y_min);
     let min_span = ((f64::from(img_w) * 0.65).ceil() as u32).max(24);
     let max_scan_px = ((60.0 / py_to_dp).ceil() as u32).max(12);
+    let min_card_height_px = ((72.0 / py_to_dp).ceil() as u32).max(16);
 
     let mut y = y_min;
     while y < y_max {
@@ -1358,7 +1447,8 @@ fn check_card_top_dead_space_pixels(
         let step = ((x1 - x0) / 48).max(1);
 
         let above_y = y.saturating_sub(2);
-        let below_y = (y + 3).min(img_h - 1);
+        let below_y = (y + 2).min(img_h - 1);
+        let below_y2 = (y + 4).min(img_h - 1);
         let (Some(above_bg), Some(below_bg)) = (
             sample_row_mode_rgb(img, above_y, x0, x1, step),
             sample_row_mode_rgb(img, below_y, x0, x1, step),
@@ -1369,13 +1459,17 @@ fn check_card_top_dead_space_pixels(
 
         let above_uniform = row_uniform_match_fraction(img, above_y, x0, x1, above_bg, 12, step);
         let below_uniform = row_uniform_match_fraction(img, below_y, x0, x1, below_bg, 12, step);
+        // Ensure below_bg is genuine card interior fill (not a 1px border line at y+2).
+        let below2_matches = row_uniform_match_fraction(img, below_y2, x0, x1, below_bg, 12, step);
         let border_line_rgb = sample_row_mode_rgb(img, y, x0, x1, step).unwrap_or(below_bg);
         let border_uniform = row_uniform_match_fraction(img, y, x0, x1, border_line_rgb, 14, step);
 
-        // Distinct card fill below vs canvas above, with a crisp horizontal top edge.
+        // Distinct card fill below vs canvas above, with a crisp horizontal top edge at y (not still canvas).
         let is_card_top = above_uniform >= 0.96
             && below_uniform >= 0.96
+            && below2_matches >= 0.94
             && border_uniform >= 0.94
+            && color_l1_dist(border_line_rgb, above_bg) >= 8
             && color_l1_dist(above_bg, below_bg) >= 12
             && (x1 - x0) >= min_span
             && below_bg[0] as u32 + below_bg[1] as u32 + below_bg[2] as u32
@@ -1383,6 +1477,34 @@ fn check_card_top_dead_space_pixels(
 
         if !is_card_top {
             y += 1;
+            continue;
+        }
+
+        // Guard 1: verify this box is a real multi-line card (>= 72dp tall), NOT a 48-56dp button
+        // or OutlinedTextField (whose centered 16sp text naturally sits ~18-20dp from top edge).
+        let probe_bottom_y = (y + min_card_height_px).min(img_h - 1);
+        let returned_to_canvas_early = (y + 4..probe_bottom_y).any(|py| {
+            row_uniform_match_fraction(img, py, x0, x1, above_bg, 16, step) >= 0.94
+        });
+        if returned_to_canvas_early {
+            y += 4;
+            continue;
+        }
+
+        // Guard 2: skip borders aligned with a clickable single-control button or EditText node.
+        let y_dp = f64::from(y) * py_to_dp;
+        let aligns_with_button_or_input = snapshot.nodes.iter().any(|n| {
+            if n.package == "com.android.systemui" || n.bounds.is_empty() {
+                return false;
+            }
+            let n_top_dp = px_to_dp(n.bounds.top, density_dpi);
+            let (_, nh_dp) = n.bounds.dp_size(density_dpi);
+            (n_top_dp - y_dp).abs() <= 6.0
+                && (is_editable_input_node(n)
+                    || ((n.clickable || n.checkable) && nh_dp < 72.0))
+        });
+        if aligns_with_button_or_input {
+            y += 4;
             continue;
         }
 
@@ -1413,16 +1535,15 @@ fn check_card_top_dead_space_pixels(
         }
 
         let top_dead_dp = f64::from(empty_rows) * py_to_dp;
-        // Guard: cap at <= 48dp so centered empty-state cards (typically 24dp icon + centered padding
-        // or tall hero boxes) are not confused with double-stacked 20-40dp card header padding.
-        if hit_content && top_dead_dp > 18.0 && top_dead_dp <= 48.0 {
-            let y_dp = f64::from(y) * py_to_dp;
+        // Account for 10-14dp card top padding + ~5dp font ascent (~15-19dp ink distance);
+        // flag >21dp dead top padding (capped at <=48dp to avoid centered empty-state cards).
+        if hit_content && top_dead_dp > 21.0 && top_dead_dp <= 48.0 {
             findings.push(AuditFinding {
                 severity,
                 rule: "excessive-row-or-card-padding".to_string(),
                 ref_id: format!("card@y{:.0}dp", y_dp),
                 detail: format!(
-                    "card top border at y={:.0}dp has {:.1}dp dead vertical padding before first visible content (> 18dp; avoid stacking card top padding with 48dp action alignment)",
+                    "card top border at y={:.0}dp has {:.1}dp dead vertical padding before first visible content (> 21dp; avoid stacking card top padding with 48dp action alignment)",
                     y_dp, top_dead_dp
                 ),
             });
@@ -2418,15 +2539,20 @@ mod tests {
 
     #[test]
     fn density_rule_excessive_divider_gap_detects_post_divider_dead_space_and_toggle_dividers() {
-        // 320dpi => 2px/dp. Card background #121214, hairline #2e2e36 at y=200..202 (2px),
-        // then 36px (18dp > 12dp) dead card bg before white text ink at y=238..260.
+        // 160dpi => 1px = 1dp. Card background #121214:
+        // - Hairline #1 at y=120..122 with 16dp empty rows (normal 10dp row padding + font ascent) -> PASS
+        // - Hairline #2 at y=200..202 with 26dp empty rows (>21dp) before ink at y=228..246 -> FAIL
+        // - Hairline #3 at y=360..362 drawn between two Switch rows -> FAIL
         let mut img = RgbaImage::from_pixel(400, 600, image::Rgba([18, 18, 20, 255]));
+        paint_box(&mut img, 20, 120, 380, 122, [46, 46, 54, 255]); // clean 10dp-padded row below
+        paint_box(&mut img, 40, 138, 220, 154, [244, 244, 245, 255]); // 16dp below hairline -> OK
+
         paint_box(&mut img, 20, 200, 380, 202, [46, 46, 54, 255]); // 90% width hairline
-        paint_box(&mut img, 40, 238, 220, 260, [244, 244, 245, 255]); // content 18dp below
+        paint_box(&mut img, 40, 228, 220, 246, [244, 244, 245, 255]); // 26dp below hairline -> FAIL
 
         // Also place a hairline between two Switch rows at y=360..362.
         paint_box(&mut img, 20, 360, 380, 362, [46, 46, 54, 255]);
-        paint_box(&mut img, 40, 370, 200, 386, [244, 244, 245, 255]); // tight 4dp below switch divider
+        paint_box(&mut img, 40, 370, 200, 386, [244, 244, 245, 255]); // tight 8dp below switch divider
 
         let png = encode_png(&img);
         let sw = |id: &str, label: &str, top: i32, bottom: i32| -> UiNode {
@@ -2439,15 +2565,17 @@ mod tests {
             package: Some("com.example.app".to_string()),
             screen_width: 400,
             screen_height: 600,
-            total_raw_nodes: 2,
+            total_raw_nodes: 4,
             display_id: None,
             scale_factor: Some(1.0),
             coord_unit: None,
             blocking_dialog: None,
             keyboard_visible: false,
             nodes: vec![
+                make_node("top", "text", "Header", Rect::new(20, 60, 200, 80), false),
                 sw("s1", "Skip Inbox", 310, 358),
                 sw("s2", "Mark as read", 362, 410),
+                make_node("bot", "button", "Save", Rect::new(20, 500, 380, 548), true),
             ],
         };
 
@@ -2470,11 +2598,84 @@ mod tests {
         assert_eq!(
             div_hits.len(),
             2,
-            "expected 1 post-divider gap + 1 toggle-group divider finding, got: {div_hits:?}"
+            "expected 1 post-divider gap (y=200) + 1 toggle-group divider finding (and y=120 clean), got: {div_hits:?}"
         );
         assert!(div_hits.iter().all(|f| f.severity == AuditSeverity::Error));
         assert!(div_hits.iter().any(|f| f.detail.contains("empty background")));
         assert!(div_hits.iter().any(|f| f.detail.contains("toggle rows")));
+    }
+
+    #[test]
+    fn density_rules_ignore_modal_scrim_buttons_value_rows_and_sheet_titles() {
+        // 160dpi => 1px = 1dp.
+        // 1. Background behind a ModalBottomSheet (y=0..340) has a huge 30dp divider gap at y=160 -> MUST BE IGNORED.
+        // 2. Active ModalBottomSheet spans y=360..660 with:
+        //    - Sheet title "New Gmail Label" (y=380..406, 26dp tall) above an EditText (y=430..482, 24dp gap) -> MUST PASS.
+        //    - Key-value row "Loaded Data" (left) + "8 rules · 7 labels" (right) at y=500..520 above CTA at y=550 -> MUST PASS.
+        //    - 52dp solid blue CTA button "Create Label" at y=550..602 with centered text at y=570..586 (20dp from top) -> MUST PASS.
+        let mut img = RgbaImage::from_pixel(400, 700, image::Rgba([0, 0, 0, 255]));
+        // Dimmed background list behind modal scrim (above y=360) with a 30dp gap after divider:
+        paint_box(&mut img, 12, 100, 388, 300, [14, 14, 16, 255]);
+        paint_box(&mut img, 20, 160, 380, 162, [40, 40, 48, 255]);
+        paint_box(&mut img, 40, 194, 220, 210, [140, 140, 145, 255]);
+        // Active modal sheet surface at y=360..680:
+        paint_box(&mut img, 0, 360, 400, 680, [12, 12, 14, 255]);
+        paint_box(&mut img, 24, 380, 220, 406, [244, 244, 245, 255]);
+        // Solid blue 52dp CTA button at y=550..602 with centered white text at y=570..586:
+        paint_box(&mut img, 20, 550, 380, 602, [37, 99, 235, 255]);
+        paint_box(&mut img, 130, 570, 270, 586, [255, 255, 255, 255]);
+        let png = encode_png(&img);
+
+        let mut title = make_node("t_sheet", "text", "New Gmail Label", Rect::new(20, 380, 240, 406), false);
+        title.depth = 2;
+        let mut input = make_node("i_name", "textfield", "Label name", Rect::new(20, 430, 380, 482), true);
+        input.editable = true;
+        input.class_name = "android.widget.EditText".to_string();
+        let mut kv_key = make_node("k1", "text", "Loaded Data", Rect::new(24, 500, 150, 520), false);
+        kv_key.depth = 2;
+        let mut kv_val = make_node("v1", "text", "8 rules · 7 labels", Rect::new(220, 500, 376, 520), false);
+        kv_val.depth = 2;
+        let cta = make_node("b_cta", "button", "Create Label", Rect::new(20, 550, 380, 602), true);
+
+        let snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.app".to_string()),
+            screen_width: 400,
+            screen_height: 700,
+            total_raw_nodes: 5,
+            display_id: None,
+            scale_factor: Some(1.0),
+            coord_unit: None,
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![title, input, kv_key, kv_val, cta],
+        };
+
+        let report = audit_mobile_ui_with_options(
+            &snap,
+            160,
+            Some(&png),
+            400,
+            700,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        let density_hits: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.rule.as_str(),
+                    "excessive-divider-gap" | "excessive-row-or-card-padding"
+                )
+            })
+            .collect();
+        assert!(
+            density_hits.is_empty(),
+            "expected zero false positives on modal sheet scrim / CTA button / ZincValueRow / sheet title, got: {density_hits:?}"
+        );
     }
 
     #[test]
