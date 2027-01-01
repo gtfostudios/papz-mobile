@@ -760,6 +760,8 @@ struct RawAxEnvelope {
     screen_height: Option<u32>,
     #[serde(default)]
     scale_factor: Option<f32>,
+    #[serde(default, alias = "orientation")]
+    interface_orientation: Option<String>,
     #[serde(default)]
     keyboard_visible: bool,
     #[serde(default)]
@@ -807,9 +809,73 @@ struct AxWalkState {
     total_raw_nodes: usize,
     max_right: i32,
     max_bottom: i32,
+    /// Optional `(screen_width, screen_height)` for rotating unrotated 180-degree SpringBoard
+    /// accessibility bounds into upright `PortraitUpsideDown` interface/touch coordinates.
+    rotate_180: Option<(i32, i32)>,
     keyboard_visible: bool,
     blocking_dialog: Option<String>,
     nodes: Vec<UiNode>,
+}
+
+fn is_portrait_upside_down(orientation: Option<&str>) -> bool {
+    orientation.is_some_and(|raw| {
+        let norm = raw.trim().to_ascii_lowercase();
+        matches!(norm.as_str(), "portrait_upside_down" | "portraitupsidedown")
+    })
+}
+
+fn has_upright_status_bar(elem: &RawAxElement, screen_h: i32) -> bool {
+    let short_type = strip_xcui_prefix(&elem.element_type);
+    let is_status_bar = short_type.eq_ignore_ascii_case("StatusBar")
+        || elem.identifier.eq_ignore_ascii_case("StatusBarLegibilityShadow");
+    if is_status_bar {
+        if let Some(f) = &elem.frame {
+            if f.width > 0.0 && f.height > 0.0 {
+                let top = f.y.round() as i32;
+                let bottom = (f.y + f.height).round() as i32;
+                if top >= 0 && top < screen_h / 4 && bottom <= screen_h / 3 {
+                    return true;
+                }
+            }
+        }
+    }
+    elem.children
+        .iter()
+        .any(|c| has_upright_status_bar(c, screen_h))
+}
+
+/// Returns `true` when SpringBoard AX frames must be rotated 180 degrees to align with
+/// upright `PortraitUpsideDown` screenshots and `XCUICoordinate` touch dispatch.
+fn should_rotate_180_springboard_bounds(
+    bundle_id: Option<&str>,
+    orientation: Option<&str>,
+    root: &RawAxElement,
+    screen_w: u32,
+    screen_h: u32,
+) -> bool {
+    if screen_w == 0 || screen_h == 0 {
+        return false;
+    }
+    if !bundle_id.is_some_and(|b| b.eq_ignore_ascii_case("com.apple.springboard")) {
+        return false;
+    }
+    if !is_portrait_upside_down(orientation) {
+        return false;
+    }
+    // Guard against future iOS versions where SpringBoard already reports upright frames.
+    !has_upright_status_bar(root, screen_h as i32)
+}
+
+fn rotate_rect_180(bounds: Rect, screen_w: i32, screen_h: i32) -> Rect {
+    if bounds.is_empty() {
+        return bounds;
+    }
+    Rect::new(
+        screen_w - bounds.right,
+        screen_h - bounds.bottom,
+        screen_w - bounds.left,
+        screen_h - bounds.top,
+    )
 }
 
 /// Converts an iOS accessibility JSON tree produced by `PapzIosRunner` into a normalized
@@ -821,6 +887,8 @@ struct AxWalkState {
 ///   `text_field`, `switch`, `checkbox`, `text`, `image`, `list`, `list_item`, `link`, `tab`,
 ///   `slider`, `dialog`, `view`).
 /// - Preserves logical point (`pt`) bounding boxes with `CoordUnit::LogicalPt` and `scale_factor`.
+/// - Normalizes SpringBoard's unrotated portrait-up AX frames when `interface_orientation` is
+///   `portrait_upside_down` so snapshot bounds match screenshots and touch coordinates.
 ///
 /// # Errors
 /// Returns [`IosError::Json`] or [`IosError::Protocol`] if the JSON cannot be parsed.
@@ -828,25 +896,34 @@ pub fn parse_ios_ax_tree_json(json: &str, scale_factor: f32) -> Result<UiSnapsho
     let raw_val: serde_json::Value = serde_json::from_str(json)?;
 
     // Support both `{ bundle_id, screen_width, ..., root: {...} }` envelopes and bare root elements.
-    let (bundle_id, explicit_w, explicit_h, env_scale, init_kb, init_dialog, root_elem) =
-        if raw_val.get("root").is_some() {
-            let env: RawAxEnvelope = serde_json::from_value(raw_val)?;
-            let root = env.root.ok_or_else(|| {
-                IosError::Protocol("iOS AX snapshot envelope has null root".to_string())
-            })?;
-            (
-                env.bundle_id,
-                env.screen_width.unwrap_or(0),
-                env.screen_height.unwrap_or(0),
-                env.scale_factor,
-                env.keyboard_visible,
-                env.blocking_dialog,
-                root,
-            )
-        } else {
-            let root: RawAxElement = serde_json::from_value(raw_val)?;
-            (None, 0, 0, None, false, None, root)
-        };
+    let (
+        bundle_id,
+        explicit_w,
+        explicit_h,
+        env_scale,
+        interface_orientation,
+        init_kb,
+        init_dialog,
+        root_elem,
+    ) = if raw_val.get("root").is_some() {
+        let env: RawAxEnvelope = serde_json::from_value(raw_val)?;
+        let root = env.root.ok_or_else(|| {
+            IosError::Protocol("iOS AX snapshot envelope has null root".to_string())
+        })?;
+        (
+            env.bundle_id,
+            env.screen_width.unwrap_or(0),
+            env.screen_height.unwrap_or(0),
+            env.scale_factor,
+            env.interface_orientation,
+            env.keyboard_visible,
+            env.blocking_dialog,
+            root,
+        )
+    } else {
+        let root: RawAxElement = serde_json::from_value(raw_val)?;
+        (None, 0, 0, None, None, false, None, root)
+    };
 
     let effective_scale = env_scale
         .filter(|s| s.is_finite() && *s > 0.0)
@@ -858,11 +935,24 @@ pub fn parse_ios_ax_tree_json(json: &str, scale_factor: f32) -> Result<UiSnapsho
             }
         });
 
+    let rotate_180 = if should_rotate_180_springboard_bounds(
+        bundle_id.as_deref(),
+        interface_orientation.as_deref(),
+        &root_elem,
+        explicit_w,
+        explicit_h,
+    ) {
+        Some((explicit_w as i32, explicit_h as i32))
+    } else {
+        None
+    };
+
     let mut state = AxWalkState {
         bundle_id: bundle_id.clone().unwrap_or_default(),
         total_raw_nodes: 0,
         max_right: explicit_w as i32,
         max_bottom: explicit_h as i32,
+        rotate_180,
         keyboard_visible: init_kb,
         blocking_dialog: init_dialog,
         nodes: Vec::with_capacity(64),
@@ -908,13 +998,17 @@ fn walk_ax_element(elem: &RawAxElement, depth: u16, state: &mut AxWalkState) {
         return;
     }
 
-    let bounds = elem.frame.as_ref().map_or(Rect::default(), |f| {
+    let raw_bounds = elem.frame.as_ref().map_or(Rect::default(), |f| {
         let left = f.x.round() as i32;
         let top = f.y.round() as i32;
         let right = (f.x + f.width).round() as i32;
         let bottom = (f.y + f.height).round() as i32;
         Rect::new(left, top, right, bottom)
     });
+    let bounds = match state.rotate_180 {
+        Some((sw, sh)) => rotate_rect_180(raw_bounds, sw, sh),
+        None => raw_bounds,
+    };
     if bounds.right > state.max_right {
         state.max_right = bounds.right;
     }
@@ -1298,5 +1392,100 @@ mod tests {
         assert_eq!(stt.engine, "SpeechAnalyzer");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn rotates_springboard_bounds_180_in_portrait_upside_down() {
+        let ax_json = r#"{
+  "bundle_id": "com.apple.springboard",
+  "screen_width": 768,
+  "screen_height": 1024,
+  "scale_factor": 2.0,
+  "interface_orientation": "portrait_upside_down",
+  "root": {
+    "element_type": "XCUIElementTypeApplication",
+    "frame": { "x": 0, "y": 0, "width": 768, "height": 1024 },
+    "children": [
+      {
+        "element_type": "XCUIElementTypeImage",
+        "identifier": "StatusBarLegibilityShadow",
+        "hittable": true,
+        "frame": { "x": 318, "y": 949, "width": 450, "height": 75 }
+      },
+      {
+        "element_type": "XCUIElementTypeIcon",
+        "identifier": "Settings",
+        "label": "Settings",
+        "hittable": true,
+        "frame": { "x": 392, "y": 41, "width": 80, "height": 80 }
+      },
+      {
+        "element_type": "XCUIElementTypeStaticText",
+        "label": "2:07 PM",
+        "frame": { "x": 716, "y": 1007, "width": 46, "height": 15 }
+      }
+    ]
+  }
+}"#;
+        let snap = parse_ios_ax_tree_json(ax_json, 2.0).unwrap();
+        let settings = snap.nodes.iter().find(|n| n.label == "Settings").unwrap();
+        assert_eq!(settings.bounds, Rect::new(296, 903, 376, 983));
+        assert_eq!(settings.bounds.center(), (336, 943));
+
+        let clock = snap.nodes.iter().find(|n| n.label == "2:07 PM").unwrap();
+        assert_eq!(clock.bounds, Rect::new(6, 2, 52, 17));
+    }
+
+    #[test]
+    fn skips_180_rotation_for_non_springboard_or_already_upright_trees() {
+        let safari_json = r#"{
+  "bundle_id": "com.apple.mobilesafari",
+  "screen_width": 768,
+  "screen_height": 1024,
+  "scale_factor": 2.0,
+  "interface_orientation": "portrait_upside_down",
+  "root": {
+    "element_type": "XCUIElementTypeApplication",
+    "frame": { "x": 0, "y": 0, "width": 768, "height": 1024 },
+    "children": [
+      {
+        "element_type": "XCUIElementTypeButton",
+        "identifier": "SidebarButton",
+        "label": "Bookmarks",
+        "hittable": true,
+        "frame": { "x": 20, "y": 24, "width": 39, "height": 43 }
+      }
+    ]
+  }
+}"#;
+        let safari = parse_ios_ax_tree_json(safari_json, 2.0).unwrap();
+        assert_eq!(safari.nodes[0].bounds, Rect::new(20, 24, 59, 67));
+
+        let already_upright_sb = r#"{
+  "bundle_id": "com.apple.springboard",
+  "screen_width": 768,
+  "screen_height": 1024,
+  "scale_factor": 2.0,
+  "interface_orientation": "portrait_upside_down",
+  "root": {
+    "element_type": "XCUIElementTypeApplication",
+    "frame": { "x": 0, "y": 0, "width": 768, "height": 1024 },
+    "children": [
+      {
+        "element_type": "XCUIElementTypeStatusBar",
+        "frame": { "x": 0, "y": 0, "width": 768, "height": 24 }
+      },
+      {
+        "element_type": "XCUIElementTypeIcon",
+        "label": "Settings",
+        "hittable": true,
+        "frame": { "x": 296, "y": 903, "width": 80, "height": 80 }
+      }
+    ]
+  }
+}"#;
+        let sb = parse_ios_ax_tree_json(already_upright_sb, 2.0).unwrap();
+        let settings = sb.nodes.iter().find(|n| n.label == "Settings").unwrap();
+        assert_eq!(settings.bounds, Rect::new(296, 903, 376, 983));
     }
 }

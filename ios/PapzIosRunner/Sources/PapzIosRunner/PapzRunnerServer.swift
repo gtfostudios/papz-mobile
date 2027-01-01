@@ -596,6 +596,7 @@ public final class PapzRunnerServer {
             "voice_stt",
             "objc_exception_guard",
             "clipboard_nonblocking",
+            "visible_first_ax",
         ]
         if papz_ax_snapshot_limits_active() {
             capabilities.append("ax_depth_cap")
@@ -689,12 +690,14 @@ public final class PapzRunnerServer {
                 ])
             }
 
-            // 3. Serialize bounded tree with per-node autorelease pools and finite-rect validation.
+            // 3. Serialize bounded tree with visible-first child prioritization, per-node
+            //    autorelease pools, and finite-rect validation.
             var remainingBudget = nodeCap
             let snapDict = self.serializeSnapshot(
                 rootSnap,
                 depth: 0,
                 maxDepth: depthCap,
+                maxChildren: childCap,
                 viewport: viewport,
                 remainingNodes: &remainingBudget
             )
@@ -1553,15 +1556,31 @@ public final class PapzRunnerServer {
         _ snap: XCUIElementSnapshot,
         depth: Int,
         maxDepth: Int,
+        maxChildren: Int,
         viewport: CGRect,
         remainingNodes: inout Int
     ) -> [String: Any] {
         remainingNodes = max(0, remainingNodes - 1)
-        let children = snap.children
+        let rawChildren = snap.children
+        // Prioritize on-screen visible cells ahead of off-screen rows in long UITableView /
+        // UICollectionView / ScrollView containers before capping to maxChildren or node budget.
+        let orderedChildren: [XCUIElementSnapshot]
+        if rawChildren.count > 1 && (
+            rawChildren.count > maxChildren ||
+            rawChildren.count > remainingNodes ||
+            snap.elementType == .table ||
+            snap.elementType == .collectionView ||
+            snap.elementType == .scrollView
+        ) {
+            let prioritized = papz_prioritize_visible_children(rawChildren as NSArray, viewport, maxChildren)
+            orderedChildren = prioritized as? [XCUIElementSnapshot] ?? rawChildren
+        } else {
+            orderedChildren = rawChildren
+        }
         var serializedChildren: [[String: Any]] = []
         if depth < maxDepth && remainingNodes > 0 {
-            serializedChildren.reserveCapacity(min(children.count, remainingNodes))
-            for child in children {
+            serializedChildren.reserveCapacity(min(orderedChildren.count, remainingNodes))
+            for child in orderedChildren {
                 if remainingNodes <= 0 { break }
                 // Drain transient Obj-C snapshots/strings per child to prevent Jetsam OOM on 2 GiB iPads.
                 let childDict: [String: Any] = autoreleasepool {
@@ -1569,6 +1588,7 @@ public final class PapzRunnerServer {
                         child,
                         depth: depth + 1,
                         maxDepth: maxDepth,
+                        maxChildren: maxChildren,
                         viewport: viewport,
                         remainingNodes: &remainingNodes
                     )
@@ -1596,7 +1616,7 @@ public final class PapzRunnerServer {
         let isVisible: Bool
         if cachedVisible == 0 {
             isVisible = false
-        } else if children.isEmpty && !intersectsViewport {
+        } else if rawChildren.isEmpty && !intersectsViewport {
             isVisible = false
         } else {
             isVisible = true

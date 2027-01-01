@@ -7293,6 +7293,26 @@ fn print_ch_queue(mode: OutputMode, snap: &BrokerStatusSnapshot) -> Result<()> {
     Ok(())
 }
 
+fn resolve_ios_udid_alias(sess: &MobileSession, explicit: Option<&str>) -> Option<String> {
+    let raw = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| sess.active_serial())?;
+    let inv = sess.load_inventory();
+    if let Some(entry) = inv.find(raw) {
+        if let Some(udid) = entry
+            .udid
+            .as_deref()
+            .or(entry.serial.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(udid.to_string());
+        }
+    }
+    Some(raw.to_string())
+}
+
 async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMode) -> Result<()> {
     match action {
         IosAction::Devices => {
@@ -7460,7 +7480,8 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
             }
         }
         IosAction::Info { udid } => {
-            let report = inspect_ios_device_info(&udid).await?;
+            let resolved_udid = resolve_ios_udid_alias(sess, Some(&udid)).unwrap_or(udid);
+            let report = inspect_ios_device_info(&resolved_udid).await?;
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputMode::Ai => {
@@ -7535,9 +7556,10 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
             timeout_secs,
             daemon,
         } => {
+            let resolved_udid = resolve_ios_udid_alias(sess, udid.as_deref());
             Box::pin(run_ios_start(
                 sess,
-                udid,
+                resolved_udid,
                 bundle_id,
                 ddi_dir,
                 port,
@@ -7548,22 +7570,32 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
             .await?;
         }
         IosAction::Status { udid } => {
-            Box::pin(run_ios_status(udid.as_deref().or(sess.active_serial()), mode)).await?;
+            let resolved_udid = resolve_ios_udid_alias(sess, udid.as_deref());
+            Box::pin(run_ios_status(resolved_udid.as_deref(), mode)).await?;
         }
         IosAction::Stop { udid, all } => {
-            run_ios_stop(udid.as_deref(), all, mode)?;
+            let resolved_udid = if all && udid.is_none() {
+                None
+            } else {
+                resolve_ios_udid_alias(sess, udid.as_deref())
+            };
+            run_ios_stop(resolved_udid.as_deref(), all, mode)?;
         }
         IosAction::Apps { udid, app_type } => {
-            Box::pin(run_ios_apps(sess, udid, &app_type, mode)).await?;
+            let resolved_udid = resolve_ios_udid_alias(sess, udid.as_deref());
+            Box::pin(run_ios_apps(sess, resolved_udid, &app_type, mode)).await?;
         }
         IosAction::DvtShot { out, udid } => {
-            Box::pin(run_ios_dvt_shot(sess, out, udid, mode)).await?;
+            let resolved_udid = resolve_ios_udid_alias(sess, udid.as_deref());
+            Box::pin(run_ios_dvt_shot(sess, out, resolved_udid, mode)).await?;
         }
         IosAction::Webviews { udid } => {
-            Box::pin(run_ios_webviews(sess, udid, mode)).await?;
+            let resolved_udid = resolve_ios_udid_alias(sess, udid.as_deref());
+            Box::pin(run_ios_webviews(sess, resolved_udid, mode)).await?;
         }
         IosAction::WebkitBridge { udid, bind } => {
-            Box::pin(run_ios_webkit_bridge(sess, udid, &bind, mode)).await?;
+            let resolved_udid = resolve_ios_udid_alias(sess, udid.as_deref());
+            Box::pin(run_ios_webkit_bridge(sess, resolved_udid, &bind, mode)).await?;
         }
         IosAction::SignCheck { ipa, profile } => {
             run_ios_sign_check_cmd(ipa.as_deref(), profile.as_deref(), mode)?;

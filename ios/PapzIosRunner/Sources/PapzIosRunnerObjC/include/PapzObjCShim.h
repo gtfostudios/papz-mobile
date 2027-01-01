@@ -1,3 +1,4 @@
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -64,6 +65,12 @@ NSInteger papz_application_interface_orientation(id application);
 ///
 /// @return `1` if true, `0` if false, or `-1` if the attribute is not cached.
 NSInteger papz_snapshot_cached_bool_attribute(id snapshot, NSString *key);
+
+/// Stably prioritizes visible / viewport-intersecting `XCUIElementSnapshot` children ahead of
+/// off-screen siblings before applying `maxChildren` capping (prevents long `UITableView` /
+/// `UICollectionView` lists from exhausting child or node budgets on scrolled-past cells).
+/// Pass `maxChildren <= 0` to prioritize without truncating.
+NSArray *papz_prioritize_visible_children(NSArray *children, CGRect viewport, NSInteger maxChildren);
 
 /// Attempts to synthesize a two-finger pinch centered at logical point `(cx, cy)` using
 /// runtime-guarded `XCPointerEventPath` / `XCSynthesizedEventRecord` selectors.

@@ -267,6 +267,19 @@ If you attach an iPhone or iPad directly into WSL2 via `usbipd-win` and run stoc
 1. **Patch `usbmuxd` inside WSL2:** Lower `USB_MTU` to `49136` (not a multiple of 65536) and split any outgoing USB bulk transfer whose length is a multiple of `512` bytes into two transfers of `(n - 1)` bytes followed by `1` byte so no write lands on a 512-byte packet boundary.
 2. **Avoid `usbipd-win` entirely (recommended for multi-machine labs):** Plug the iPhone/iPad into a native Linux or macOS host (or any SBC on your LAN), run `papz-mobile serve` there, and connect from WSL2 over pinned TLS 1.3 via `--remote tls://<host>:8469` (Section 7).
 
+### 6.4 iOS Readiness Audit and Windows/WSL2 Reboot Resilience Helpers
+
+Two helper scripts in `scripts/` streamline dedicated iOS/iPadOS lab setups:
+
+- **iOS/iPadOS readiness audit (`scripts/provision-ios-dev.sh`):** Read-only check verifying `usbmuxd` device visibility, Personalized DDI cache health (`ios ddi-status`), signing tools/expiry (`ios sign-check`), managed `PapzIosRunner` status, and printing the verified on-device iOS/iPadOS QA tuning checklist:
+  ```bash
+  bash scripts/provision-ios-dev.sh -s <udid-or-alias> [--ipa ./PapzIosRunner-signed.ipa] [--check-webviews]
+  ```
+- **Windows + WSL2 `usbipd` + `portproxy` auto-rebind (`scripts/wsl2-usbipd-farm-rebind.ps1`):** Run from an elevated Windows PowerShell prompt (or register in Windows Task Scheduler on boot/logon) to re-attach Apple/Android USB devices into WSL2, update `netsh interface portproxy` to the current dynamic WSL2 IPv4 address, and scope the Windows Defender Firewall rule to `LocalSubnet`:
+  ```powershell
+  .\scripts\wsl2-usbipd-farm-rebind.ps1 -FarmPort 8469 -AllowedSubnet LocalSubnet
+  ```
+
 ---
 
 ## 7. LAN Device Farm Setup (`papz-mobile serve` and `--remote`)

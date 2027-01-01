@@ -567,6 +567,71 @@ NSInteger papz_snapshot_cached_bool_attribute(id snapshot, NSString *key) {
     return -1;
 }
 
+static BOOL papz_snapshot_is_prioritized_visible(id snapshot, CGRect viewport) {
+    @try {
+        NSInteger cachedVisible = papz_snapshot_cached_bool_attribute(snapshot, @"XC_kAXXCAttributeIsVisible");
+        if (cachedVisible < 0) {
+            cachedVisible = papz_snapshot_cached_bool_attribute(snapshot, @"isVisible");
+        }
+        if (cachedVisible == 0) {
+            return NO;
+        }
+        if ([snapshot respondsToSelector:@selector(frame)]) {
+            CGRect frame = ((CGRect (*)(id, SEL))objc_msgSend)(snapshot, @selector(frame));
+            BOOL finite = isfinite(frame.origin.x) && isfinite(frame.origin.y) &&
+                          isfinite(frame.size.width) && isfinite(frame.size.height);
+            if (finite && frame.size.width > 0.0 && frame.size.height > 0.0) {
+                if (CGRectIsEmpty(viewport)) {
+                    return YES;
+                }
+                return CGRectIntersectsRect(viewport, frame);
+            }
+        }
+        return cachedVisible == 1;
+    } @catch (NSException *ignored) {
+        (void)ignored;
+        return NO;
+    }
+}
+
+NSArray *papz_prioritize_visible_children(NSArray *children, CGRect viewport, NSInteger maxChildren) {
+    if (children == nil || children.count <= 1) {
+        return children ?: @[];
+    }
+    @try {
+        NSUInteger limit = maxChildren > 0 ? (NSUInteger)maxChildren : children.count;
+        NSMutableArray *visible = [NSMutableArray arrayWithCapacity:MIN(children.count, limit)];
+        NSMutableArray *offscreen = [NSMutableArray arrayWithCapacity:MIN(children.count, limit)];
+
+        for (id child in children) {
+            if (papz_snapshot_is_prioritized_visible(child, viewport)) {
+                [visible addObject:child];
+                if (visible.count >= limit) {
+                    return [visible copy];
+                }
+            } else if (visible.count + offscreen.count < limit) {
+                [offscreen addObject:child];
+            }
+        }
+
+        if (visible.count == 0) {
+            return offscreen.count <= limit
+                ? [offscreen copy]
+                : [offscreen subarrayWithRange:NSMakeRange(0, limit)];
+        }
+
+        NSUInteger remaining = limit > visible.count ? (limit - visible.count) : 0;
+        if (remaining > 0 && offscreen.count > 0) {
+            NSUInteger take = MIN(remaining, offscreen.count);
+            [visible addObjectsFromArray:[offscreen subarrayWithRange:NSMakeRange(0, take)]];
+        }
+        return [visible copy];
+    } @catch (NSException *ignored) {
+        (void)ignored;
+        return children;
+    }
+}
+
 // MARK: - Coordinate-Centered Two-Finger Pinch
 
 BOOL papz_perform_two_finger_pinch(
