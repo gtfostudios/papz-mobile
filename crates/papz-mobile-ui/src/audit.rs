@@ -623,23 +623,31 @@ fn check_stacked_filter_chips(
         if top_dp > vp_h_dp * 0.85 {
             continue;
         }
-        let text = if !node.label.trim().is_empty() {
-            node.label.trim()
+        let visible_label = node.label.trim();
+        let text = if !visible_label.is_empty() {
+            visible_label
         } else {
             node.content_desc.trim()
         };
-        let is_chip_role = node.checkable
+        let is_explicit_chip = node.checkable
             || node.selected
             || matches!(
                 role_lc.as_str(),
-                "checkbox" | "radio" | "tab" | "button" | "toggle" | "chip"
+                "checkbox" | "radio" | "tab" | "toggle" | "chip"
             );
-        if is_chip_role
+        // Plain button-role chips must have a visible text label and compact pill width
+        // (56dp..44% viewport width) so 2x2 half-width action CTA grids (e.g. Resume + Cast to TV)
+        // and square 48x48dp icon transport buttons (Rewind/Pause/Forward/Stop) are never flagged.
+        let is_compact_button_pill = role_lc == "button"
+            && !visible_label.is_empty()
+            && f64::from(w_dp) >= 56.0
+            && f64::from(w_dp) <= (vp_w_dp * 0.44).min(180.0);
+        if (is_explicit_chip || is_compact_button_pill)
             && !text.is_empty()
             && text.chars().count() <= 32
             && w_dp >= 36.0
             && f64::from(w_dp) <= (vp_w_dp * 0.72).min(240.0)
-            && (28.0..=60.0).contains(&h_dp)
+            && (28.0..=56.0).contains(&h_dp)
         {
             by_depth.entry(node.depth).or_default().push(node);
         }
@@ -651,12 +659,13 @@ fn check_stacked_filter_chips(
         }
         peers.sort_by_key(|n| (n.bounds.top, n.bounds.left));
 
-        // Partition into vertically contiguous spatial clusters (gap <= 24dp).
+        // Partition into tight vertically contiguous spatial clusters (row gap <= 16dp) so
+        // unrelated controls (e.g. transport bar + bottom nav) are never merged together.
         let mut clusters: Vec<Vec<&UiNode>> = Vec::new();
         for node in peers {
             let attach = clusters.last().is_some_and(|cluster| {
                 let max_bottom = cluster.iter().map(|n| n.bounds.bottom).max().unwrap_or(0);
-                px_to_dp(node.bounds.top - max_bottom, density_dpi) <= 24.0
+                px_to_dp(node.bounds.top - max_bottom, density_dpi) <= 16.0
             });
             if attach {
                 if let Some(cluster) = clusters.last_mut() {
@@ -2462,6 +2471,48 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == "stacked-filter-chips"));
+
+        // Negative 2: 2x2 half-width action CTA grid (Resume / Cast to TV / Saved / Mark Seen)
+        // and 48x48dp icon-only transport buttons must NOT trigger stacked-filter-chips.
+        let icon_btn = |id: &str, desc: &str, rect: Rect| -> UiNode {
+            let mut n = make_node(id, "button", "", rect, true);
+            n.content_desc = desc.to_string();
+            n
+        };
+        let cta_and_transport = UiSnapshot {
+            nodes: vec![
+                // 2x2 action grid: each 188dp wide (~46% of 410dp viewport), 48dp tall.
+                make_node("a1", "button", "Resume", Rect::new(24, 200, 400, 296), true),
+                make_node("a2", "button", "Cast to TV", Rect::new(420, 200, 796, 296), true),
+                make_node("a3", "button", "Saved", Rect::new(24, 316, 400, 412), true),
+                make_node("a4", "button", "Mark Seen", Rect::new(420, 316, 796, 412), true),
+                // 48x48dp icon transport controls (96x96px @ 320dpi).
+                icon_btn("p1", "Rewind 15s", Rect::new(40, 1200, 136, 1296)),
+                icon_btn("p2", "Pause", Rect::new(152, 1200, 248, 1296)),
+                icon_btn("p3", "Forward 15s", Rect::new(264, 1200, 360, 1296)),
+                icon_btn("p4", "Stop", Rect::new(376, 1200, 472, 1296)),
+            ],
+            ..clean_snap
+        };
+        let cta_report = audit_mobile_ui_with_options(
+            &cta_and_transport,
+            320,
+            None,
+            820,
+            1800,
+            AuditOptions {
+                include_wcag: false,
+                strict_density: true,
+            },
+        );
+        assert!(
+            !cta_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "stacked-filter-chips"),
+            "2x2 CTA grid and icon transport bar must not trigger stacked-filter-chips, got: {:?}",
+            cta_report.findings
+        );
     }
 
     #[test]
