@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Fast #![forbid(unsafe_code)] Rust mobile automation MCP server and --ai QA CLI for Android (USB/Wireless) and future iOS dev devices"
+description = "Fast #![forbid(unsafe_code)] Rust mobile automation MCP server and --ai QA CLI for Android (USB/Wireless/Emulator) and iOS (Simulator/USB) dev devices"
 
 [[bin]]
 name = "papz-mobile"
@@ -18,6 +18,7 @@ papz-mobile-adb.workspace = true
 papz-mobile-core.workspace = true
 papz-mobile-emu.workspace = true
 papz-mobile-flutter.workspace = true
+papz-mobile-ios.workspace = true
 papz-mobile-media.workspace = true
 papz-mobile-proto.workspace = true
 papz-mobile-ui.workspace = true

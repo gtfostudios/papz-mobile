@@ -1049,6 +1049,7 @@ dependencies = [
  "papz-mobile-core",
  "papz-mobile-emu",
  "papz-mobile-flutter",
+ "papz-mobile-ios",
  "papz-mobile-media",
  "papz-mobile-proto",
  "papz-mobile-ui",
@@ -1103,6 +1104,20 @@ dependencies = [
  "thiserror 2.0.28",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "papz-mobile-ios"
+version = "0.1.8"
+dependencies = [
+ "base64",
+ "bytes",
+ "papz-mobile-core",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.28",
+ "tokio",
 ]
 
 [[package]]

@@ -2,25 +2,29 @@
 //!
 //! Invariant: `stdout` is strictly reserved for MCP JSON-RPC frames; all diagnostics go to `stderr`.
 //! Supports modular `--caps` profiles (`core` = 20 tools by default, plus opt-in `device`,
-//! `flutter`, `webview`, `media`, `perf`, or `all` = 43 tools) and `--mode code` (2-tool batch profile).
+//! `flutter`, `webview`, `media`, `perf`, or `all` = 45 tools) and `--mode code` (2-tool batch profile).
 
 use crate::session::{
-    AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, MobileSession, VoiceSpeakRequest,
+    inspect_ios_ddi_status, inspect_ios_device_info, parse_ios_runner_client, run_fleet_suites,
+    AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions,
+    MobileSession, VoiceSpeakRequest,
 };
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use papz_mobile_adb::AudioUsage;
 use papz_mobile_core::{
-    default_lease_store_path, parse_duration_secs, CidrSet, CropRegion, LeaseScope,
-    SessionLeaseStore, SwipeDirection, VirtualDisplaySpec,
+    default_fleet_lock_dir, default_lease_store_path, list_active_locks, parse_duration_secs,
+    reap_stale_locks, CidrSet, CropRegion, LeaseScope, SessionLeaseStore, SwipeDirection,
+    VirtualDisplaySpec, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::EmulatorSensor;
+use papz_mobile_ios::{discover_ios_devices, simctl as ios_simctl};
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status, request_and_wait_lease,
     request_companion_lease, DiscoverOptions, LeaseRequestParams, PairedDeviceRecord,
     PairedDeviceStore, COMPANION_DEFAULT_PORT,
 };
-use papz_mobile_ui::{CompactDelta, UiSelector};
+use papz_mobile_ui::{format_snapshot, CompactDelta, UiSelector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -396,7 +400,7 @@ fn core_tool_defs() -> Vec<Value> {
     vec![
         tool_def(
             "mobile_devices",
-            "List connected USB, Wireless ADB, and Emulator mobile devices.",
+            "List connected Android (USB, Wireless ADB, Emulator) and iOS (Simulator, USB usbmuxd) mobile devices.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool_def(
@@ -806,6 +810,73 @@ fn device_tool_defs() -> Vec<Value> {
                     "speed_mps": { "type": "number", "default": 10.0, "description": "Interpolation speed in m/s (action=gpx_play)" },
                     "step_ms": { "type": "integer", "default": 500, "description": "Fix interval in ms (action=gpx_play)" },
                     "max_points": { "type": "integer", "default": 50, "minimum": 1, "maximum": 5000, "description": "Maximum GPS fixes to play (action=gpx_play)" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_ios_control",
+            "Inspect and control iOS Simulators, USB usbmuxd/lockdownd devices, local Personalized DDI caches, and PapzIosRunner XCTest endpoints.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "devices",
+                            "ddi_status",
+                            "info",
+                            "sim_boot",
+                            "sim_shutdown",
+                            "sim_demo_bar",
+                            "runner_health",
+                            "runner_snap"
+                        ]
+                    },
+                    "udid": { "type": "string", "description": "iOS Simulator or physical USB device UDID (required for info/sim_boot/sim_shutdown/sim_demo_bar)" },
+                    "runner_addr": { "type": "string", "default": "127.0.0.1:8468", "description": "PapzIosRunner endpoint (127.0.0.1:<port> or usb:<device_id>[:<port>])" },
+                    "scale_factor": { "type": "number", "default": 3.0, "description": "Logical-point scale factor for action=runner_snap" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_fleet",
+            "Inspect or reap cross-process RAII device fleet locks, or run TOML test suites concurrently across multiple devices in shard or broadcast mode.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["locks", "reap", "run"]
+                    },
+                    "suites": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "TOML suite file paths to execute (required for action=run)"
+                    },
+                    "devices": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional explicit target device serials (auto-discovers online Android devices if omitted)"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["shard", "broadcast"],
+                        "default": "shard",
+                        "description": "Suite distribution strategy across devices (action=run)"
+                    },
+                    "lock_ttl_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 600,
+                        "description": "Per-device RAII fleet lock TTL in seconds (action=run)"
+                    },
+                    "continue_on_error": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Continue remaining steps/suites/devices after a failure (action=run)"
+                    }
                 }
             }),
         ),
@@ -1225,6 +1296,12 @@ async fn dispatch_tool(
         "mobile_device_simulate" => {
             return Box::pin(dispatch_device_simulate(args, serial, session)).await;
         }
+        "mobile_ios_control" => {
+            return Box::pin(dispatch_ios_control(args, session)).await;
+        }
+        "mobile_fleet" => {
+            return Box::pin(dispatch_fleet(args, session)).await;
+        }
         "mobile_voice_speak" | "mobile_audio_capture" | "mobile_camera_inject" => {
             return Box::pin(dispatch_voice_media(name, args, serial, session)).await;
         }
@@ -1259,7 +1336,7 @@ async fn dispatch_tool(
 
     match name {
         "mobile_devices" => {
-            let devs = sess.list_devices().await?;
+            let devs = sess.list_all_devices().await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&devs)?)])
         }
         "mobile_connect" => {
@@ -2655,6 +2732,205 @@ async fn dispatch_device_simulate(
     }
 }
 
+async fn dispatch_ios_control(
+    args: &Value,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'action'"))?;
+    let udid = args.get("udid").and_then(Value::as_str);
+    let runner_addr = args
+        .get("runner_addr")
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1:8468");
+
+    let (read_only, max_snapshot_chars) = {
+        let sess = session.lock().await;
+        (sess.policy.read_only, sess.config.capture.max_snapshot_chars)
+    };
+
+    match action {
+        "devices" => {
+            let devs = discover_ios_devices().await;
+            Ok(vec![text_block(serde_json::to_string_pretty(&devs)?)])
+        }
+        "ddi_status" => {
+            let report = inspect_ios_ddi_status();
+            Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
+        }
+        "info" => {
+            let target_udid = udid.ok_or_else(|| anyhow!("action=info requires 'udid'"))?;
+            let report = inspect_ios_device_info(target_udid).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
+        }
+        "sim_boot" => {
+            if read_only {
+                bail!("read-only mode blocks mutating iOS action 'sim_boot'");
+            }
+            let target_udid = udid.ok_or_else(|| anyhow!("action=sim_boot requires 'udid'"))?;
+            ios_simctl::boot(target_udid).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "sim_boot",
+                "udid": target_udid
+            }))?)])
+        }
+        "sim_shutdown" => {
+            if read_only {
+                bail!("read-only mode blocks mutating iOS action 'sim_shutdown'");
+            }
+            let target_udid =
+                udid.ok_or_else(|| anyhow!("action=sim_shutdown requires 'udid'"))?;
+            ios_simctl::shutdown(target_udid).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "sim_shutdown",
+                "udid": target_udid
+            }))?)])
+        }
+        "sim_demo_bar" => {
+            if read_only {
+                bail!("read-only mode blocks mutating iOS action 'sim_demo_bar'");
+            }
+            let target_udid =
+                udid.ok_or_else(|| anyhow!("action=sim_demo_bar requires 'udid'"))?;
+            ios_simctl::set_demo_status_bar(target_udid).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "sim_demo_bar",
+                "udid": target_udid
+            }))?)])
+        }
+        "runner_health" => {
+            let client = parse_ios_runner_client(runner_addr)?;
+            let health = client.health().await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&health)?)])
+        }
+        "runner_snap" => {
+            let client = parse_ios_runner_client(runner_addr)?;
+            let scale = args
+                .get("scale_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(3.0) as f32;
+            let snap = client.snapshot(scale).await?;
+            let tree = format_snapshot(&snap, max_snapshot_chars);
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "platform": "ios",
+                "scale_factor": scale,
+                "node_count": snap.nodes.len(),
+                "tree": tree
+            }))?)])
+        }
+        other => Err(anyhow!(
+            "unknown mobile_ios_control action '{other}' (expected devices, ddi_status, info, sim_boot, sim_shutdown, sim_demo_bar, runner_health, or runner_snap)"
+        )),
+    }
+}
+
+async fn dispatch_fleet(
+    args: &Value,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'action'"))?;
+
+    match action {
+        "locks" => {
+            let lock_dir = default_fleet_lock_dir();
+            let locks = list_active_locks(&lock_dir);
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "lock_dir": lock_dir,
+                "active_count": locks.len(),
+                "locks": locks
+            }))?)])
+        }
+        "reap" => {
+            let lock_dir = default_fleet_lock_dir();
+            let reaped = reap_stale_locks(&lock_dir);
+            let locks = list_active_locks(&lock_dir);
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "lock_dir": lock_dir,
+                "reaped": reaped,
+                "active_count": locks.len(),
+                "locks": locks
+            }))?)])
+        }
+        "run" => {
+            let suites: Vec<PathBuf> = match args.get("suites") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect(),
+                Some(Value::String(s)) => s
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if suites.is_empty() {
+                bail!("action=run requires non-empty 'suites' array of TOML paths");
+            }
+
+            let devices: Vec<String> = match args.get("devices") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect(),
+                Some(Value::String(s)) => s
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(ToString::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+
+            let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("shard");
+            let mode = FleetRunMode::from_str(mode_str)?;
+            let lock_ttl_secs = args
+                .get("lock_ttl_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_LOCK_TTL_SECS);
+            let continue_on_error = args
+                .get("continue_on_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            // Snapshot config and drop session mutex before spawning concurrent device workers.
+            let base_config = {
+                let sess = session.lock().await;
+                sess.config.clone()
+            };
+
+            let opts = FleetRunOptions {
+                suites,
+                devices,
+                mode,
+                lock_ttl_secs,
+                continue_on_error,
+                owner: format!("papz-mobile-mcp:{}", std::process::id()),
+            };
+            let report = run_fleet_suites(&base_config, &opts).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&report)?)])
+        }
+        other => Err(anyhow!(
+            "unknown mobile_fleet action '{other}' (expected locks, reap, or run)"
+        )),
+    }
+}
+
 async fn dispatch_voice_media(
     name: &str,
     args: &Value,
@@ -2822,7 +3098,7 @@ mod tests {
         );
         assert_eq!(core_tools.len(), 20);
 
-        // `all` profile includes every group (20 core + 5 device + 2 flutter + 1 webview + 9 media + 6 perf = 43).
+        // `all` profile includes every group (20 core + 7 device + 2 flutter + 1 webview + 9 media + 6 perf = 45).
         let all_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
             &sess,
@@ -2835,7 +3111,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(all_tools.len(), 43);
+        assert_eq!(all_tools.len(), 45);
         let all_names: Vec<&str> = all_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -2850,6 +3126,8 @@ mod tests {
             "mobile_install",
             "mobile_virtual_display",
             "mobile_device_simulate",
+            "mobile_ios_control",
+            "mobile_fleet",
             "mobile_flutter_tree",
             "mobile_flutter_reload",
             "mobile_webview_forward",
@@ -2903,6 +3181,37 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(body.contains("mobile_device_ctl"));
+
+        // Direct smoke checks for `mobile_ios_control` (ddi_status) and `mobile_fleet` (locks).
+        let ddi_reply = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mobile_ios_control","arguments":{"action":"ddi_status"}}}"#,
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::all(),
+        )
+        .await
+        .expect("ios ddi_status reply");
+        let ddi_body = ddi_reply.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(ddi_body.contains("PAPZ_IOS_DDI_DIR"));
+        assert!(ddi_body.contains("15A5160n"));
+        assert!(ddi_body.contains("27A5194q"));
+
+        let fleet_reply = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mobile_fleet","arguments":{"action":"locks"}}}"#,
+            &sess,
+            McpMode::Standard,
+            McpCapabilities::all(),
+        )
+        .await
+        .expect("fleet locks reply");
+        let fleet_body = fleet_reply.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(fleet_body.contains("lock_dir"));
     }
 
     #[test]
@@ -2916,17 +3225,21 @@ mod tests {
         assert!(
             combo.core && combo.device && combo.flutter && !combo.webview && !combo.media && !combo.perf
         );
-        assert_eq!(tool_defs_for_caps(combo).len(), 27);
+        assert_eq!(tool_defs_for_caps(combo).len(), 29);
 
         let device_only = McpCapabilities::parse("device").unwrap();
         let device_tools = tool_defs_for_caps(device_only);
-        assert_eq!(device_tools.len(), 5);
+        assert_eq!(device_tools.len(), 7);
         assert!(device_tools
             .iter()
             .any(|t| t["name"] == "mobile_virtual_display"));
         assert!(device_tools
             .iter()
             .any(|t| t["name"] == "mobile_device_simulate"));
+        assert!(device_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_ios_control"));
+        assert!(device_tools.iter().any(|t| t["name"] == "mobile_fleet"));
 
         let media_only = McpCapabilities::parse("media").unwrap();
         let media_tools = tool_defs_for_caps(media_only);
@@ -2960,7 +3273,7 @@ mod tests {
 
         let all = McpCapabilities::parse("all").unwrap();
         assert_eq!(all, McpCapabilities::all());
-        assert_eq!(tool_defs_for_caps(all).len(), 43);
+        assert_eq!(tool_defs_for_caps(all).len(), 45);
 
         assert!(McpCapabilities::parse("core,bogus").is_err());
     }

@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod driver;
+pub mod fleet;
 pub mod lease;
 pub mod net;
 pub mod os;
@@ -23,6 +24,12 @@ pub use driver::{
     GfxStats, LaunchState, MemInfoMetrics, RemoteFileEntry, StartupMetrics, SystemHealth,
     SystemStateExt, TelemetryExt, TelemetrySummary, ThermalStatus, VideoStreamConfig,
     VideoStreamExt, VirtualDisplayExt, VirtualDisplaySpec,
+};
+pub use fleet::{
+    assign_broadcast, assign_shards_round_robin, default_fleet_lock_dir, fleet_lock_path,
+    is_pid_alive, list_active_locks, now_unix_ms, reap_stale_locks, sanitize_device_serial,
+    try_acquire_device_lock, DeviceFleetLock, DeviceLockRecord, FleetDeviceOutcome,
+    FleetDeviceTarget, FleetError, FleetRunReport, FleetShardAssignment, DEFAULT_LOCK_TTL_SECS,
 };
 pub use lease::{DeviceLease, LeaseError, RecordingState};
 pub use net::{normalize_ip, parse_ip, CidrSet, GcraLimiter, IpCidr};

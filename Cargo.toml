@@ -8,6 +8,7 @@ members = [
     "crates/papz-mobile-media",
     "crates/papz-mobile-proto",
     "crates/papz-mobile-emu",
+    "crates/papz-mobile-ios",
     "crates/papz-mobile",
 ]
 default-members = ["crates/papz-mobile"]
@@ -49,6 +50,7 @@ papz-mobile-flutter = { path = "crates/papz-mobile-flutter" }
 papz-mobile-media = { path = "crates/papz-mobile-media" }
 papz-mobile-proto = { path = "crates/papz-mobile-proto" }
 papz-mobile-emu = { path = "crates/papz-mobile-emu" }
+papz-mobile-ios = { path = "crates/papz-mobile-ios" }
 
 [profile.release]
 opt-level = 3

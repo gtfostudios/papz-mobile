@@ -1,0 +1,1114 @@
+//! Thin clean-room HTTP/1.1 client for the Papz Swift XCTest companion runner
+//! (`ios/PapzIosRunner/`) and iOS accessibility JSON -> `papz_mobile_core::UiSnapshot` converter.
+//!
+//! Speaks pure-Rust HTTP/1.1 over either local loopback TCP (`127.0.0.1:<port>`, default `8468`)
+//! or a USB-forwarded `usbmuxd` stream, with zero external HTTP client crates.
+
+use crate::error::IosError;
+use crate::usbmux;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use papz_mobile_core::{
+    redact_secrets, scrub_untrusted_text, CoordUnit, DeviceOrientation, MobileKey, Platform, Rect,
+    TelemetrySummary, UiNode, UiSnapshot,
+};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+/// Default HTTP port exposed by `PapzIosRunner`.
+pub const DEFAULT_RUNNER_PORT: u16 = 8468;
+/// Maximum HTTP response payload accepted from `PapzIosRunner` (16 MiB for PNGs / WAV audio).
+const MAX_RUNNER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Transport used by [`PapzIosRunnerClient`] to reach `ios/PapzIosRunner/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerTransport {
+    /// Local TCP connection (Simulator loopback or externally forwarded port).
+    Tcp { host: String, port: u16 },
+    /// Direct USB port-forwarding over `usbmuxd` to a physical iOS device.
+    Usbmux { device_id: u32, port: u16 },
+}
+
+/// Response from `GET /health` on `PapzIosRunner`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunnerHealth {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_factor: Option<f32>,
+}
+
+/// System alert action dispatched via `POST /alert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertAction {
+    Accept,
+    Dismiss,
+    TapButton,
+}
+
+/// Result returned by `POST /alert`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertResponse {
+    #[serde(default)]
+    pub handled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
+}
+
+/// Request payload for `POST /voice/tts` (`AVSpeechSynthesizer.write` offline WAV synthesis).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IosVoiceTtsRequest {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<f32>,
+}
+
+/// Decoded response from `POST /voice/tts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IosVoiceTtsResponse {
+    pub wav_bytes: Vec<u8>,
+    pub sample_rate: u32,
+    pub duration_ms: u64,
+    pub engine: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVoiceTtsResponse {
+    wav_base64: String,
+    #[serde(default = "default_sample_rate")]
+    sample_rate: u32,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    engine: String,
+}
+
+fn default_sample_rate() -> u32 {
+    22_050
+}
+
+/// Request payload for `POST /voice/stt` (`SpeechAnalyzer` iOS 26+ / on-device `SFSpeechRecognizer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IosVoiceSttRequest {
+    pub wav_bytes: Vec<u8>,
+    pub locale: Option<String>,
+}
+
+/// Response from `POST /voice/stt`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct IosVoiceSttResponse {
+    pub transcript: String,
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+}
+
+/// Async client communicating with `ios/PapzIosRunner/`.
+#[derive(Debug, Clone)]
+pub struct PapzIosRunnerClient {
+    transport: RunnerTransport,
+    io_timeout: Duration,
+}
+
+impl PapzIosRunnerClient {
+    /// Connects to a runner listening on `127.0.0.1:<port>`.
+    #[must_use]
+    pub fn new_local(port: u16) -> Self {
+        Self {
+            transport: RunnerTransport::Tcp {
+                host: "127.0.0.1".to_string(),
+                port,
+            },
+            io_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Connects to a runner listening on the default local port (`127.0.0.1:8468`).
+    #[must_use]
+    pub fn default_local() -> Self {
+        Self::new_local(DEFAULT_RUNNER_PORT)
+    }
+
+    /// Connects to a runner on a USB-attached iOS device via `usbmuxd` port forwarding.
+    #[must_use]
+    pub fn new_usb(device_id: u32, port: u16) -> Self {
+        Self {
+            transport: RunnerTransport::Usbmux { device_id, port },
+            io_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Overrides the per-request I/O timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, io_timeout: Duration) -> Self {
+        self.io_timeout = io_timeout;
+        self
+    }
+
+    /// Returns the configured transport.
+    #[must_use]
+    pub fn transport(&self) -> &RunnerTransport {
+        &self.transport
+    }
+
+    /// Probes `GET /health`.
+    pub async fn health(&self) -> Result<RunnerHealth, IosError> {
+        let body = self.request_ok_bytes("GET", "/health", None).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Fetches the raw iOS accessibility tree JSON from `GET /snapshot`.
+    pub async fn snapshot_raw(&self) -> Result<String, IosError> {
+        let body = self.request_ok_bytes("GET", "/snapshot", None).await?;
+        String::from_utf8(body)
+            .map_err(|e| IosError::Protocol(format!("runner /snapshot is not valid UTF-8: {e}")))
+    }
+
+    /// Fetches `GET /snapshot` and parses it into a normalized [`UiSnapshot`].
+    pub async fn snapshot(&self, scale_factor: f32) -> Result<UiSnapshot, IosError> {
+        let raw = self.snapshot_raw().await?;
+        parse_ios_ax_tree_json(&raw, scale_factor)
+    }
+
+    /// Captures a PNG screenshot from `GET /screenshot`.
+    ///
+    /// Supports both direct `image/png` binary responses and JSON `{ "png_base64": "..." }`.
+    pub async fn screenshot_png(&self) -> Result<Vec<u8>, IosError> {
+        let body = self.request_ok_bytes("GET", "/screenshot", None).await?;
+        if body.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Ok(body);
+        }
+        #[derive(Deserialize)]
+        struct JsonShot {
+            png_base64: String,
+        }
+        let parsed: JsonShot = serde_json::from_slice(&body)?;
+        let decoded = BASE64_STANDARD
+            .decode(parsed.png_base64.trim().as_bytes())
+            .map_err(|e| IosError::Protocol(format!("invalid png_base64 from runner: {e}")))?;
+        if !decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(IosError::Protocol(
+                "runner /screenshot did not return a valid PNG".to_string(),
+            ));
+        }
+        Ok(decoded)
+    }
+
+    /// Dispatches a tap at logical point `(x, y)` via `POST /tap`.
+    pub async fn tap(&self, x: f32, y: f32) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "x": x, "y": y });
+        let _ = self.request_ok_bytes("POST", "/tap", Some(&payload)).await?;
+        Ok(())
+    }
+
+    /// Dispatches a swipe between two logical points via `POST /swipe`.
+    pub async fn swipe(
+        &self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        duration_ms: u32,
+    ) -> Result<(), IosError> {
+        let payload = serde_json::json!({
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "duration_ms": duration_ms,
+        });
+        let _ = self
+            .request_ok_bytes("POST", "/swipe", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Types UTF-8 text into the focused element via `POST /type`.
+    pub async fn type_text(&self, text: &str) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "text": text });
+        let _ = self
+            .request_ok_bytes("POST", "/type", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Dispatches a hardware or navigation key event via `POST /key`.
+    pub async fn press_key(&self, key: MobileKey) -> Result<(), IosError> {
+        let key_name = match key {
+            MobileKey::Home => "home",
+            MobileKey::Back => "back",
+            MobileKey::Enter => "enter",
+            MobileKey::Delete => "delete",
+            MobileKey::Tab => "tab",
+            MobileKey::Escape => "escape",
+            MobileKey::VolumeUp => "volume_up",
+            MobileKey::VolumeDown => "volume_down",
+            MobileKey::Power | MobileKey::Sleep => "lock",
+            MobileKey::Wakeup => "wake",
+            MobileKey::Recents => "app_switcher",
+            MobileKey::DpadUp => "up",
+            MobileKey::DpadDown => "down",
+            MobileKey::DpadLeft => "left",
+            MobileKey::DpadRight => "right",
+            MobileKey::DpadCenter => "enter",
+            MobileKey::Raw(_) => "raw",
+        };
+        let payload = match key {
+            MobileKey::Raw(code) => serde_json::json!({ "key": key_name, "raw_code": code }),
+            _ => serde_json::json!({ "key": key_name }),
+        };
+        let _ = self
+            .request_ok_bytes("POST", "/key", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Accepts, dismisses, or taps a specific button on an active iOS system alert (`POST /alert`).
+    pub async fn handle_alert(
+        &self,
+        action: AlertAction,
+        button_label: Option<&str>,
+    ) -> Result<AlertResponse, IosError> {
+        let payload = serde_json::json!({
+            "action": action,
+            "button_label": button_label,
+        });
+        let body = self
+            .request_ok_bytes("POST", "/alert", Some(&payload))
+            .await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Reads clipboard text via `GET /clipboard`.
+    pub async fn get_clipboard(&self) -> Result<String, IosError> {
+        #[derive(Deserialize)]
+        struct ClipResp {
+            #[serde(default)]
+            text: String,
+        }
+        let body = self.request_ok_bytes("GET", "/clipboard", None).await?;
+        let parsed: ClipResp = serde_json::from_slice(&body)?;
+        Ok(parsed.text)
+    }
+
+    /// Writes clipboard text via `POST /clipboard`.
+    pub async fn set_clipboard(&self, text: &str) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "text": text });
+        let _ = self
+            .request_ok_bytes("POST", "/clipboard", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Sets device orientation via `POST /orientation`.
+    pub async fn set_orientation(&self, orientation: DeviceOrientation) -> Result<(), IosError> {
+        let payload = serde_json::json!({ "orientation": orientation });
+        let _ = self
+            .request_ok_bytes("POST", "/orientation", Some(&payload))
+            .await?;
+        Ok(())
+    }
+
+    /// Queries optional runtime telemetry from `GET /telemetry`.
+    pub async fn telemetry(&self, package: Option<&str>) -> Result<TelemetrySummary, IosError> {
+        let path = match package {
+            Some(pkg) if !pkg.is_empty() => format!("/telemetry?bundle_id={pkg}"),
+            _ => "/telemetry".to_string(),
+        };
+        let body = self.request_ok_bytes("GET", &path, None).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Synthesizes offline WAV speech via `POST /voice/tts` (`AVSpeechSynthesizer.write`, zero mic permission).
+    pub async fn voice_tts(&self, req: &IosVoiceTtsRequest) -> Result<IosVoiceTtsResponse, IosError> {
+        let payload = serde_json::to_value(req)?;
+        let body = self
+            .request_ok_bytes("POST", "/voice/tts", Some(&payload))
+            .await?;
+        let raw: RawVoiceTtsResponse = serde_json::from_slice(&body)?;
+        let wav_bytes = BASE64_STANDARD
+            .decode(raw.wav_base64.trim().as_bytes())
+            .map_err(|e| IosError::Protocol(format!("invalid wav_base64 from /voice/tts: {e}")))?;
+        Ok(IosVoiceTtsResponse {
+            wav_bytes,
+            sample_rate: raw.sample_rate,
+            duration_ms: raw.duration_ms,
+            engine: raw.engine,
+        })
+    }
+
+    /// Transcribes offline WAV audio via `POST /voice/stt` (`SpeechAnalyzer` / on-device `SFSpeechRecognizer`).
+    pub async fn voice_stt(&self, req: &IosVoiceSttRequest) -> Result<IosVoiceSttResponse, IosError> {
+        let payload = serde_json::json!({
+            "wav_base64": BASE64_STANDARD.encode(&req.wav_bytes),
+            "locale": req.locale,
+        });
+        let body = self
+            .request_ok_bytes("POST", "/voice/stt", Some(&payload))
+            .await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    async fn request_ok_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<&serde_json::Value>,
+    ) -> Result<Vec<u8>, IosError> {
+        let body_bytes = match json_body {
+            Some(v) => Some(serde_json::to_vec(v)?),
+            None => None,
+        };
+        let (status, resp_body) = match &self.transport {
+            RunnerTransport::Tcp { host, port } => {
+                let addr = format!("{host}:{port}");
+                let mut stream = timeout(self.io_timeout, TcpStream::connect(&addr))
+                    .await
+                    .map_err(|_| {
+                        IosError::RunnerUnavailable(format!("timed out connecting to {addr}"))
+                    })?
+                    .map_err(|e| {
+                        IosError::RunnerUnavailable(format!("could not connect to {addr}: {e}"))
+                    })?;
+                exchange_http11(
+                    &mut stream,
+                    &addr,
+                    method,
+                    path,
+                    body_bytes.as_deref(),
+                    self.io_timeout,
+                )
+                .await?
+            }
+            RunnerTransport::Usbmux { device_id, port } => {
+                let mut stream = usbmux::connect_device_port(*device_id, *port)
+                    .await
+                    .map_err(|e| {
+                        IosError::RunnerUnavailable(format!(
+                            "usbmuxd forward to device {device_id}:{port} failed: {e}"
+                        ))
+                    })?;
+                let host_hdr = format!("127.0.0.1:{port}");
+                exchange_http11(
+                    &mut stream,
+                    &host_hdr,
+                    method,
+                    path,
+                    body_bytes.as_deref(),
+                    self.io_timeout,
+                )
+                .await?
+            }
+        };
+
+        if !(200..300).contains(&status) {
+            return Err(IosError::RunnerHttp {
+                status,
+                body: String::from_utf8_lossy(&resp_body).trim().to_string(),
+            });
+        }
+        Ok(resp_body)
+    }
+}
+
+async fn exchange_http11<S>(
+    stream: &mut S,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    io_timeout: Duration,
+) -> Result<(u16, Vec<u8>), IosError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: papz-mobile-ios/{}\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if let Some(b) = body {
+        head.push_str("Content-Type: application/json\r\n");
+        head.push_str(&format!("Content-Length: {}\r\n\r\n", b.len()));
+    } else {
+        head.push_str("\r\n");
+    }
+
+    timeout(io_timeout, stream.write_all(head.as_bytes()))
+        .await
+        .map_err(|_| IosError::Timeout("runner HTTP request write timed out".to_string()))??;
+    if let Some(b) = body {
+        timeout(io_timeout, stream.write_all(b))
+            .await
+            .map_err(|_| IosError::Timeout("runner HTTP body write timed out".to_string()))??;
+    }
+    timeout(io_timeout, stream.flush())
+        .await
+        .map_err(|_| IosError::Timeout("runner HTTP flush timed out".to_string()))??;
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 8192];
+    loop {
+        match timeout(io_timeout, stream.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > MAX_RUNNER_RESPONSE_BYTES {
+                    return Err(IosError::Protocol(format!(
+                        "runner HTTP response exceeded {MAX_RUNNER_RESPONSE_BYTES} bytes"
+                    )));
+                }
+            }
+            Ok(Err(e)) => return Err(IosError::Io(e)),
+            Err(_) => {
+                return Err(IosError::Timeout(
+                    "runner HTTP response read timed out".to_string(),
+                ))
+            }
+        }
+    }
+
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| IosError::Protocol("malformed HTTP response: missing header terminator".to_string()))?;
+    let header_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|e| IosError::Protocol(format!("invalid UTF-8 in HTTP headers: {e}")))?;
+
+    let status_line = header_str
+        .lines()
+        .next()
+        .ok_or_else(|| IosError::Protocol("empty HTTP response".to_string()))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| IosError::Protocol(format!("malformed HTTP status line: {status_line}")))?;
+
+    let is_chunked = header_str.lines().skip(1).any(|line| {
+        if let Some((name, val)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+
+    let body_slice = &raw[header_end + 4..];
+    let body_bytes = if is_chunked {
+        decode_chunked_body(body_slice)?
+    } else {
+        body_slice.to_vec()
+    };
+
+    Ok((status, body_bytes))
+}
+
+fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, IosError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let Some(crlf_rel) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(IosError::Protocol("truncated chunked HTTP size line".to_string()));
+        };
+        let size_line = std::str::from_utf8(&input[pos..pos + crlf_rel])
+            .map_err(|e| IosError::Protocol(format!("invalid chunk size encoding: {e}")))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| IosError::Protocol(format!("invalid chunk size '{size_hex}': {e}")))?;
+        pos += crlf_rel + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > input.len() {
+            return Err(IosError::Protocol("truncated chunked HTTP body".to_string()));
+        }
+        out.extend_from_slice(&input[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if input[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAxFrame {
+    #[serde(default)]
+    x: f32,
+    #[serde(default)]
+    y: f32,
+    #[serde(default)]
+    width: f32,
+    #[serde(default)]
+    height: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAxEnvelope {
+    #[serde(default)]
+    bundle_id: Option<String>,
+    #[serde(default)]
+    screen_width: Option<u32>,
+    #[serde(default)]
+    screen_height: Option<u32>,
+    #[serde(default)]
+    scale_factor: Option<f32>,
+    #[serde(default)]
+    keyboard_visible: bool,
+    #[serde(default)]
+    blocking_dialog: Option<String>,
+    #[serde(default)]
+    root: Option<RawAxElement>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAxElement {
+    #[serde(default, alias = "type")]
+    element_type: String,
+    #[serde(default)]
+    identifier: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    value: Option<serde_json::Value>,
+    #[serde(default)]
+    placeholder: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    selected: bool,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    hittable: bool,
+    #[serde(default)]
+    visible: Option<bool>,
+    #[serde(default)]
+    frame: Option<RawAxFrame>,
+    #[serde(default)]
+    children: Vec<RawAxElement>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+struct AxWalkState {
+    bundle_id: String,
+    total_raw_nodes: usize,
+    max_right: i32,
+    max_bottom: i32,
+    keyboard_visible: bool,
+    blocking_dialog: Option<String>,
+    nodes: Vec<UiNode>,
+}
+
+/// Converts an iOS accessibility JSON tree produced by `PapzIosRunner` into a normalized
+/// [`papz_mobile_core::UiSnapshot`].
+///
+/// - Flattens invisible/non-semantic wrapper containers (`XCUIElementTypeOther`, `Group`,
+///   `LayoutArea`, `Window`, `Application`) while preserving their meaningful descendants.
+/// - Normalizes Apple `XCUIElementType*` roles to Papz cross-platform roles (`button`,
+///   `text_field`, `switch`, `checkbox`, `text`, `image`, `list`, `list_item`, `link`, `tab`,
+///   `slider`, `dialog`, `view`).
+/// - Preserves logical point (`pt`) bounding boxes with `CoordUnit::LogicalPt` and `scale_factor`.
+///
+/// # Errors
+/// Returns [`IosError::Json`] or [`IosError::Protocol`] if the JSON cannot be parsed.
+pub fn parse_ios_ax_tree_json(json: &str, scale_factor: f32) -> Result<UiSnapshot, IosError> {
+    let raw_val: serde_json::Value = serde_json::from_str(json)?;
+
+    // Support both `{ bundle_id, screen_width, ..., root: {...} }` envelopes and bare root elements.
+    let (bundle_id, explicit_w, explicit_h, env_scale, init_kb, init_dialog, root_elem) =
+        if raw_val.get("root").is_some() {
+            let env: RawAxEnvelope = serde_json::from_value(raw_val)?;
+            let root = env.root.ok_or_else(|| {
+                IosError::Protocol("iOS AX snapshot envelope has null root".to_string())
+            })?;
+            (
+                env.bundle_id,
+                env.screen_width.unwrap_or(0),
+                env.screen_height.unwrap_or(0),
+                env.scale_factor,
+                env.keyboard_visible,
+                env.blocking_dialog,
+                root,
+            )
+        } else {
+            let root: RawAxElement = serde_json::from_value(raw_val)?;
+            (None, 0, 0, None, false, None, root)
+        };
+
+    let effective_scale = env_scale
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| {
+            if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor
+            } else {
+                1.0
+            }
+        });
+
+    let mut state = AxWalkState {
+        bundle_id: bundle_id.clone().unwrap_or_default(),
+        total_raw_nodes: 0,
+        max_right: explicit_w as i32,
+        max_bottom: explicit_h as i32,
+        keyboard_visible: init_kb,
+        blocking_dialog: init_dialog,
+        nodes: Vec::with_capacity(64),
+    };
+
+    walk_ax_element(&root_elem, 0, &mut state);
+
+    let screen_width = if explicit_w > 0 {
+        explicit_w
+    } else {
+        state.max_right.max(0) as u32
+    };
+    let screen_height = if explicit_h > 0 {
+        explicit_h
+    } else {
+        state.max_bottom.max(0) as u32
+    };
+
+    Ok(UiSnapshot {
+        platform: Platform::Ios,
+        package: bundle_id.filter(|b| !b.is_empty()),
+        screen_width,
+        screen_height,
+        total_raw_nodes: state.total_raw_nodes,
+        nodes: state.nodes,
+        display_id: None,
+        scale_factor: Some(effective_scale),
+        coord_unit: Some(CoordUnit::LogicalPt),
+        blocking_dialog: state.blocking_dialog,
+        keyboard_visible: state.keyboard_visible,
+    })
+}
+
+fn walk_ax_element(elem: &RawAxElement, depth: u16, state: &mut AxWalkState) {
+    state.total_raw_nodes += 1;
+
+    let short_type = strip_xcui_prefix(&elem.element_type);
+
+    // 1. Detect on-screen keyboard and skip noisy individual key subtrees.
+    if short_type.eq_ignore_ascii_case("Keyboard") {
+        state.keyboard_visible = true;
+        state.total_raw_nodes += count_descendants(&elem.children);
+        return;
+    }
+
+    let bounds = elem.frame.as_ref().map_or(Rect::default(), |f| {
+        let left = f.x.round() as i32;
+        let top = f.y.round() as i32;
+        let right = (f.x + f.width).round() as i32;
+        let bottom = (f.y + f.height).round() as i32;
+        Rect::new(left, top, right, bottom)
+    });
+    if bounds.right > state.max_right {
+        state.max_right = bounds.right;
+    }
+    if bounds.bottom > state.max_bottom {
+        state.max_bottom = bounds.bottom;
+    }
+
+    // 2. Skip explicitly hidden elements (and their hidden subtrees).
+    if elem.visible == Some(false) {
+        state.total_raw_nodes += count_descendants(&elem.children);
+        return;
+    }
+
+    let (role, clickable, editable, scrollable, checkable, password) =
+        map_ios_element_role(short_type, elem.hittable);
+
+    let value_text = ax_value_to_string(elem.value.as_ref());
+    let checked = checkable
+        && (elem.selected
+            || matches!(
+                value_text.as_deref(),
+                Some("1" | "true" | "on" | "checked" | "selected")
+            ));
+
+    let clean_label = clean_ax_text(if !elem.label.trim().is_empty() {
+        &elem.label
+    } else if !elem.title.trim().is_empty() {
+        &elem.title
+    } else if let Some(v) = value_text.as_deref().filter(|_| !checkable && !password) {
+        v
+    } else {
+        &elem.placeholder
+    });
+
+    let clean_desc = if !elem.title.trim().is_empty()
+        && !elem.label.trim().is_empty()
+        && elem.title.trim() != elem.label.trim()
+    {
+        clean_ax_text(&elem.title)
+    } else if !elem.placeholder.trim().is_empty() && clean_label != elem.placeholder.trim() {
+        clean_ax_text(&elem.placeholder)
+    } else {
+        String::new()
+    };
+
+    let clean_id = scrub_untrusted_text(elem.identifier.trim());
+
+    // Record blocking alert/sheet title when visible.
+    if role == "dialog" && state.blocking_dialog.is_none() {
+        let dialog_title = if !clean_label.is_empty() {
+            clean_label.clone()
+        } else {
+            "iOS Alert".to_string()
+        };
+        state.blocking_dialog = Some(dialog_title);
+    }
+
+    // 3. Flatten non-semantic / invisible wrapper containers (`Other`, `Group`, `Window`, etc.).
+    let is_wrapper_type = matches!(
+        short_type,
+        "Other" | "Group" | "LayoutArea" | "Window" | "Application" | "NavigationBar" | "Toolbar" | ""
+    );
+    let has_semantic_text = !clean_label.is_empty() || !clean_id.is_empty();
+    let is_interactive = clickable || editable || checkable || scrollable;
+    let keep_node = !bounds.is_empty()
+        && ((is_interactive && (!is_wrapper_type || has_semantic_text))
+            || (!is_wrapper_type && has_semantic_text)
+            || role == "dialog");
+
+    let next_depth = if keep_node {
+        let ref_id = format!("e{}", state.nodes.len() + 1);
+        state.nodes.push(UiNode {
+            ref_id,
+            role: role.to_string(),
+            label: clean_label,
+            content_desc: clean_desc,
+            resource_id: clean_id,
+            class_name: elem.element_type.clone(),
+            package: state.bundle_id.clone(),
+            bounds,
+            depth,
+            clickable,
+            editable,
+            scrollable,
+            checkable,
+            checked,
+            enabled: elem.enabled,
+            focused: elem.focused,
+            selected: elem.selected,
+            password,
+        });
+        depth.saturating_add(1)
+    } else {
+        depth
+    };
+
+    for child in &elem.children {
+        walk_ax_element(child, next_depth, state);
+    }
+}
+
+fn count_descendants(children: &[RawAxElement]) -> usize {
+    let mut total = 0usize;
+    for child in children {
+        total += 1 + count_descendants(&child.children);
+    }
+    total
+}
+
+fn strip_xcui_prefix(raw: &str) -> &str {
+    raw.trim()
+        .strip_prefix("XCUIElementType")
+        .unwrap_or_else(|| raw.trim())
+}
+
+fn map_ios_element_role(short_type: &str, hittable: bool) -> (&'static str, bool, bool, bool, bool, bool) {
+    // Returns: (role, clickable, editable, scrollable, checkable, password)
+    match short_type {
+        "Button" | "PopUpButton" | "MenuButton" => ("button", true, false, false, false, false),
+        "TextField" | "SearchField" | "TextView" => ("text_field", true, true, false, false, false),
+        "SecureTextField" => ("text_field", true, true, false, false, true),
+        "Switch" | "Toggle" => ("switch", true, false, false, true, false),
+        "CheckBox" | "RadioButton" => ("checkbox", true, false, false, true, false),
+        "StaticText" => ("text", false, false, false, false, false),
+        "Image" | "Icon" => ("image", hittable, false, false, false, false),
+        "Table" | "CollectionView" | "ScrollView" | "Outline" => {
+            ("list", false, false, true, false, false)
+        }
+        "Cell" | "TableRow" => ("list_item", hittable, false, false, false, false),
+        "Link" => ("link", true, false, false, false, false),
+        "Tab" => ("tab", true, false, false, false, false),
+        "Slider" | "Stepper" => ("slider", true, false, false, false, false),
+        "Alert" | "Sheet" | "Dialog" => ("dialog", false, false, false, false, false),
+        _ => ("view", hittable, false, false, false, false),
+    }
+}
+
+fn ax_value_to_string(val: Option<&serde_json::Value>) -> Option<String> {
+    match val? {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn clean_ax_text(raw: &str) -> String {
+    let scrubbed = scrub_untrusted_text(raw.trim());
+    redact_secrets(&scrubbed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parses_ios_ax_tree_flattening_wrappers_and_mapping_roles() {
+        let ax_json = r#"{
+  "bundle_id": "com.example.shop",
+  "screen_width": 393,
+  "screen_height": 852,
+  "scale_factor": 3.0,
+  "root": {
+    "element_type": "XCUIElementTypeApplication",
+    "frame": { "x": 0, "y": 0, "width": 393, "height": 852 },
+    "children": [
+      {
+        "element_type": "XCUIElementTypeWindow",
+        "frame": { "x": 0, "y": 0, "width": 393, "height": 852 },
+        "children": [
+          {
+            "element_type": "XCUIElementTypeOther",
+            "frame": { "x": 0, "y": 0, "width": 393, "height": 852 },
+            "children": [
+              {
+                "element_type": "XCUIElementTypeStaticText",
+                "label": "Welcome back",
+                "frame": { "x": 20, "y": 80, "width": 200, "height": 32 }
+              },
+              {
+                "element_type": "XCUIElementTypeTextField",
+                "identifier": "email_input",
+                "placeholder": "Email address",
+                "hittable": true,
+                "frame": { "x": 20, "y": 140, "width": 353, "height": 48 }
+              },
+              {
+                "element_type": "XCUIElementTypeSecureTextField",
+                "identifier": "password_input",
+                "label": "Password",
+                "hittable": true,
+                "frame": { "x": 20, "y": 200, "width": 353, "height": 48 }
+              },
+              {
+                "element_type": "XCUIElementTypeSwitch",
+                "label": "Remember me",
+                "value": "1",
+                "hittable": true,
+                "frame": { "x": 20, "y": 260, "width": 51, "height": 31 }
+              },
+              {
+                "element_type": "XCUIElementTypeButton",
+                "identifier": "sign_in_btn",
+                "label": "Sign In",
+                "hittable": true,
+                "frame": { "x": 20, "y": 320, "width": 353, "height": 52 }
+              },
+              {
+                "element_type": "XCUIElementTypeOther",
+                "visible": false,
+                "children": [
+                  {
+                    "element_type": "XCUIElementTypeButton",
+                    "label": "Hidden Action",
+                    "frame": { "x": 0, "y": 0, "width": 100, "height": 44 }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "element_type": "XCUIElementTypeKeyboard",
+        "frame": { "x": 0, "y": 560, "width": 393, "height": 292 },
+        "children": [
+          {
+            "element_type": "XCUIElementTypeKey",
+            "label": "q",
+            "frame": { "x": 2, "y": 570, "width": 34, "height": 42 }
+          }
+        ]
+      }
+    ]
+  }
+}"#;
+
+        let snap = parse_ios_ax_tree_json(ax_json, 3.0).unwrap();
+        assert_eq!(snap.platform, Platform::Ios);
+        assert_eq!(snap.package.as_deref(), Some("com.example.shop"));
+        assert_eq!(snap.screen_width, 393);
+        assert_eq!(snap.screen_height, 852);
+        assert_eq!(snap.scale_factor, Some(3.0));
+        assert_eq!(snap.coord_unit, Some(CoordUnit::LogicalPt));
+        assert!(snap.keyboard_visible);
+        // Wrappers (`Application`, `Window`, `Other`), hidden branch, and keyboard keys are pruned.
+        assert_eq!(snap.nodes.len(), 5);
+        assert_eq!(snap.total_raw_nodes, 12);
+
+        assert_eq!(snap.nodes[0].ref_id, "e1");
+        assert_eq!(snap.nodes[0].role, "text");
+        assert_eq!(snap.nodes[0].label, "Welcome back");
+
+        assert_eq!(snap.nodes[1].ref_id, "e2");
+        assert_eq!(snap.nodes[1].role, "text_field");
+        assert!(snap.nodes[1].editable);
+        assert!(!snap.nodes[1].password);
+        assert_eq!(snap.nodes[1].resource_id, "email_input");
+
+        assert_eq!(snap.nodes[2].ref_id, "e3");
+        assert_eq!(snap.nodes[2].role, "text_field");
+        assert!(snap.nodes[2].password);
+
+        assert_eq!(snap.nodes[3].ref_id, "e4");
+        assert_eq!(snap.nodes[3].role, "switch");
+        assert!(snap.nodes[3].checkable);
+        assert!(snap.nodes[3].checked);
+
+        assert_eq!(snap.nodes[4].ref_id, "e5");
+        assert_eq!(snap.nodes[4].role, "button");
+        assert_eq!(snap.nodes[4].label, "Sign In");
+        assert_eq!(snap.nodes[4].bounds, Rect::new(20, 320, 373, 372));
+    }
+
+    #[test]
+    fn parses_ios_alert_blocking_dialog_and_redacts_secrets() {
+        let ax_json = r#"{
+  "bundle_id": "com.example.auth",
+  "screen_width": 393,
+  "screen_height": 852,
+  "root": {
+    "element_type": "XCUIElementTypeAlert",
+    "label": "Allow Notifications?",
+    "frame": { "x": 40, "y": 300, "width": 313, "height": 180 },
+    "children": [
+      {
+        "element_type": "XCUIElementTypeStaticText",
+        "label": "Bearer supersecret_token_99999",
+        "frame": { "x": 50, "y": 340, "width": 290, "height": 24 }
+      },
+      {
+        "element_type": "XCUIElementTypeButton",
+        "label": "Allow",
+        "hittable": true,
+        "frame": { "x": 200, "y": 420, "width": 120, "height": 44 }
+      }
+    ]
+  }
+}"#;
+        let snap = parse_ios_ax_tree_json(ax_json, 3.0).unwrap();
+        assert_eq!(snap.blocking_dialog.as_deref(), Some("Allow Notifications?"));
+        assert_eq!(snap.nodes[0].role, "dialog");
+        assert!(snap.nodes[1].label.contains("[REDACTED]"));
+        assert!(!snap.nodes[1].label.contains("supersecret_token_99999"));
+        assert_eq!(snap.nodes[2].role, "button");
+        assert_eq!(snap.nodes[2].label, "Allow");
+    }
+
+    #[test]
+    fn decodes_chunked_http_bodies() {
+        let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(chunked).unwrap();
+        assert_eq!(decoded, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn runner_http_client_talks_to_local_mock_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = vec![0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+
+                let resp = if first_line.starts_with("GET /health ") {
+                    let body = r#"{"ok":true,"service":"papz-ios-runner","version":"0.1.0","screen_width":393,"screen_height":852,"scale_factor":3.0}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if first_line.starts_with("POST /voice/tts ") {
+                    let wav_b64 = BASE64_STANDARD.encode(b"RIFF\x24\x00\x00\x00WAVEfmt ");
+                    let body = format!(
+                        r#"{{"wav_base64":"{wav_b64}","sample_rate":22050,"duration_ms":420,"engine":"AVSpeechSynthesizer"}}"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let body = r#"{"transcript":"hello papz","engine":"SpeechAnalyzer","confidence":0.98}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = PapzIosRunnerClient::new_local(port);
+        let health = client.health().await.unwrap();
+        assert!(health.ok);
+        assert_eq!(health.service, "papz-ios-runner");
+        assert_eq!(health.screen_width, Some(393));
+
+        let tts = client
+            .voice_tts(&IosVoiceTtsRequest {
+                text: "Hello".to_string(),
+                language: Some("en-US".to_string()),
+                rate: None,
+            })
+            .await
+            .unwrap();
+        assert!(tts.wav_bytes.starts_with(b"RIFF"));
+        assert_eq!(tts.engine, "AVSpeechSynthesizer");
+
+        let stt = client
+            .voice_stt(&IosVoiceSttRequest {
+                wav_bytes: tts.wav_bytes,
+                locale: Some("en-US".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(stt.transcript, "hello papz");
+        assert_eq!(stt.engine, "SpeechAnalyzer");
+
+        server.await.unwrap();
+    }
+}

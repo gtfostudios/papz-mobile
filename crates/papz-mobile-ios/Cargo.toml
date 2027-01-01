@@ -1,0 +1,17 @@
+[package]
+name = "papz-mobile-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-Rust #![forbid(unsafe_code)] iOS automation backend: usbmuxd, lockdownd, iOS 17+/18+/26+ RSD/DDI framing, macOS simctl, and Papz XCTest companion runner client"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+papz-mobile-core.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

@@ -12,11 +12,17 @@ use clap::{Parser, Subcommand};
 use mcp::{run_stdio_server, McpCapabilities, McpMode};
 use papz_mobile_adb::AudioUsage;
 use papz_mobile_core::{
-    default_lease_store_path, default_local_approver_key_path, now_unix_secs, parse_duration_secs,
-    AdminCommandClaims, CidrSet, CropRegion, LeaseScope, LocalApproverKey, MobileConfig,
-    SessionLeaseStore, SwipeDirection, VideoStreamConfig,
+    default_fleet_lock_dir, default_lease_store_path, default_local_approver_key_path,
+    list_active_locks, now_unix_secs, parse_duration_secs, reap_stale_locks, redact_secrets,
+    scrub_untrusted_text, AdminCommandClaims, CidrSet, CropRegion, LeaseScope, LocalApproverKey,
+    MobileConfig, Platform, SessionLeaseStore, SwipeDirection, VideoStreamConfig,
+    DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::EmulatorSensor;
+use papz_mobile_ios::{
+    discover_ios_devices, simctl as ios_simctl, DdiTrain, IosTarget, IosVoiceSttRequest,
+    IosVoiceTtsRequest, PrivacyAction, SimAppearance,
+};
 use papz_mobile_media::{
     inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchOptions,
     WatchServerConfig, WatchVideoMode,
@@ -27,11 +33,13 @@ use papz_mobile_proto::{
     request_companion_lease, run_pair_host_server, send_signed_admin_command, DiscoverOptions,
     LeaseRequestParams, PairHostOptions, PairedDeviceStore, COMPANION_DEFAULT_PORT,
 };
-use papz_mobile_ui::UiSelector;
+use papz_mobile_ui::{format_snapshot, UiSelector};
 use serde_json::json;
 use session::{
-    parse_virtual_display_spec, AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction,
-    MobileSession, VoiceSpeakRequest,
+    inspect_ios_ddi_status, inspect_ios_device_info, parse_ios_runner_client,
+    parse_virtual_display_spec, run_fleet_suites, save_output_bytes, AudioCaptureRequest,
+    AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions, MobileSession,
+    VoiceSpeakRequest,
 };
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -49,7 +57,7 @@ enum OutputMode {
 #[command(
     name = "papz-mobile",
     version,
-    about = "Rust mobile automation MCP server and QA CLI for Android (USB/Wireless) and future iOS dev devices"
+    about = "Rust mobile automation MCP server and QA CLI for Android (USB/Wireless/Emulator) and iOS (Simulator/USB) dev devices"
 )]
 struct Cli {
     /// Explicit TOML v1.1 config file path
@@ -105,7 +113,7 @@ enum Commands {
     },
     /// Verify ADB daemon connectivity, active config, and attached dev devices
     Doctor,
-    /// List connected USB, Wireless ADB, and Emulator devices
+    /// List connected Android (USB, Wireless ADB, Emulator) and iOS (Simulator, USB) devices
     Devices,
     /// Auto-discover LAN phones & ports (mDNS + fixed-port 8466/5555 + stickybeak + opt-in --probe-adb)
     Discover {
@@ -742,6 +750,16 @@ enum Commands {
         #[arg(long = "allow-cidr")]
         allow_cidr: Vec<String>,
     },
+    /// Inspect and control iOS Simulators, USB usbmuxd/lockdownd devices, DDI cache, and PapzIosRunner
+    Ios {
+        #[command(subcommand)]
+        action: IosAction,
+    },
+    /// Multi-device fleet pool locks and parallel sharded/broadcast suite runner
+    Fleet {
+        #[command(subcommand)]
+        action: FleetAction,
+    },
     /// Print active configuration as redacted TOML
     DumpConfig,
 }
@@ -1071,6 +1089,147 @@ enum A11yAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum IosAction {
+    /// List discovered iOS Simulators (macOS simctl) and USB physical iOS devices (usbmuxd)
+    Devices,
+    /// Inspect local Personalized Developer Disk Image (DDI) cache and train capability matrix
+    DdiStatus,
+    /// Fetch metadata for a physical USB iOS device (Lockdown/Usbmux) or macOS Simulator
+    Info {
+        /// Target iOS device or simulator UDID
+        udid: String,
+    },
+    /// Pass-through controls for macOS `xcrun simctl` iOS Simulators
+    Simctl {
+        #[command(subcommand)]
+        action: IosSimctlAction,
+    },
+    /// Communicate with `ios/PapzIosRunner/` HTTP/1.1 XCTest + native Apple voice endpoints
+    Runner {
+        /// Runner endpoint (`127.0.0.1:8468` or `usb:<device_id>[:<port>]`)
+        #[arg(long, global = true, default_value = "127.0.0.1:8468")]
+        addr: String,
+        #[command(subcommand)]
+        action: IosRunnerAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IosSimctlAction {
+    /// Boot an iOS Simulator
+    Boot { udid: String },
+    /// Shut down an iOS Simulator
+    Shutdown { udid: String },
+    /// Apply deterministic demo status bar (`09:41`, 100% battery, 3 Wi-Fi bars)
+    DemoBar { udid: String },
+    /// Clear status bar override
+    ClearBar { udid: String },
+    /// Switch Simulator UI appearance (`light` or `dark`)
+    Appearance {
+        udid: String,
+        /// Appearance mode: `light` or `dark`
+        mode: String,
+    },
+    /// Grant or revoke a TCC privacy permission on a Simulator
+    Privacy {
+        udid: String,
+        /// Action: `grant` or `revoke`
+        action: String,
+        /// Privacy service (e.g. `all`, `photos`, `camera`, `location`)
+        service: String,
+        /// Optional target app bundle identifier
+        bundle_id: Option<String>,
+    },
+    /// Set simulated GPS coordinates on a Simulator
+    Location {
+        udid: String,
+        #[arg(allow_hyphen_values = true)]
+        lat: f64,
+        #[arg(allow_hyphen_values = true)]
+        lon: f64,
+    },
+    /// Open a URL or deep link inside a Simulator
+    OpenUrl { udid: String, url: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum IosRunnerAction {
+    /// Probe `GET /health` on `PapzIosRunner`
+    Health,
+    /// Fetch `GET /snapshot` and format the semantic iOS accessibility tree
+    Snap {
+        /// Logical-point scale factor (default 3.0)
+        #[arg(long, default_value_t = 3.0)]
+        scale: f32,
+    },
+    /// Capture a PNG screenshot from `GET /screenshot`
+    Shot {
+        /// Output PNG file path
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
+    /// Dispatch a logical-point tap via `POST /tap`
+    Tap {
+        #[arg(allow_hyphen_values = true)]
+        x: f32,
+        #[arg(allow_hyphen_values = true)]
+        y: f32,
+    },
+    /// Type UTF-8 text into the focused element via `POST /type`
+    Type { text: String },
+    /// Synthesize offline WAV speech via `POST /voice/tts` (`AVSpeechSynthesizer.write`)
+    Tts {
+        /// Text to synthesize
+        text: String,
+        /// Output RIFF/WAV file path
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        /// Optional BCP-47 language tag (e.g. en-US)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Optional speech rate multiplier
+        #[arg(long)]
+        rate: Option<f32>,
+    },
+    /// Transcribe an offline WAV file via `POST /voice/stt` (`SpeechAnalyzer` / `SFSpeechRecognizer`)
+    Stt {
+        /// Local RIFF/WAV file path to transcribe
+        wav_path: PathBuf,
+        /// Optional BCP-47 locale identifier (e.g. en-US)
+        #[arg(long)]
+        locale: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FleetAction {
+    /// List active cross-process RAII device fleet locks (optionally reaping stale locks first)
+    Locks {
+        /// Reap expired or dead-PID lockfiles before listing active locks
+        #[arg(long)]
+        reap: bool,
+    },
+    /// Execute TOML test suites concurrently across multiple devices with RAII per-device locks
+    Run {
+        /// Comma-separated TOML suite paths (`s1.toml,s2.toml,...`)
+        #[arg(long, value_delimiter = ',', required = true)]
+        suites: Vec<PathBuf>,
+        /// Optional comma-separated target device serials (auto-discovers online Android devices if omitted)
+        #[arg(long, value_delimiter = ',')]
+        devices: Vec<String>,
+        /// Distribution strategy: `shard` (round-robin) or `broadcast` (all suites on every device)
+        #[arg(long, default_value = "shard")]
+        mode: String,
+        /// Per-device RAII lock TTL in seconds (default 600)
+        #[arg(long, default_value_t = DEFAULT_LOCK_TTL_SECS)]
+        lock_ttl: u64,
+        /// Continue remaining steps/suites/devices after an error
+        #[arg(long)]
+        continue_on_error: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -1226,6 +1385,8 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             | Commands::Leases { .. }
             | Commands::PairHost { .. }
             | Commands::Vdisplay { .. }
+            | Commands::Ios { .. }
+            | Commands::Fleet { .. }
             | Commands::Voice {
                 action: VoiceAction::Providers
             }
@@ -1257,7 +1418,7 @@ async fn run_cli_command(
     match command {
         Commands::Doctor => {
             let ver = sess.adb.server_version().await.ok();
-            let devices = sess.list_devices().await.unwrap_or_default();
+            let devices = sess.list_all_devices().await.unwrap_or_default();
             let online = devices
                 .iter()
                 .filter(|d| d.state == papz_mobile_core::DeviceState::Online)
@@ -1326,13 +1487,23 @@ async fn run_cli_command(
             }
         }
         Commands::Devices => {
-            let devices = sess.list_devices().await?;
+            let devices = sess.list_all_devices().await?;
+            let android_count = devices
+                .iter()
+                .filter(|d| d.platform == Platform::Android)
+                .count();
+            let ios_count = devices
+                .iter()
+                .filter(|d| d.platform == Platform::Ios)
+                .count();
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&devices)?),
                 OutputMode::Ai => {
                     println!(
-                        "@papz-mobile cmd=devices total={} adb={}",
+                        "@papz-mobile cmd=devices total={} android={} ios={} adb={}",
                         devices.len(),
+                        android_count,
+                        ios_count,
                         sess.adb.addr()
                     );
                     println!(
@@ -1353,11 +1524,11 @@ async fn run_cli_command(
                 }
                 OutputMode::Human => {
                     if devices.is_empty() {
-                        println!("No connected devices.");
+                        println!("No connected Android or iOS devices.");
                     } else {
                         for d in &devices {
                             println!(
-                                "{:<24} {:<8} {:<10} {:<12} {}",
+                                "{:<36} platform={:<8} {:<10} {:<12} {}",
                                 d.serial,
                                 d.platform,
                                 d.transport,
@@ -4370,10 +4541,654 @@ async fn run_cli_command(
                 ),
             }
         }
+        Commands::Ios { action } => {
+            run_ios_command(sess, action, mode).await?;
+        }
+        Commands::Fleet { action } => {
+            run_fleet_command(sess, action, mode).await?;
+        }
         Commands::Mcp { .. } | Commands::DumpConfig | Commands::ServeApk { .. } => unreachable!(),
     }
 
     Ok(())
+}
+
+async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMode) -> Result<()> {
+    match action {
+        IosAction::Devices => {
+            let devs = discover_ios_devices().await;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&devs)?),
+                OutputMode::Ai => {
+                    println!("@papz-mobile cmd=ios-devices total={}", devs.len());
+                    println!(
+                        "#ios_devices[{}/{}]\tudid\tkind\tstate\tmodel\tos\tddi_train",
+                        devs.len(),
+                        devs.len()
+                    );
+                    for d in &devs {
+                        let kind = match d.target {
+                            IosTarget::Simulator { .. } => "simulator",
+                            IosTarget::PhysicalUsb { .. } => "usb",
+                        };
+                        let train = d
+                            .ddi_train
+                            .map(ddi_train_label)
+                            .unwrap_or("-");
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}",
+                            sanitize_field(&d.info.serial),
+                            kind,
+                            d.info.state,
+                            sanitize_field(d.info.model.as_deref().unwrap_or("-")),
+                            sanitize_field(d.os_version.as_deref().unwrap_or("-")),
+                            train
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    if devs.is_empty() {
+                        println!("No iOS simulators or USB devices found.");
+                    } else {
+                        for d in &devs {
+                            let kind = match d.target {
+                                IosTarget::Simulator { .. } => "simulator",
+                                IosTarget::PhysicalUsb { .. } => "usb",
+                            };
+                            let train = d.ddi_train.map(ddi_train_label).unwrap_or("-");
+                            println!(
+                                "{:<38} platform=ios kind={:<9} {:<8} {:<20} os={:<6} ddi={}",
+                                d.info.serial,
+                                kind,
+                                d.info.state,
+                                d.info.model.as_deref().unwrap_or("-"),
+                                d.os_version.as_deref().unwrap_or("-"),
+                                train
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        IosAction::DdiStatus => {
+            let report = inspect_ios_ddi_status();
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputMode::Ai => {
+                    let trains = if report.status.detected_trains.is_empty() {
+                        "-".to_string()
+                    } else {
+                        report
+                            .status
+                            .detected_trains
+                            .iter()
+                            .copied()
+                            .map(ddi_train_label)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    println!(
+                        "@papz-mobile cmd=ios-ddi-status env={} dir={} exists={} ready={} dmg={} manifest={} trustcache={} trains={}",
+                        report.env_var,
+                        sanitize_field(&report.status.cache_dir.display().to_string()),
+                        report.status.exists,
+                        report.ready,
+                        report.status.has_image_dmg,
+                        report.status.has_build_manifest,
+                        report.status.has_trustcache,
+                        trains
+                    );
+                    println!(
+                        "#ddi_trains[{}/{}]\ttrain\tbuild\tios_range\tnative_hid\tdisplay_service\tpasteboard_pull",
+                        report.reference_trains.len(),
+                        report.reference_trains.len()
+                    );
+                    for t in &report.reference_trains {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}",
+                            ddi_train_label(t.train),
+                            t.reference_build,
+                            t.ios_range,
+                            t.supports_native_hid,
+                            t.supports_display_service,
+                            t.supports_pasteboard_pull
+                        );
+                    }
+                    for g in &report.guidance {
+                        println!("> guidance={}", sanitize_field(g));
+                    }
+                }
+                OutputMode::Human => {
+                    println!("iOS Personalized DDI Cache Status");
+                    println!(
+                        "  Env Override:  {}={}",
+                        report.env_var,
+                        report.env_override.as_deref().unwrap_or("(unset)")
+                    );
+                    println!("  Cache Dir:     {}", report.status.cache_dir.display());
+                    println!(
+                        "  Ready:         {} (exists={}, Image.dmg={}, BuildManifest.plist={}, trustcache={})",
+                        report.ready,
+                        report.status.exists,
+                        report.status.has_image_dmg,
+                        report.status.has_build_manifest,
+                        report.status.has_trustcache
+                    );
+                    let trains = if report.status.detected_trains.is_empty() {
+                        "none".to_string()
+                    } else {
+                        report
+                            .status
+                            .detected_trains
+                            .iter()
+                            .copied()
+                            .map(ddi_train_label)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    println!("  Cached Trains: {trains}");
+                    println!("  Supported Trains:");
+                    for t in &report.reference_trains {
+                        println!(
+                            "    - {} ({}): native_hid={} displayservice={} pasteboard_pull={}",
+                            t.reference_build,
+                            t.ios_range,
+                            t.supports_native_hid,
+                            t.supports_display_service,
+                            t.supports_pasteboard_pull
+                        );
+                    }
+                    for g in &report.guidance {
+                        println!("  Guidance: {g}");
+                    }
+                }
+            }
+        }
+        IosAction::Info { udid } => {
+            let report = inspect_ios_device_info(&udid).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputMode::Ai => {
+                    let name = report
+                        .lockdown
+                        .as_ref()
+                        .map(|d| d.name.as_str())
+                        .or_else(|| report.simulator.as_ref().map(|s| s.name.as_str()))
+                        .unwrap_or("-");
+                    let model = report
+                        .lockdown
+                        .as_ref()
+                        .map(|d| d.product_type.as_str())
+                        .or_else(|| report.simulator.as_ref().map(|s| s.runtime.as_str()))
+                        .unwrap_or("-");
+                    let train = report.ddi_train.map(ddi_train_label).unwrap_or("-");
+                    println!(
+                        "@papz-mobile cmd=ios-info udid={} kind={} name={} model={} os={} ddi_train={}",
+                        sanitize_field(&report.udid),
+                        report.kind,
+                        sanitize_field(name),
+                        sanitize_field(model),
+                        sanitize_field(report.os_version.as_deref().unwrap_or("-")),
+                        train
+                    );
+                }
+                OutputMode::Human => {
+                    println!("iOS Device Info ({}): {}", report.kind, report.udid);
+                    if let Some(id) = report.device_id {
+                        println!("  usbmux ID:  {id}");
+                    }
+                    if let Some(ver) = &report.os_version {
+                        println!("  iOS Ver:    {ver}");
+                    }
+                    if let Some(train) = report.ddi_train {
+                        println!("  DDI Train:  {}", ddi_train_label(train));
+                    }
+                    if let Some(ld) = &report.lockdown {
+                        println!("  Name:       {}", ld.name);
+                        println!("  Model:      {} ({})", ld.product_type, ld.device_class);
+                        println!("  Build:      {}", ld.build_version);
+                    }
+                    if let Some(sim) = &report.simulator {
+                        println!("  Name:       {}", sim.name);
+                        println!("  State:      {}", sim.state);
+                        println!("  Runtime:    {}", sim.runtime);
+                        println!("  Available:  {}", sim.is_available);
+                    }
+                }
+            }
+        }
+        IosAction::Simctl { action: sim_act } => {
+            if sess.policy.read_only {
+                bail!("read-only mode blocks mutating `ios simctl` commands");
+            }
+            match sim_act {
+                IosSimctlAction::Boot { udid } => {
+                    ios_simctl::boot(&udid).await?;
+                    print_simple(
+                        mode,
+                        "ios-simctl-boot",
+                        &format!("booted simulator {udid}"),
+                        json!({ "ok": true, "action": "boot", "udid": udid }),
+                    )?;
+                }
+                IosSimctlAction::Shutdown { udid } => {
+                    ios_simctl::shutdown(&udid).await?;
+                    print_simple(
+                        mode,
+                        "ios-simctl-shutdown",
+                        &format!("shut down simulator {udid}"),
+                        json!({ "ok": true, "action": "shutdown", "udid": udid }),
+                    )?;
+                }
+                IosSimctlAction::DemoBar { udid } => {
+                    ios_simctl::set_demo_status_bar(&udid).await?;
+                    print_simple(
+                        mode,
+                        "ios-simctl-demo-bar",
+                        &format!("demo status bar applied (09:41, 100%) on {udid}"),
+                        json!({ "ok": true, "action": "demo-bar", "udid": udid }),
+                    )?;
+                }
+                IosSimctlAction::ClearBar { udid } => {
+                    ios_simctl::clear_status_bar(&udid).await?;
+                    print_simple(
+                        mode,
+                        "ios-simctl-clear-bar",
+                        &format!("status bar override cleared on {udid}"),
+                        json!({ "ok": true, "action": "clear-bar", "udid": udid }),
+                    )?;
+                }
+                IosSimctlAction::Appearance { udid, mode: app_mode } => {
+                    let parsed = match app_mode.trim().to_ascii_lowercase().as_str() {
+                        "light" => SimAppearance::Light,
+                        "dark" => SimAppearance::Dark,
+                        other => bail!("invalid appearance '{other}' (expected 'light' or 'dark')"),
+                    };
+                    ios_simctl::set_appearance(&udid, parsed).await?;
+                    print_simple(
+                        mode,
+                        "ios-simctl-appearance",
+                        &format!("appearance={} on {udid}", parsed.as_arg()),
+                        json!({ "ok": true, "action": "appearance", "udid": udid, "appearance": parsed.as_arg() }),
+                    )?;
+                }
+                IosSimctlAction::Privacy {
+                    udid,
+                    action: priv_act,
+                    service,
+                    bundle_id,
+                } => {
+                    let parsed = match priv_act.trim().to_ascii_lowercase().as_str() {
+                        "grant" => PrivacyAction::Grant,
+                        "revoke" => PrivacyAction::Revoke,
+                        other => {
+                            bail!("invalid privacy action '{other}' (expected 'grant' or 'revoke')")
+                        }
+                    };
+                    ios_simctl::set_privacy(&udid, parsed, &service, bundle_id.as_deref()).await?;
+                    print_simple(
+                        mode,
+                        "ios-simctl-privacy",
+                        &format!("privacy {} {service} on {udid}", parsed.as_arg()),
+                        json!({
+                            "ok": true,
+                            "action": "privacy",
+                            "udid": udid,
+                            "privacy_action": parsed.as_arg(),
+                            "service": service,
+                            "bundle_id": bundle_id
+                        }),
+                    )?;
+                }
+                IosSimctlAction::Location { udid, lat, lon } => {
+                    ios_simctl::set_location(&udid, lat, lon).await?;
+                    print_simple(
+                        mode,
+                        "ios-simctl-location",
+                        &format!("location=({lat:.6},{lon:.6}) on {udid}"),
+                        json!({ "ok": true, "action": "location", "udid": udid, "lat": lat, "lon": lon }),
+                    )?;
+                }
+                IosSimctlAction::OpenUrl { udid, url } => {
+                    ios_simctl::open_url(&udid, &url).await?;
+                    print_simple(
+                        mode,
+                        "ios-simctl-open-url",
+                        &format!("opened {url} on {udid}"),
+                        json!({ "ok": true, "action": "open-url", "udid": udid, "url": url }),
+                    )?;
+                }
+            }
+        }
+        IosAction::Runner {
+            addr,
+            action: runner_act,
+        } => {
+            let client = parse_ios_runner_client(&addr)?;
+            match runner_act {
+                IosRunnerAction::Health => {
+                    let health = client.health().await?;
+                    match mode {
+                        OutputMode::Json => println!("{}", serde_json::to_string_pretty(&health)?),
+                        OutputMode::Ai => println!(
+                            "@papz-mobile cmd=ios-runner-health addr={} ok={} service={} ver={} bundle={} screen={}x{} scale={}",
+                            sanitize_field(&addr),
+                            health.ok,
+                            sanitize_field(&health.service),
+                            sanitize_field(&health.version),
+                            sanitize_field(health.bundle_id.as_deref().unwrap_or("-")),
+                            health.screen_width.unwrap_or(0),
+                            health.screen_height.unwrap_or(0),
+                            health.scale_factor.unwrap_or(0.0)
+                        ),
+                        OutputMode::Human => {
+                            println!(
+                                "PapzIosRunner ({addr}): ok={} service={} v{} bundle={}",
+                                health.ok,
+                                health.service,
+                                health.version,
+                                health.bundle_id.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                IosRunnerAction::Snap { scale } => {
+                    let snap = client.snapshot(scale).await?;
+                    let tree = format_snapshot(&snap, sess.config.capture.max_snapshot_chars);
+                    match mode {
+                        OutputMode::Json => println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "addr": addr,
+                                "platform": "ios",
+                                "scale_factor": scale,
+                                "node_count": snap.nodes.len(),
+                                "tree": tree,
+                                "snapshot": snap
+                            }))?
+                        ),
+                        OutputMode::Ai => {
+                            println!(
+                                "@papz-mobile cmd=ios-runner-snap addr={} platform=ios nodes={} scale={scale}",
+                                sanitize_field(&addr),
+                                snap.nodes.len()
+                            );
+                            println!("{tree}");
+                        }
+                        OutputMode::Human => println!("{tree}"),
+                    }
+                }
+                IosRunnerAction::Shot { out } => {
+                    let png = client.screenshot_png().await?;
+                    save_output_bytes(&out, &png)?;
+                    print_simple(
+                        mode,
+                        "ios-runner-shot",
+                        &format!("saved {} ({} bytes)", out.display(), png.len()),
+                        json!({ "ok": true, "addr": addr, "out": out, "bytes": png.len() }),
+                    )?;
+                }
+                IosRunnerAction::Tap { x, y } => {
+                    if sess.policy.read_only {
+                        bail!("read-only mode blocks mutating `ios runner tap`");
+                    }
+                    client.tap(x, y).await?;
+                    print_simple(
+                        mode,
+                        "ios-runner-tap",
+                        &format!("tapped ({x},{y}) pt via {addr}"),
+                        json!({ "ok": true, "addr": addr, "x": x, "y": y }),
+                    )?;
+                }
+                IosRunnerAction::Type { text } => {
+                    if sess.policy.read_only {
+                        bail!("read-only mode blocks mutating `ios runner type`");
+                    }
+                    client.type_text(&text).await?;
+                    print_simple(
+                        mode,
+                        "ios-runner-type",
+                        &format!("typed {} chars via {addr}", text.chars().count()),
+                        json!({ "ok": true, "addr": addr, "chars": text.chars().count() }),
+                    )?;
+                }
+                IosRunnerAction::Tts {
+                    text,
+                    out,
+                    lang,
+                    rate,
+                } => {
+                    let req = IosVoiceTtsRequest {
+                        text,
+                        language: lang,
+                        rate,
+                    };
+                    let resp = client.voice_tts(&req).await?;
+                    save_output_bytes(&out, &resp.wav_bytes)?;
+                    match mode {
+                        OutputMode::Json => println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "addr": addr,
+                                "out": out,
+                                "bytes": resp.wav_bytes.len(),
+                                "sample_rate": resp.sample_rate,
+                                "duration_ms": resp.duration_ms,
+                                "engine": resp.engine
+                            }))?
+                        ),
+                        OutputMode::Ai => println!(
+                            "@papz-mobile cmd=ios-runner-tts ok=true engine={} sample_rate={} duration_ms={} bytes={} out={}",
+                            sanitize_field(&resp.engine),
+                            resp.sample_rate,
+                            resp.duration_ms,
+                            resp.wav_bytes.len(),
+                            sanitize_field(&out.display().to_string())
+                        ),
+                        OutputMode::Human => println!(
+                            "iOS TTS ({}) wrote {} ({} bytes, {} Hz, {} ms)",
+                            resp.engine,
+                            out.display(),
+                            resp.wav_bytes.len(),
+                            resp.sample_rate,
+                            resp.duration_ms
+                        ),
+                    }
+                }
+                IosRunnerAction::Stt { wav_path, locale } => {
+                    let wav_bytes = tokio::fs::read(&wav_path).await?;
+                    let req = IosVoiceSttRequest { wav_bytes, locale };
+                    let resp = client.voice_stt(&req).await?;
+                    let safe_transcript = redact_secrets(&scrub_untrusted_text(&resp.transcript));
+                    match mode {
+                        OutputMode::Json => println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "addr": addr,
+                                "engine": resp.engine,
+                                "confidence": resp.confidence,
+                                "transcript": safe_transcript
+                            }))?
+                        ),
+                        OutputMode::Ai => println!(
+                            "@papz-mobile cmd=ios-runner-stt ok=true engine={} confidence={} transcript={}",
+                            sanitize_field(&resp.engine),
+                            resp.confidence
+                                .map(|c| format!("{c:.3}"))
+                                .unwrap_or_else(|| "-".to_string()),
+                            sanitize_field(&safe_transcript)
+                        ),
+                        OutputMode::Human => println!(
+                            "iOS STT ({}): {}",
+                            resp.engine, safe_transcript
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_fleet_command(
+    sess: &MobileSession,
+    action: FleetAction,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        FleetAction::Locks { reap } => {
+            let lock_dir = default_fleet_lock_dir();
+            let reaped = if reap { reap_stale_locks(&lock_dir) } else { 0 };
+            let locks = list_active_locks(&lock_dir);
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "lock_dir": lock_dir,
+                        "reaped": reaped,
+                        "active_count": locks.len(),
+                        "locks": locks
+                    }))?
+                ),
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=fleet-locks dir={} active={} reaped={}",
+                        sanitize_field(&lock_dir.display().to_string()),
+                        locks.len(),
+                        reaped
+                    );
+                    println!(
+                        "#fleet_locks[{}/{}]\tserial\towner\tpid\tacquired_at_ms\texpires_at_ms",
+                        locks.len(),
+                        locks.len()
+                    );
+                    for l in &locks {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}",
+                            sanitize_field(&l.serial),
+                            sanitize_field(&l.owner),
+                            l.pid,
+                            l.acquired_at_ms,
+                            l.expires_at_ms
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    if reap {
+                        println!("Reaped {reaped} stale fleet lock(s) in {}.", lock_dir.display());
+                    }
+                    if locks.is_empty() {
+                        println!("No active device fleet locks in {}.", lock_dir.display());
+                    } else {
+                        println!("Active device fleet locks ({}):", locks.len());
+                        for l in &locks {
+                            println!(
+                                "  {:<28} owner={:<24} pid={:<8} expires_at_ms={}",
+                                l.serial, l.owner, l.pid, l.expires_at_ms
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        FleetAction::Run {
+            suites,
+            devices,
+            mode: fleet_mode_str,
+            lock_ttl,
+            continue_on_error,
+        } => {
+            let fleet_mode = FleetRunMode::from_str(&fleet_mode_str)?;
+            let opts = FleetRunOptions {
+                suites,
+                devices,
+                mode: fleet_mode,
+                lock_ttl_secs: lock_ttl,
+                continue_on_error,
+                owner: format!("papz-mobile-cli:{}", std::process::id()),
+            };
+            let report = run_fleet_suites(&sess.config, &opts).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=fleet-run mode={} ok={} total={} passed={} failed={} elapsed_ms={}",
+                        report.mode,
+                        report.ok,
+                        report.total_runs,
+                        report.passed_runs,
+                        report.failed_runs,
+                        report.elapsed_ms
+                    );
+                    println!(
+                        "#fleet_outcomes[{}/{}]\tserial\tplatform\tsuite\tok\tpassed\tfailed\tms\terror",
+                        report.outcomes.len(),
+                        report.outcomes.len()
+                    );
+                    for o in &report.outcomes {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            sanitize_field(&o.serial),
+                            o.platform,
+                            sanitize_field(&o.suite_name),
+                            o.ok,
+                            o.passed,
+                            o.failed,
+                            o.elapsed_ms,
+                            sanitize_field(o.error.as_deref().unwrap_or("-"))
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    println!(
+                        "Fleet run ({}): {} ({}/{} passed, {} failed, {} ms)",
+                        report.mode,
+                        if report.ok { "PASS" } else { "FAIL" },
+                        report.passed_runs,
+                        report.total_runs,
+                        report.failed_runs,
+                        report.elapsed_ms
+                    );
+                    for o in &report.outcomes {
+                        let status = if o.ok { "OK" } else { "FAIL" };
+                        let err_suffix = o
+                            .error
+                            .as_deref()
+                            .map(|e| format!(" — {e}"))
+                            .unwrap_or_default();
+                        println!(
+                            "  [{status}] {:<24} platform={:<7} suite={:<24} ({} passed, {} failed, {} ms){err_suffix}",
+                            o.serial,
+                            o.platform,
+                            o.suite_name,
+                            o.passed,
+                            o.failed,
+                            o.elapsed_ms
+                        );
+                    }
+                }
+            }
+            if !report.ok {
+                bail!(
+                    "fleet run ({}) failed ({}/{} runs failed)",
+                    report.mode,
+                    report.failed_runs,
+                    report.total_runs
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+const fn ddi_train_label(train: DdiTrain) -> &'static str {
+    match train {
+        DdiTrain::Ios17To18 => "ios17_to_18(15A5160n)",
+        DdiTrain::Ios26Plus => "ios26_plus(27A5194q)",
+        DdiTrain::Unknown => "unknown",
+    }
 }
 
 fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) -> Result<()> {
@@ -4945,6 +5760,141 @@ mod tests {
                 assert_eq!(record_video, Some(PathBuf::from("suite.mp4")));
             }
             other => panic!("unexpected test --record-video parse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_ios_and_fleet_subcommands() {
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "ios", "devices", "--ai"]),
+            Commands::Ios {
+                action: IosAction::Devices
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "ios", "ddi-status", "--json"]),
+            Commands::Ios {
+                action: IosAction::DdiStatus
+            }
+        ));
+
+        match parse_cli_on_large_stack(&["papz-mobile", "ios", "info", "00008140-UDID"]) {
+            Commands::Ios {
+                action: IosAction::Info { udid },
+            } => assert_eq!(udid, "00008140-UDID"),
+            other => panic!("unexpected ios info parse: {other:?}"),
+        }
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&[
+                "papz-mobile",
+                "ios",
+                "simctl",
+                "location",
+                "SIM-UDID",
+                "-33.8688",
+                "151.2093",
+            ]),
+            Commands::Ios {
+                action: IosAction::Simctl {
+                    action: IosSimctlAction::Location { .. }
+                }
+            }
+        ));
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "runner",
+            "health",
+            "--addr",
+            "127.0.0.1:9001",
+        ]) {
+            Commands::Ios {
+                action:
+                    IosAction::Runner {
+                        addr,
+                        action: IosRunnerAction::Health,
+                    },
+            } => assert_eq!(addr, "127.0.0.1:9001"),
+            other => panic!("unexpected ios runner health parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "runner",
+            "tts",
+            "Hello Apple",
+            "-o",
+            "out.wav",
+            "--lang",
+            "en-US",
+            "--rate",
+            "0.5",
+        ]) {
+            Commands::Ios {
+                action:
+                    IosAction::Runner {
+                        addr,
+                        action:
+                            IosRunnerAction::Tts {
+                                text,
+                                out,
+                                lang,
+                                rate,
+                            },
+                    },
+            } => {
+                assert_eq!(addr, "127.0.0.1:8468");
+                assert_eq!(text, "Hello Apple");
+                assert_eq!(out, PathBuf::from("out.wav"));
+                assert_eq!(lang.as_deref(), Some("en-US"));
+                assert_eq!(rate, Some(0.5));
+            }
+            other => panic!("unexpected ios runner tts parse: {other:?}"),
+        }
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "fleet", "locks", "--reap", "--ai"]),
+            Commands::Fleet {
+                action: FleetAction::Locks { reap: true }
+            }
+        ));
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "fleet",
+            "run",
+            "--suites",
+            "s1.toml,s2.toml",
+            "--devices",
+            "dev1,dev2",
+            "--mode",
+            "shard",
+            "--lock-ttl",
+            "120",
+            "--continue-on-error",
+        ]) {
+            Commands::Fleet {
+                action:
+                    FleetAction::Run {
+                        suites,
+                        devices,
+                        mode,
+                        lock_ttl: 120,
+                        continue_on_error: true,
+                    },
+            } => {
+                assert_eq!(
+                    suites,
+                    vec![PathBuf::from("s1.toml"), PathBuf::from("s2.toml")]
+                );
+                assert_eq!(devices, vec!["dev1".to_string(), "dev2".to_string()]);
+                assert_eq!(mode, "shard");
+            }
+            other => panic!("unexpected fleet run parse: {other:?}"),
         }
     }
 }

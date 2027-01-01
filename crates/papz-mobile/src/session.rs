@@ -10,16 +10,25 @@ use papz_mobile_adb::{
     NativeSttInfo, NativeTtsCatalog, VirtualDisplayInfo,
 };
 use papz_mobile_core::{
-    atomic_write_file, default_lease_store_path, default_local_approver_key_path,
-    ensure_confined_output_path, now_unix_secs, redact_secrets, scrub_untrusted_text, CidrSet,
-    CoordScaleHint, CrashEntry, CropRegion, DeviceDetails, DeviceDriver, DeviceInfo, DeviceLease,
-    DeviceState, GfxStats, LeaseScope, LocalApproverKey, MemInfoMetrics, MobileConfig, MobileKey,
-    PolicyGuard, RecordingState, Rect, SessionLeaseStore, StartupMetrics, SwipeDirection,
-    SystemHealth, TrustedApprover, UiNode, UiSnapshot, VideoStreamConfig, VirtualDisplaySpec,
+    assign_broadcast, assign_shards_round_robin, atomic_write_file, default_fleet_lock_dir,
+    default_lease_store_path, default_local_approver_key_path, ensure_confined_output_path,
+    now_unix_secs, redact_secrets, scrub_untrusted_text, try_acquire_device_lock, CidrSet,
+    CoordScaleHint, CrashEntry, CropRegion, DeviceDetails, DeviceDriver, DeviceFleetLock,
+    DeviceInfo, DeviceLease, DeviceState, FleetDeviceOutcome, FleetDeviceTarget, FleetRunReport,
+    FleetShardAssignment, GfxStats, LeaseScope, LocalApproverKey, MemInfoMetrics, MobileConfig,
+    MobileKey, Platform, PolicyGuard, RecordingState, Rect, SessionLeaseStore, StartupMetrics,
+    SwipeDirection, SystemHealth, TrustedApprover, UiNode, UiSnapshot, VideoStreamConfig,
+    VirtualDisplaySpec, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::{v4l2_camera_hint, EmulatorClient, EmulatorSensor};
 use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
+};
+use papz_mobile_ios::{
+    detect_ddi_train, discover_ios_devices, inspect_local_ddi_cache, simctl as ios_simctl,
+    usbmux as ios_usbmux, DdiCacheStatus, DdiTrain, IosDeviceDetails, IosSimulator,
+    LockdownClient, PapzIosRunnerClient, DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD,
+    DEFAULT_RUNNER_PORT, PAPZ_IOS_DDI_DIR_ENV,
 };
 use papz_mobile_media::watch::{
     default_takeover_state_path, read_takeover_state, request_takeover_file, resolve_takeover_file,
@@ -260,6 +269,31 @@ impl MobileSession {
             .list_devices()
             .await
             .context("failed to query ADB device list")
+    }
+
+    /// Unified multi-platform discovery combining Android ADB devices and iOS Simulators /
+    /// `usbmuxd` USB devices.
+    ///
+    /// Gracefully returns 0 iOS devices when `xcrun` or `usbmuxd` is absent (never breaking
+    /// Android discovery). When ADB is unreachable on an iOS-only host (e.g. macOS without `adb`),
+    /// returns discovered iOS devices instead of failing.
+    pub async fn list_all_devices(&self) -> Result<Vec<DeviceInfo>> {
+        let (adb_res, ios_discovered) =
+            tokio::join!(self.adb.list_devices(), discover_ios_devices());
+        let ios_infos: Vec<DeviceInfo> = ios_discovered.into_iter().map(|d| d.info).collect();
+        match adb_res {
+            Ok(mut devices) => {
+                devices.extend(ios_infos);
+                Ok(devices)
+            }
+            Err(adb_err) => {
+                if !ios_infos.is_empty() {
+                    Ok(ios_infos)
+                } else {
+                    Err(adb_err).context("failed to query ADB device list")
+                }
+            }
+        }
     }
 
     /// Resolves a target device serial (or auto-selects when exactly one online device is attached)
@@ -4443,6 +4477,599 @@ pub fn save_output_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|e| anyhow!("failed to write {}: {e}", resolved.display()))
 }
 
+// ============================================================================
+// iOS DDI Cache, Device Info & PapzIosRunner Helpers
+// ============================================================================
+
+/// Reference Personalized Developer Disk Image (`DDI`) capability train summary.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosDdiTrainRef {
+    pub train: DdiTrain,
+    pub reference_build: &'static str,
+    pub ios_range: &'static str,
+    pub supports_native_hid: bool,
+    pub supports_display_service: bool,
+    pub supports_pasteboard_pull: bool,
+}
+
+/// Structured report returned by `ios ddi-status` and `mobile_ios_control action=ddi_status`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosDdiStatusReport {
+    pub env_var: &'static str,
+    pub env_override: Option<String>,
+    pub status: DdiCacheStatus,
+    pub ready: bool,
+    pub reference_trains: Vec<IosDdiTrainRef>,
+    pub guidance: Vec<String>,
+}
+
+/// Inspects the local Personalized Developer Disk Image cache (`PAPZ_IOS_DDI_DIR` or
+/// `~/.local/share/papz-mobile/ddi`) and returns structured status + setup guidance.
+#[must_use]
+pub fn inspect_ios_ddi_status() -> IosDdiStatusReport {
+    let env_override = std::env::var(PAPZ_IOS_DDI_DIR_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let status = inspect_local_ddi_cache();
+    let ready =
+        status.exists && status.has_image_dmg && status.has_build_manifest && status.has_trustcache;
+
+    let mut guidance = Vec::new();
+    if !status.exists {
+        guidance.push(format!(
+            "Create {} (or set {PAPZ_IOS_DDI_DIR_ENV}) and place Personalized DDI files for train {DDI_TRAIN_IOS17_18_BUILD} (iOS 17-18) or {DDI_TRAIN_IOS26_PLUS_BUILD} (iOS 26+).",
+            status.cache_dir.display()
+        ));
+    } else {
+        if !status.has_image_dmg {
+            guidance.push("Missing Image.dmg in DDI cache directory.".to_string());
+        }
+        if !status.has_build_manifest {
+            guidance.push("Missing BuildManifest.plist in DDI cache directory.".to_string());
+        }
+        if !status.has_trustcache {
+            guidance.push("Missing *.trustcache file in DDI cache directory.".to_string());
+        }
+        if ready {
+            guidance.push(format!(
+                "Local Personalized DDI cache is ready at {}.",
+                status.cache_dir.display()
+            ));
+        }
+    }
+
+    let reference_trains = vec![
+        IosDdiTrainRef {
+            train: DdiTrain::Ios17To18,
+            reference_build: DDI_TRAIN_IOS17_18_BUILD,
+            ios_range: "iOS 17-18",
+            supports_native_hid: DdiTrain::Ios17To18.supports_native_hid(),
+            supports_display_service: DdiTrain::Ios17To18.supports_display_service(),
+            supports_pasteboard_pull: DdiTrain::Ios17To18.supports_pasteboard_pull(),
+        },
+        IosDdiTrainRef {
+            train: DdiTrain::Ios26Plus,
+            reference_build: DDI_TRAIN_IOS26_PLUS_BUILD,
+            ios_range: "iOS 26+",
+            supports_native_hid: DdiTrain::Ios26Plus.supports_native_hid(),
+            supports_display_service: DdiTrain::Ios26Plus.supports_display_service(),
+            supports_pasteboard_pull: DdiTrain::Ios26Plus.supports_pasteboard_pull(),
+        },
+    ];
+
+    IosDdiStatusReport {
+        env_var: PAPZ_IOS_DDI_DIR_ENV,
+        env_override,
+        status,
+        ready,
+        reference_trains,
+        guidance,
+    }
+}
+
+/// Device metadata returned by `ios info <udid>` and `mobile_ios_control action=info`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IosDeviceInfoReport {
+    pub udid: String,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ddi_train: Option<DdiTrain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lockdown: Option<IosDeviceDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator: Option<IosSimulator>,
+}
+
+/// Resolves metadata for an iOS physical USB device (`usbmuxd` + `lockdownd`) or macOS Simulator.
+pub async fn inspect_ios_device_info(udid: &str) -> Result<IosDeviceInfoReport> {
+    let trimmed = udid.trim();
+    if trimmed.is_empty() {
+        bail!("iOS UDID must not be empty");
+    }
+
+    // 1. Check physical USB devices via `usbmuxd` + `lockdownd`.
+    if let Ok(usb_devs) = ios_usbmux::list_usb_devices().await {
+        if let Some(dev) = usb_devs.into_iter().find(|d| d.serial == trimmed) {
+            let lockdown = match LockdownClient::connect_usb(dev.device_id).await {
+                Ok(lc) => lc
+                    .with_timeout(Duration::from_secs(3))
+                    .get_device_values()
+                    .await
+                    .ok(),
+                Err(_) => None,
+            };
+            let os_version = lockdown
+                .as_ref()
+                .map(|d| d.product_version.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let ddi_train = lockdown.as_ref().and_then(|d| {
+                let by_build = detect_ddi_train(&d.build_version);
+                if by_build != DdiTrain::Unknown {
+                    Some(by_build)
+                } else {
+                    let by_ver = detect_ddi_train(&d.product_version);
+                    (by_ver != DdiTrain::Unknown).then_some(by_ver)
+                }
+            });
+            return Ok(IosDeviceInfoReport {
+                udid: dev.serial,
+                kind: "physical_usb",
+                device_id: Some(dev.device_id),
+                os_version,
+                ddi_train,
+                lockdown,
+                simulator: None,
+            });
+        }
+    }
+
+    // 2. Fallback to macOS `xcrun simctl` Simulators.
+    if let Ok(sims) = ios_simctl::list_simulators().await {
+        if let Some(sim) = sims.into_iter().find(|s| s.udid == trimmed) {
+            let os_version = sim.runtime_version();
+            let ddi_train = os_version.as_deref().map(detect_ddi_train);
+            return Ok(IosDeviceInfoReport {
+                udid: sim.udid.clone(),
+                kind: "simulator",
+                device_id: None,
+                os_version,
+                ddi_train,
+                lockdown: None,
+                simulator: Some(sim),
+            });
+        }
+    }
+
+    bail!("iOS device or simulator '{trimmed}' not found (checked usbmuxd USB devices and macOS simctl)")
+}
+
+/// Parses an `--addr` specification for `PapzIosRunnerClient`.
+///
+/// Accepts loopback TCP (`127.0.0.1:8468`, `localhost:8468`, `[::1]:8468`, `:8468`, or `8468`)
+/// or direct `usbmuxd` port forwarding (`usb:<device_id>` or `usb:<device_id>:<port>`).
+pub fn parse_ios_runner_client(addr: &str) -> Result<PapzIosRunnerClient> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return Ok(PapzIosRunnerClient::default_local());
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("usb:") {
+        let mut parts = rest.split(':');
+        let dev_str = parts.next().unwrap_or("");
+        let device_id: u32 = dev_str
+            .parse()
+            .with_context(|| format!("invalid usbmux device_id in '{trimmed}' (expected usb:<device_id>[:<port>])"))?;
+        let port = match parts.next() {
+            Some(p) if !p.is_empty() => p.parse::<u16>().with_context(|| {
+                format!("invalid port in '{trimmed}' (expected usb:<device_id>[:<port>])")
+            })?,
+            _ => DEFAULT_RUNNER_PORT,
+        };
+        if parts.next().is_some() {
+            bail!("invalid usbmux runner address '{trimmed}' (expected usb:<device_id>[:<port>])");
+        }
+        return Ok(PapzIosRunnerClient::new_usb(device_id, port));
+    }
+
+    // Bare port number or `:port` shorthand -> loopback `127.0.0.1:<port>`.
+    if let Ok(port) = trimmed.parse::<u16>() {
+        return Ok(PapzIosRunnerClient::new_local(port));
+    }
+    if let Some(port_str) = trimmed.strip_prefix(':') {
+        let port: u16 = port_str
+            .parse()
+            .with_context(|| format!("invalid runner port in '{trimmed}'"))?;
+        return Ok(PapzIosRunnerClient::new_local(port));
+    }
+
+    let (host, port_str) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("invalid runner --addr '{trimmed}' (expected 127.0.0.1:<port> or usb:<device_id>[:<port>])"))?;
+    let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let port: u16 = port_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid port in runner --addr '{trimmed}'"))?;
+
+    if !matches!(host_clean, "127.0.0.1" | "localhost" | "::1") {
+        bail!(
+            "PapzIosRunnerClient only supports loopback TCP (127.0.0.1:<port>) or usbmux forwarding (usb:<device_id>[:<port>]); got '{trimmed}'"
+        );
+    }
+
+    Ok(PapzIosRunnerClient::new_local(port))
+}
+
+// ============================================================================
+// Multi-Device Fleet Pool Runner (Parallel Sharding + Broadcast + RAII Locks)
+// ============================================================================
+
+/// Execution distribution strategy for `papz-mobile fleet run` and `mobile_fleet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetRunMode {
+    Shard,
+    Broadcast,
+}
+
+impl FleetRunMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shard => "shard",
+            Self::Broadcast => "broadcast",
+        }
+    }
+}
+
+impl FromStr for FleetRunMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shard" => Ok(Self::Shard),
+            "broadcast" => Ok(Self::Broadcast),
+            other => bail!("invalid fleet mode '{other}' (expected 'shard' or 'broadcast')"),
+        }
+    }
+}
+
+/// Parameters for executing declarative TOML suites across a multi-device fleet.
+#[derive(Debug, Clone)]
+pub struct FleetRunOptions {
+    pub suites: Vec<PathBuf>,
+    pub devices: Vec<String>,
+    pub mode: FleetRunMode,
+    pub lock_ttl_secs: u64,
+    pub continue_on_error: bool,
+    pub owner: String,
+}
+
+/// Executes one or more TOML test suites concurrently across multiple devices using
+/// cross-process RAII [`DeviceFleetLock`] guards and one isolated [`MobileSession`] per device.
+pub async fn run_fleet_suites(
+    base_config: &MobileConfig,
+    opts: &FleetRunOptions,
+) -> Result<FleetRunReport> {
+    let started = Instant::now();
+
+    // 1. Validate & pre-load all TOML suites before acquiring any device locks.
+    if opts.suites.is_empty() {
+        bail!("fleet run requires at least one suite path (--suites)");
+    }
+    let mut loaded_suites = Vec::with_capacity(opts.suites.len());
+    for path in &opts.suites {
+        let parsed = crate::suite::load_toml_suite(path)
+            .with_context(|| format!("failed to load suite '{}'", path.display()))?;
+        loaded_suites.push((path.clone(), parsed));
+    }
+
+    // 2. Resolve target devices (explicit `--devices` or auto-discovered online Android devices).
+    let adb = AdbClient::from_config(&base_config.adb);
+    let targets: Vec<FleetDeviceTarget> = if !opts.devices.is_empty() {
+        let known = adb.list_devices().await.unwrap_or_default();
+        let mut out = Vec::new();
+        for raw in &opts.devices {
+            let serial = raw.trim();
+            if serial.is_empty() || out.iter().any(|t: &FleetDeviceTarget| t.serial == serial) {
+                continue;
+            }
+            if let Some(found) = known.iter().find(|d| d.serial == serial) {
+                out.push(FleetDeviceTarget::new(
+                    found.serial.clone(),
+                    found.platform,
+                    found.model.clone(),
+                ));
+            } else {
+                out.push(FleetDeviceTarget::new(
+                    serial.to_string(),
+                    Platform::Android,
+                    None,
+                ));
+            }
+        }
+        if out.is_empty() {
+            bail!("--devices contained no valid non-empty serials");
+        }
+        out
+    } else {
+        let discovered = adb
+            .list_devices()
+            .await
+            .context("failed to query ADB devices for fleet auto-discovery")?;
+        let online: Vec<FleetDeviceTarget> = discovered
+            .into_iter()
+            .filter(|d| d.state == DeviceState::Online)
+            .map(|d| FleetDeviceTarget::new(d.serial, d.platform, d.model))
+            .collect();
+        if online.is_empty() {
+            bail!("no online Android devices available for fleet run (connect devices or pass --devices)");
+        }
+        online
+    };
+
+    // 3. Build deterministic shard or broadcast assignments.
+    let assignments: Vec<FleetShardAssignment> = match opts.mode {
+        FleetRunMode::Shard => assign_shards_round_robin(&targets, &opts.suites),
+        FleetRunMode::Broadcast => {
+            let mut base = assign_broadcast(&targets, &opts.suites[0]);
+            if opts.suites.len() > 1 {
+                for assignment in &mut base {
+                    assignment.suite_paths.extend(opts.suites[1..].iter().cloned());
+                }
+            }
+            base
+        }
+    };
+    if assignments.is_empty() {
+        bail!("fleet assignment produced no runnable device/suite pairs");
+    }
+
+    // 4. Acquire cross-process RAII `DeviceFleetLock` per assigned device before spawning workers.
+    let lock_dir = default_fleet_lock_dir();
+    let lock_ttl = if opts.lock_ttl_secs == 0 {
+        DEFAULT_LOCK_TTL_SECS
+    } else {
+        opts.lock_ttl_secs
+    };
+    let owner = if opts.owner.trim().is_empty() {
+        format!("papz-mobile-fleet:{}", std::process::id())
+    } else {
+        opts.owner.clone()
+    };
+
+    let mut locked_assignments: Vec<(FleetShardAssignment, DeviceFleetLock)> =
+        Vec::with_capacity(assignments.len());
+    let mut outcomes: Vec<FleetDeviceOutcome> = Vec::new();
+
+    for assignment in assignments {
+        match try_acquire_device_lock(&lock_dir, &assignment.device.serial, &owner, lock_ttl) {
+            Ok(lock) => locked_assignments.push((assignment, lock)),
+            Err(err) => {
+                if opts.continue_on_error {
+                    for suite_path in &assignment.suite_paths {
+                        let suite_name = loaded_suites
+                            .iter()
+                            .find(|(p, _)| p == suite_path)
+                            .map(|(_, s)| s.suite.name.clone())
+                            .unwrap_or_else(|| suite_path.display().to_string());
+                        outcomes.push(FleetDeviceOutcome {
+                            serial: assignment.device.serial.clone(),
+                            platform: assignment.device.platform,
+                            suite_name,
+                            ok: false,
+                            passed: 0,
+                            failed: 1,
+                            elapsed_ms: 0,
+                            error: Some(err.to_string()),
+                        });
+                    }
+                } else {
+                    // Dropping `locked_assignments` immediately releases any previously acquired locks.
+                    bail!(
+                        "failed to acquire fleet lock for device '{}': {err}",
+                        assignment.device.serial
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Execute suites concurrently across devices (`JoinSet`, one isolated `MobileSession` per device).
+    // Uses `spawn_blocking` + per-device `current_thread` runtime because `suite::execute_step_list`
+    // boxes recursive steps as `!Send`, keeping `run_fleet_suites` itself `Send` for MCP callers.
+    let suite_map = Arc::new(loaded_suites);
+    let continue_on_error = opts.continue_on_error;
+    let mut join_set: tokio::task::JoinSet<(String, Platform, Vec<FleetDeviceOutcome>)> =
+        tokio::task::JoinSet::new();
+
+    for (assignment, fleet_lock) in locked_assignments {
+        let cfg = base_config.clone();
+        let suite_map = Arc::clone(&suite_map);
+        let serial = assignment.device.serial.clone();
+        let platform = assignment.device.platform;
+        let suite_paths = assignment.suite_paths;
+
+        join_set.spawn_blocking(move || {
+            // Hold RAII lock for the full lifetime of this device worker; automatically dropped on return/panic.
+            let _fleet_lock = fleet_lock;
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let dev_outcomes = suite_paths
+                        .iter()
+                        .map(|sp| {
+                            let suite_name = suite_map
+                                .iter()
+                                .find(|(p, _)| p == sp)
+                                .map(|(_, s)| s.suite.name.clone())
+                                .unwrap_or_else(|| sp.display().to_string());
+                            FleetDeviceOutcome {
+                                serial: serial.clone(),
+                                platform,
+                                suite_name,
+                                ok: false,
+                                passed: 0,
+                                failed: 1,
+                                elapsed_ms: 0,
+                                error: Some(format!("failed to create device worker runtime: {err}")),
+                            }
+                        })
+                        .collect();
+                    return (serial, platform, dev_outcomes);
+                }
+            };
+
+            rt.block_on(async move {
+                let mut dev_outcomes = Vec::with_capacity(suite_paths.len());
+
+                let mut dev_sess = match MobileSession::new(cfg, Some(serial.clone())) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        for sp in &suite_paths {
+                            let suite_name = suite_map
+                                .iter()
+                                .find(|(p, _)| p == sp)
+                                .map(|(_, s)| s.suite.name.clone())
+                                .unwrap_or_else(|| sp.display().to_string());
+                            dev_outcomes.push(FleetDeviceOutcome {
+                                serial: serial.clone(),
+                                platform,
+                                suite_name,
+                                ok: false,
+                                passed: 0,
+                                failed: 1,
+                                elapsed_ms: 0,
+                                error: Some(format!("failed to create device session: {err}")),
+                            });
+                        }
+                        return (serial, platform, dev_outcomes);
+                    }
+                };
+
+                for sp in suite_paths {
+                    let s0 = Instant::now();
+                    let loaded = suite_map
+                        .iter()
+                        .find(|(p, _)| *p == sp)
+                        .map(|(_, s)| s.clone());
+                    let Some(suite_file) = loaded else {
+                        dev_outcomes.push(FleetDeviceOutcome {
+                            serial: serial.clone(),
+                            platform,
+                            suite_name: sp.display().to_string(),
+                            ok: false,
+                            passed: 0,
+                            failed: 1,
+                            elapsed_ms: 0,
+                            error: Some(format!("preloaded suite missing for {}", sp.display())),
+                        });
+                        if !continue_on_error {
+                            break;
+                        }
+                        continue;
+                    };
+
+                    let suite_name = suite_file.suite.name.clone();
+                    match crate::suite::run_test_suite_with_base_dir(
+                        &mut dev_sess,
+                        &suite_file,
+                        sp.parent(),
+                        Some(&sp),
+                        continue_on_error,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(rep) => {
+                            let err_msg = if rep.ok {
+                                None
+                            } else {
+                                rep.steps
+                                    .iter()
+                                    .find(|st| !st.ok)
+                                    .map(|st| {
+                                        format!(
+                                            "step {} ({}) failed: {}",
+                                            st.index, st.name, st.detail
+                                        )
+                                    })
+                                    .or_else(|| Some("suite reported failure".to_string()))
+                            };
+                            let ok = rep.ok;
+                            dev_outcomes.push(FleetDeviceOutcome {
+                                serial: serial.clone(),
+                                platform,
+                                suite_name: rep.name,
+                                ok,
+                                passed: rep.passed,
+                                failed: rep.failed,
+                                elapsed_ms: rep.elapsed_ms,
+                                error: err_msg,
+                            });
+                            if !ok && !continue_on_error {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            dev_outcomes.push(FleetDeviceOutcome {
+                                serial: serial.clone(),
+                                platform,
+                                suite_name,
+                                ok: false,
+                                passed: 0,
+                                failed: 1,
+                                elapsed_ms: s0.elapsed().as_millis() as u64,
+                                error: Some(err.to_string()),
+                            });
+                            if !continue_on_error {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                (serial, platform, dev_outcomes)
+            })
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((_serial, _platform, dev_outcomes)) => outcomes.extend(dev_outcomes),
+            Err(join_err) => outcomes.push(FleetDeviceOutcome {
+                serial: "unknown".to_string(),
+                platform: Platform::Android,
+                suite_name: "fleet-worker".to_string(),
+                ok: false,
+                passed: 0,
+                failed: 1,
+                elapsed_ms: 0,
+                error: Some(format!("fleet worker task failed: {join_err}")),
+            }),
+        }
+    }
+
+    outcomes.sort_by(|a, b| {
+        a.serial
+            .cmp(&b.serial)
+            .then_with(|| a.suite_name.cmp(&b.suite_name))
+    });
+
+    Ok(FleetRunReport::from_outcomes(
+        opts.mode.as_str(),
+        started.elapsed().as_millis() as u64,
+        outcomes,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4638,5 +5265,57 @@ mod tests {
         let decoded = decode_wav(&std::fs::read(&tmp).expect("read wav")).expect("decode wav");
         assert_eq!(decoded.sample_rate, 16_000);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parse_ios_runner_client_accepts_loopback_and_usb_and_rejects_remote_host() {
+        let def = parse_ios_runner_client("127.0.0.1:8468").expect("default loopback");
+        assert_eq!(
+            def.transport(),
+            &papz_mobile_ios::RunnerTransport::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 8468,
+            }
+        );
+
+        let local = parse_ios_runner_client("localhost:9100").expect("localhost port");
+        assert_eq!(
+            local.transport(),
+            &papz_mobile_ios::RunnerTransport::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 9100,
+            }
+        );
+
+        let usb = parse_ios_runner_client("usb:7:8470").expect("usb transport");
+        assert_eq!(
+            usb.transport(),
+            &papz_mobile_ios::RunnerTransport::Usbmux {
+                device_id: 7,
+                port: 8470,
+            }
+        );
+
+        assert!(parse_ios_runner_client("192.168.1.50:8468").is_err());
+    }
+
+    #[test]
+    fn inspect_ios_ddi_status_reports_reference_trains_and_env_var() {
+        let rep = inspect_ios_ddi_status();
+        assert_eq!(rep.env_var, PAPZ_IOS_DDI_DIR_ENV);
+        assert_eq!(rep.reference_trains.len(), 2);
+        assert_eq!(rep.reference_trains[0].reference_build, DDI_TRAIN_IOS17_18_BUILD);
+        assert_eq!(rep.reference_trains[1].reference_build, DDI_TRAIN_IOS26_PLUS_BUILD);
+        assert!(!rep.guidance.is_empty());
+    }
+
+    #[test]
+    fn fleet_run_mode_parses_shard_and_broadcast() {
+        assert_eq!(FleetRunMode::from_str("shard").unwrap(), FleetRunMode::Shard);
+        assert_eq!(
+            FleetRunMode::from_str("BROADCAST").unwrap(),
+            FleetRunMode::Broadcast
+        );
+        assert!(FleetRunMode::from_str("invalid").is_err());
     }
 }
