@@ -13,9 +13,18 @@ Versioning follows GTFO SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increme
 - **Beta-Only Push-to-Install OTA Notifications (`src/beta/`):**
   - Conditional `beta`-flavor-only Firebase Messaging (`papz_beta_updates` topic, compiled in only when `src/beta/google-services.json` is present; gitignored and strictly stripped from the `play` flavor) plus a 6-hour `WorkManager` fallback for open-source self-builds.
   - Tapping an update notification opens Settings and immediately fetches the pinned `version.json`, verifies constant-time SHA-256, and starts `PackageInstaller.Session` (never trusting raw APK URLs inside push payloads), plus optional **Pre-download on Wi-Fi** and **Notify about updates** toggles in Settings.
+- **Phase 1A Agent Automation & Device Controls (`papz-helper.dex` v0.2):**
+  - Multi-window XML hierarchy capture, 3-tier Unicode typing, gesture primitives (`double_tap`, `drag`, `pinch`, `scroll_to`), clipboard read/write, and an on-device Toast ring buffer.
+  - Token-compressed UI snapshots with action-returns-delta diffs, modular `--caps` MCP capability profiles, and 18 new CLI device controls.
+- **Option D (Orbital Device) Adaptive Icons (`play` + `beta`):**
+  - Replaced placeholder launcher icons with Nano Banana 3 Orbital Device Adaptive Icons across both `play` and `beta` flavors, including Android 13+ themed `<monochrome>` icon layers.
 
 ### Changed
 - **App Branding (`Papz` / `Papz Beta`):** Updated all user-facing Android labels, headers, notification titles, and settings text from "Papz Mobile" to **Papz** (`play`) / **Papz Beta** (`beta`) while preserving package IDs (`com.gtfostudios.papzmobile[.beta]`) for seamless in-place upgrades.
+- **Offline Typography & 14sp Dark Zinc Floor:** Bundled offline Google Sans Flex and Google Sans Code font families and lifted Mobile Dark Zinc body/label typography to a 14sp readable minimum floor.
+
+### Security
+- **MCP Token Redaction & Full Session Policy Enforcement:** Redacted sensitive tokens from MCP outputs/logs and enforced full session policy checks consistently across all MCP tool handlers.
 
 ## [0.1.7] - 2026-12-31 (Alpha)
 
