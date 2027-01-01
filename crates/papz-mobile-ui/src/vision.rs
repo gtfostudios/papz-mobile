@@ -6,8 +6,8 @@ use crate::report::{build_visual_diff_strip as compose_visual_diff_strip, Report
 pub use crate::report::{build_contact_sheet, build_visual_diff_strip, ContactTile};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
-pub use papz_mobile_core::{CoordScaleHint, CropRegion};
-use papz_mobile_core::{Rect, UiNode};
+pub use papz_mobile_core::{CoordScaleHint, CoordUnit, CropRegion};
+use papz_mobile_core::{Platform, Rect, UiNode, UiSnapshot};
 pub use piccy::diff::SsimDiffResult;
 use piccy::diff::compare_png_ssim_heatmap;
 use piccy::{analyze_image, process_image, ProcessOptions};
@@ -44,6 +44,12 @@ pub struct EncodedImage {
 pub struct AnnotatedScreen {
     pub image: EncodedImage,
     pub marks: Vec<SetOfMarkEntry>,
+    /// Coordinate unit of `marks[*].center_x` / `center_y` (`PhysicalPx` on Android,
+    /// `LogicalPt` on iOS).
+    pub coord_unit: CoordUnit,
+    /// Scale factor applied when projecting `UiNode.bounds` onto the oriented screenshot pixels
+    /// (`1.0` for Android 1:1 pixels, `2.0` for Retina iPad, `3.0` for Retina iPhone Pro).
+    pub scale_factor: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,7 +126,7 @@ fn oriented_dimensions(raw_w: u32, raw_h: u32, orientation: Orientation) -> (u32
 
 /// Decodes a raw PNG/JPEG/WebP screenshot and applies its EXIF orientation so pixel coordinates
 /// match upright logical display coordinates and `piccy`'s auto-oriented output.
-fn decode_oriented_image(bytes: &[u8]) -> Result<DynamicImage, VisionError> {
+pub(crate) fn decode_oriented_image(bytes: &[u8]) -> Result<DynamicImage, VisionError> {
     let mut decoder = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| VisionError::Image(e.to_string()))?
@@ -294,7 +300,83 @@ pub fn compare_and_build_diff_strip(
     Ok((diff, strip))
 }
 
-/// Draws numbered Set-of-Mark `[1]..[N]` boxes and crisp bitmap badges onto a screenshot.
+/// Resolves `(scale_x, scale_y, coord_unit)` to project `snapshot.nodes[*].bounds` onto an
+/// oriented screenshot of size `img_w x img_h` pixels while keeping tap coordinates in the
+/// snapshot's native coordinate space (`PhysicalPx` on Android, `LogicalPt` on iOS).
+#[must_use]
+pub fn resolve_snapshot_pixel_scale(
+    snapshot: &UiSnapshot,
+    img_w: u32,
+    img_h: u32,
+) -> (f64, f64, CoordUnit) {
+    let coord_unit = snapshot.coord_unit.unwrap_or(match snapshot.platform {
+        Platform::Ios => CoordUnit::LogicalPt,
+        Platform::Android => CoordUnit::PhysicalPx,
+    });
+
+    let explicit_scale = snapshot
+        .scale_factor
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(f64::from);
+
+    if snapshot.screen_width > 0 && snapshot.screen_height > 0 && img_w > 0 && img_h > 0 {
+        let same_orientation = (img_w > img_h) == (snapshot.screen_width > snapshot.screen_height)
+            || img_w == img_h
+            || snapshot.screen_width == snapshot.screen_height;
+        if same_orientation {
+            let sx = f64::from(img_w) / f64::from(snapshot.screen_width);
+            let sy = f64::from(img_h) / f64::from(snapshot.screen_height);
+            return (sx, sy, coord_unit);
+        }
+    }
+
+    match coord_unit {
+        CoordUnit::LogicalPt => {
+            let sf = explicit_scale.unwrap_or(1.0);
+            (sf, sf, CoordUnit::LogicalPt)
+        }
+        CoordUnit::PhysicalPx => (1.0, 1.0, CoordUnit::PhysicalPx),
+    }
+}
+
+/// Projects a node's bounds into clamped pixel coordinates `[x0, y0, x1, y1)` on an oriented
+/// screenshot of dimensions `img_w x img_h`.
+#[must_use]
+fn map_node_bounds_to_pixels(
+    bounds: Rect,
+    scale_x: f64,
+    scale_y: f64,
+    img_w: u32,
+    img_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if img_w == 0
+        || img_h == 0
+        || !scale_x.is_finite()
+        || !scale_y.is_finite()
+        || scale_x <= 0.0
+        || scale_y <= 0.0
+    {
+        return None;
+    }
+    let max_x = f64::from(img_w);
+    let max_y = f64::from(img_h);
+    let x0 = (f64::from(bounds.left) * scale_x).round().clamp(0.0, max_x) as u32;
+    let y0 = (f64::from(bounds.top) * scale_y).round().clamp(0.0, max_y) as u32;
+    let x1 = (f64::from(bounds.right) * scale_x).round().clamp(0.0, max_x) as u32;
+    let y1 = (f64::from(bounds.bottom) * scale_y).round().clamp(0.0, max_y) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0, y0, x1, y1))
+}
+
+/// Draws numbered Set-of-Mark `[1]..[N]` boxes and crisp bitmap badges onto a screenshot using
+/// `1:1` pixel bounds (preserving Android behavior and backwards compatibility).
+///
+/// For iOS logical-point snapshots (`2.0x` iPad, `3.0x` iPhone), prefer
+/// [`annotate_set_of_mark_for_snapshot`] or [`annotate_set_of_mark_scaled`] so boxes render at
+/// physical Retina pixel coordinates while `SetOfMarkEntry.center_x` / `center_y` remain in
+/// tap-ready logical points.
 pub fn annotate_set_of_mark(
     raw_png: &[u8],
     nodes: &[UiNode],
@@ -303,7 +385,98 @@ pub fn annotate_set_of_mark(
     max_dimension: u32,
     max_marks: usize,
 ) -> Result<AnnotatedScreen, VisionError> {
+    annotate_set_of_mark_scaled(
+        raw_png,
+        nodes,
+        1.0,
+        1.0,
+        CoordUnit::PhysicalPx,
+        format,
+        quality,
+        max_dimension,
+        max_marks,
+    )
+}
+
+/// Draws numbered Set-of-Mark `[1]..[N]` boxes onto an EXIF-oriented screenshot by projecting
+/// `nodes[*].bounds` with `(scale_x, scale_y)` into physical pixels, while preserving tap-ready
+/// `SetOfMarkEntry.center_x` / `center_y` in the original `node.bounds` coordinate space.
+#[allow(clippy::too_many_arguments)]
+pub fn annotate_set_of_mark_scaled(
+    raw_png: &[u8],
+    nodes: &[UiNode],
+    scale_x: f32,
+    scale_y: f32,
+    coord_unit: CoordUnit,
+    format: &str,
+    quality: u8,
+    max_dimension: u32,
+    max_marks: usize,
+) -> Result<AnnotatedScreen, VisionError> {
     let img = decode_oriented_image(raw_png)?.into_rgba8();
+    let sx = if scale_x.is_finite() && scale_x > 0.0 {
+        f64::from(scale_x)
+    } else {
+        1.0
+    };
+    let sy = if scale_y.is_finite() && scale_y > 0.0 {
+        f64::from(scale_y)
+    } else {
+        1.0
+    };
+    render_set_of_mark_rgba(
+        img,
+        nodes,
+        sx,
+        sy,
+        coord_unit,
+        format,
+        quality,
+        max_dimension,
+        max_marks,
+    )
+}
+
+/// Draws numbered Set-of-Mark `[1]..[N]` boxes onto an EXIF-oriented screenshot using `snapshot`
+/// metadata to automatically map logical points (iOS `2.0x`/`3.0x` Retina) or physical pixels
+/// (Android `1:1`) onto screenshot pixels while returning tap-ready centers in `snapshot`'s
+/// native coordinate space.
+pub fn annotate_set_of_mark_for_snapshot(
+    raw_png: &[u8],
+    snapshot: &UiSnapshot,
+    format: &str,
+    quality: u8,
+    max_dimension: u32,
+    max_marks: usize,
+) -> Result<AnnotatedScreen, VisionError> {
+    let img = decode_oriented_image(raw_png)?.into_rgba8();
+    let (img_w, img_h) = img.dimensions();
+    let (scale_x, scale_y, coord_unit) = resolve_snapshot_pixel_scale(snapshot, img_w, img_h);
+    render_set_of_mark_rgba(
+        img,
+        &snapshot.nodes,
+        scale_x,
+        scale_y,
+        coord_unit,
+        format,
+        quality,
+        max_dimension,
+        max_marks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_set_of_mark_rgba(
+    img: RgbaImage,
+    nodes: &[UiNode],
+    scale_x: f64,
+    scale_y: f64,
+    coord_unit: CoordUnit,
+    format: &str,
+    quality: u8,
+    max_dimension: u32,
+    max_marks: usize,
+) -> Result<AnnotatedScreen, VisionError> {
     let (width, height) = img.dimensions();
     let mut rgba = img.into_raw();
 
@@ -318,22 +491,23 @@ pub fn annotate_set_of_mark(
         [8, 145, 178, 255],   // cyan
     ];
 
+    // Scale box outline slightly on Retina screenshots so borders stay crisp after downscaling.
+    let stroke = (3.0 * scale_x.max(scale_y).clamp(1.0, 2.0)).round() as u32;
+
     for node in nodes.iter().filter(|n| n.is_interactive() && !n.bounds.is_empty()) {
         if marks.len() >= cap {
             break;
         }
+        let Some((x0, y0, x1, y1)) =
+            map_node_bounds_to_pixels(node.bounds, scale_x, scale_y, width, height)
+        else {
+            continue;
+        };
+
         let mark_idx = marks.len() + 1;
         let color = palette[(mark_idx - 1) % palette.len()];
 
-        let x0 = node.bounds.left.clamp(0, width as i32 - 1) as u32;
-        let y0 = node.bounds.top.clamp(0, height as i32 - 1) as u32;
-        let x1 = node.bounds.right.clamp(0, width as i32) as u32;
-        let y1 = node.bounds.bottom.clamp(0, height as i32) as u32;
-        if x1 <= x0 || y1 <= y0 {
-            continue;
-        }
-
-        draw_rect_outline(&mut rgba, width, height, x0, y0, x1, y1, 3, color);
+        draw_rect_outline(&mut rgba, width, height, x0, y0, x1, y1, stroke, color);
 
         let badge_text = mark_idx.to_string();
         let scale = (height / 240).clamp(2, 5);
@@ -357,6 +531,8 @@ pub fn annotate_set_of_mark(
             [255, 255, 255, 255],
         );
 
+        // Always report tap-ready center coordinates in `node.bounds`' native space
+        // (logical points on iOS, physical pixels on Android) to avoid 2x/3x tap overshoot.
         let (cx, cy) = node.bounds.center();
         marks.push(SetOfMarkEntry {
             mark: mark_idx,
@@ -379,6 +555,8 @@ pub fn annotate_set_of_mark(
     Ok(AnnotatedScreen {
         image: encoded,
         marks,
+        coord_unit,
+        scale_factor: ((scale_x + scale_y) * 0.5) as f32,
     })
 }
 
@@ -732,5 +910,205 @@ mod tests {
         assert_eq!(hint.orig_width, 20);
         assert_eq!(hint.orig_height, 40);
         assert_eq!(hint.to_device_coords(10.0, 20.0), (10, 20));
+    }
+
+    fn make_button_node(ref_id: &str, label: &str, bounds: Rect, class_name: &str) -> UiNode {
+        UiNode {
+            ref_id: ref_id.to_string(),
+            role: "button".to_string(),
+            label: label.to_string(),
+            content_desc: String::new(),
+            resource_id: format!("btn_{ref_id}"),
+            class_name: class_name.to_string(),
+            package: "com.example.app".to_string(),
+            bounds,
+            depth: 2,
+            clickable: true,
+            editable: false,
+            scrollable: false,
+            checkable: false,
+            checked: false,
+            enabled: true,
+            focused: false,
+            selected: false,
+            password: false,
+        }
+    }
+
+    #[test]
+    fn set_of_mark_android_1080x2400_preserves_1_to_1_pixels() {
+        let png = solid_png(1080, 2400, [240, 240, 240, 255]);
+        let btn = make_button_node(
+            "e1",
+            "Continue",
+            Rect::new(100, 1800, 980, 1944),
+            "android.widget.Button",
+        );
+        let snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.app".to_string()),
+            screen_width: 1080,
+            screen_height: 2400,
+            total_raw_nodes: 1,
+            nodes: vec![btn],
+            display_id: None,
+            scale_factor: Some(2.625),
+            coord_unit: Some(CoordUnit::PhysicalPx),
+            blocking_dialog: None,
+            keyboard_visible: false,
+        };
+
+        let som = annotate_set_of_mark_for_snapshot(&png, &snap, "png", 95, 0, 20)
+            .expect("android 1:1 annotate");
+        assert_eq!(som.coord_unit, CoordUnit::PhysicalPx);
+        assert!((som.scale_factor - 1.0).abs() < 1e-4);
+        assert_eq!(som.marks.len(), 1);
+        assert_eq!(som.marks[0].center_x, 540);
+        assert_eq!(som.marks[0].center_y, 1872);
+
+        let annotated = image::load_from_memory(&som.image.bytes)
+            .expect("decode android annotated")
+            .into_rgba8();
+        assert_eq!(annotated.dimensions(), (1080, 2400));
+        // Box border drawn at exact 1:1 Android pixel coordinates [100, 1800..980, 1944].
+        assert_eq!(annotated.get_pixel(100, 1800).0, [239, 68, 68, 255]);
+        assert_eq!(annotated.get_pixel(979, 1943).0, [239, 68, 68, 255]);
+        // Interior remains untouched background.
+        assert_eq!(annotated.get_pixel(540, 1872).0, [240, 240, 240, 255]);
+    }
+
+    #[test]
+    fn set_of_mark_ipad_2x_scales_boxes_to_pixels_and_keeps_logical_centers() {
+        // iPad 768x1024 logical points on 1536x2048 physical pixels (2.0x Retina).
+        let png = solid_png(1536, 2048, [245, 245, 245, 255]);
+        let btn = make_button_node(
+            "e1",
+            "Settings",
+            Rect::new(200, 400, 320, 444),
+            "XCUIElementTypeButton",
+        );
+        let snap = UiSnapshot {
+            platform: Platform::Ios,
+            package: Some("com.example.ipad".to_string()),
+            screen_width: 768,
+            screen_height: 1024,
+            total_raw_nodes: 1,
+            nodes: vec![btn],
+            display_id: None,
+            scale_factor: Some(2.0),
+            coord_unit: Some(CoordUnit::LogicalPt),
+            blocking_dialog: None,
+            keyboard_visible: false,
+        };
+
+        let som = annotate_set_of_mark_for_snapshot(&png, &snap, "png", 95, 0, 20)
+            .expect("ipad 2x annotate");
+        assert_eq!(som.coord_unit, CoordUnit::LogicalPt);
+        assert!((som.scale_factor - 2.0).abs() < 1e-4);
+        assert_eq!(som.marks.len(), 1);
+        // Tap-ready center MUST remain in logical points (260, 422), NOT 2x physical (520, 844)!
+        assert_eq!(som.marks[0].center_x, 260);
+        assert_eq!(som.marks[0].center_y, 422);
+
+        let annotated = image::load_from_memory(&som.image.bytes)
+            .expect("decode ipad annotated")
+            .into_rgba8();
+        assert_eq!(annotated.dimensions(), (1536, 2048));
+        // Box border drawn at 2.0x physical pixels: [400, 800..640, 888].
+        assert_eq!(annotated.get_pixel(400, 800).0, [239, 68, 68, 255]);
+        assert_eq!(annotated.get_pixel(639, 887).0, [239, 68, 68, 255]);
+        // Unscaled logical coordinate (200, 400) must remain untouched background.
+        assert_eq!(annotated.get_pixel(200, 400).0, [245, 245, 245, 255]);
+    }
+
+    #[test]
+    fn set_of_mark_ipad_2x_exif_orientation_3_upside_down_maps_upright_and_logical_centers() {
+        // Upside-down iPad (EXIF Orientation=3, post-IDAT eXIf like Apple ImageIO):
+        // raw bottom-right red quadrant rotates 180° into upright top-left (0..768, 0..1024).
+        let png = bottom_right_red_png(1536, 2048, 3, true);
+        let btn = make_button_node(
+            "e1",
+            "Confirm",
+            Rect::new(420, 620, 560, 664),
+            "XCUIElementTypeButton",
+        );
+        let snap = UiSnapshot {
+            platform: Platform::Ios,
+            package: Some("com.example.ipad".to_string()),
+            screen_width: 768,
+            screen_height: 1024,
+            total_raw_nodes: 1,
+            nodes: vec![btn],
+            display_id: None,
+            scale_factor: Some(2.0),
+            coord_unit: Some(CoordUnit::LogicalPt),
+            blocking_dialog: None,
+            keyboard_visible: false,
+        };
+
+        let som = annotate_set_of_mark_for_snapshot(&png, &snap, "png", 95, 0, 20)
+            .expect("ipad 2x exif3 annotate");
+        assert_eq!(som.coord_unit, CoordUnit::LogicalPt);
+        assert!((som.scale_factor - 2.0).abs() < 1e-4);
+        assert_eq!(som.marks.len(), 1);
+        // Logical center stays (490, 642), never doubled to (980, 1284).
+        assert_eq!(som.marks[0].center_x, 490);
+        assert_eq!(som.marks[0].center_y, 642);
+
+        let annotated = image::load_from_memory(&som.image.bytes)
+            .expect("decode ipad exif3 annotated")
+            .into_rgba8();
+        assert_eq!(annotated.dimensions(), (1536, 2048));
+        // Upright top-left preserves rotated red quadrant; upright bottom-right has 2x overlay box.
+        assert_eq!(annotated.get_pixel(10, 10).0, [255, 0, 0, 255]);
+        // Logical [420, 620..560, 664] * 2.0 -> physical [840, 1240..1120, 1328].
+        assert_eq!(annotated.get_pixel(840, 1240).0, [239, 68, 68, 255]);
+        assert_eq!(annotated.get_pixel(1119, 1327).0, [239, 68, 68, 255]);
+        // Unscaled logical coordinate (420, 620) lies in the upright top-left red quadrant (untouched).
+        assert_eq!(annotated.get_pixel(420, 620).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn set_of_mark_iphone_pro_3x_scales_boxes_to_pixels_and_keeps_logical_centers() {
+        // iPhone Pro 393x852 logical points on 1179x2556 physical pixels (3.0x Retina).
+        let png = solid_png(1179, 2556, [250, 250, 250, 255]);
+        let btn = make_button_node(
+            "e1",
+            "Pay Now",
+            Rect::new(40, 700, 353, 748),
+            "XCUIElementTypeButton",
+        );
+        let snap = UiSnapshot {
+            platform: Platform::Ios,
+            package: Some("com.example.iphone".to_string()),
+            screen_width: 393,
+            screen_height: 852,
+            total_raw_nodes: 1,
+            nodes: vec![btn],
+            display_id: None,
+            scale_factor: Some(3.0),
+            coord_unit: Some(CoordUnit::LogicalPt),
+            blocking_dialog: None,
+            keyboard_visible: false,
+        };
+
+        let som = annotate_set_of_mark_for_snapshot(&png, &snap, "png", 95, 0, 20)
+            .expect("iphone 3x annotate");
+        assert_eq!(som.coord_unit, CoordUnit::LogicalPt);
+        assert!((som.scale_factor - 3.0).abs() < 1e-4);
+        assert_eq!(som.marks.len(), 1);
+        // Tap-ready center MUST remain in logical points (196, 724), NOT 3x physical (588, 2172)!
+        assert_eq!(som.marks[0].center_x, 196);
+        assert_eq!(som.marks[0].center_y, 724);
+
+        let annotated = image::load_from_memory(&som.image.bytes)
+            .expect("decode iphone annotated")
+            .into_rgba8();
+        assert_eq!(annotated.dimensions(), (1179, 2556));
+        // Logical [40, 700..353, 748] * 3.0 -> physical [120, 2100..1059, 2244].
+        assert_eq!(annotated.get_pixel(120, 2100).0, [239, 68, 68, 255]);
+        assert_eq!(annotated.get_pixel(1058, 2243).0, [239, 68, 68, 255]);
+        // Unscaled logical coordinate (40, 700) must remain untouched background.
+        assert_eq!(annotated.get_pixel(40, 700).0, [250, 250, 250, 255]);
     }
 }

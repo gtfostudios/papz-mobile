@@ -1,11 +1,12 @@
-//! Mobile UI & accessibility auditor (Material Design 48dp touch targets, unlabeled controls,
-//! clipped/off-screen bounds, overlapping interactive hit areas, Jetpack Compose semantics
-//! checks, and optional WCAG 2.1 pixel contrast auditing backed by `piccy::diff::wcag_*`).
+//! Mobile UI & accessibility auditor (Material Design 48dp / Apple HIG 44pt touch targets,
+//! unlabeled TalkBack/VoiceOver controls, clipped/off-screen bounds, overlapping interactive hit
+//! areas, Jetpack Compose semantics checks, and optional WCAG 2.1 pixel contrast auditing backed
+//! by `piccy::diff::wcag_*`).
 
 use std::collections::HashMap;
 
 use image::RgbaImage;
-use papz_mobile_core::{Platform, Rect, UiNode, UiSnapshot};
+use papz_mobile_core::{CoordUnit, Platform, Rect, UiNode, UiSnapshot};
 pub use piccy::diff::{
     wcag_contrast_ratio, wcag_passes_aa, wcag_passes_aaa, wcag_relative_luminance,
 };
@@ -127,6 +128,109 @@ pub fn audit_mobile_ui_with_screenshot(
     )
 }
 
+/// Returns `true` when `snapshot.nodes[*].bounds` are already in logical points (`pt`), such as
+/// iOS AX snapshots, and therefore must NOT be divided by Retina scale (`density_dpi / 160.0`).
+#[inline]
+fn uses_logical_points(snapshot: &UiSnapshot) -> bool {
+    match snapshot.coord_unit {
+        Some(CoordUnit::LogicalPt) => true,
+        Some(CoordUnit::PhysicalPx) => false,
+        None => snapshot.platform == Platform::Ios,
+    }
+}
+
+/// Resolves the viewport dimensions in the exact coordinate space of `snapshot.nodes[*].bounds`
+/// (logical points on iOS, physical pixels on Android).
+///
+/// On iOS, callers sometimes pass physical PNG screenshot dimensions (`1536x2048` on a `2.0x`
+/// iPad or `1179x2556` on a `3.0x` iPhone) as `(screen_width, screen_height)`. When detected
+/// against `snapshot.screen_width`/`screen_height` or the decoded screenshot dimensions, those
+/// physical dimensions are divided by the Retina scale factor so bounds clipping and pixel
+/// mapping stay aligned in logical points.
+fn resolve_audit_viewport(
+    snapshot: &UiSnapshot,
+    img: Option<&RgbaImage>,
+    screen_width: u32,
+    screen_height: u32,
+    dpi: u32,
+) -> (u32, u32) {
+    if !uses_logical_points(snapshot) {
+        let w = if screen_width > 0 {
+            screen_width
+        } else if snapshot.screen_width > 0 {
+            snapshot.screen_width
+        } else {
+            img.map_or(0, RgbaImage::width)
+        };
+        let h = if screen_height > 0 {
+            screen_height
+        } else if snapshot.screen_height > 0 {
+            snapshot.screen_height
+        } else {
+            img.map_or(0, RgbaImage::height)
+        };
+        return (w, h);
+    }
+
+    let ios_scale = snapshot
+        .scale_factor
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(f64::from)
+        .unwrap_or_else(|| (f64::from(dpi) / 160.0).max(1.0));
+
+    if screen_width > 0 && screen_height > 0 {
+        if snapshot.screen_width > 0 && snapshot.screen_height > 0 {
+            let ratio_x = f64::from(screen_width) / f64::from(snapshot.screen_width);
+            let ratio_y = f64::from(screen_height) / f64::from(snapshot.screen_height);
+            let matches_scaled_snapshot = ios_scale > 1.05
+                && (ratio_x - ios_scale).abs() < 0.25
+                && (ratio_y - ios_scale).abs() < 0.25;
+            let matches_physical_img = img.is_some_and(|rgba| {
+                ios_scale > 1.05
+                    && screen_width.abs_diff(rgba.width()) <= 2
+                    && screen_height.abs_diff(rgba.height()) <= 2
+                    && rgba.width() > snapshot.screen_width
+            });
+            if matches_scaled_snapshot || matches_physical_img {
+                return (
+                    (f64::from(screen_width) / ios_scale).round() as u32,
+                    (f64::from(screen_height) / ios_scale).round() as u32,
+                );
+            }
+            return (screen_width, screen_height);
+        }
+
+        if let Some(rgba) = img {
+            if ios_scale > 1.05
+                && screen_width.abs_diff(rgba.width()) <= 2
+                && screen_height.abs_diff(rgba.height()) <= 2
+            {
+                return (
+                    (f64::from(screen_width) / ios_scale).round() as u32,
+                    (f64::from(screen_height) / ios_scale).round() as u32,
+                );
+            }
+        }
+        return (screen_width, screen_height);
+    }
+
+    if snapshot.screen_width > 0 && snapshot.screen_height > 0 {
+        return (snapshot.screen_width, snapshot.screen_height);
+    }
+
+    if let Some(rgba) = img {
+        if ios_scale > 1.05 {
+            return (
+                (f64::from(rgba.width()) / ios_scale).round() as u32,
+                (f64::from(rgba.height()) / ios_scale).round() as u32,
+            );
+        }
+        return rgba.dimensions();
+    }
+
+    (0, 0)
+}
+
 /// Runs layout, accessibility, deterministic density/blank-media rules, and optional WCAG 2.1
 /// pixel-level contrast auditing with explicit [`AuditOptions`].
 #[must_use]
@@ -138,7 +242,30 @@ pub fn audit_mobile_ui_with_options(
     screen_height: u32,
     options: AuditOptions,
 ) -> MobileAuditReport {
-    let dpi = if density_dpi == 0 { 420 } else { density_dpi };
+    let is_ios = snapshot.platform == Platform::Ios;
+    let logical_pt = uses_logical_points(snapshot);
+    let dpi = if density_dpi > 0 {
+        density_dpi
+    } else if let Some(sf) = snapshot.scale_factor.filter(|s| s.is_finite() && *s > 0.0) {
+        (sf * 160.0).round().clamp(120.0, 640.0) as u32
+    } else if is_ios {
+        320
+    } else {
+        420
+    };
+    // On iOS (`CoordUnit::LogicalPt`), `UiNode.bounds` are already in logical points (`1pt == 1dp`
+    // at baseline 160dpi), so pass `160` internally to prevent double-dividing by Retina 2x/3x.
+    let bounds_dpi = if logical_pt { 160 } else { dpi };
+
+    // Decode screenshot once (applying EXIF orientation) so viewport resolution, density/media
+    // checks, and WCAG contrast auditing all reuse upright pixels.
+    let decoded_rgba: Option<RgbaImage> = screenshot_bytes
+        .and_then(|bytes| crate::vision::decode_oriented_image(bytes).ok())
+        .map(image::DynamicImage::into_rgba8);
+
+    let (view_w, view_h) =
+        resolve_audit_viewport(snapshot, decoded_rgba.as_ref(), screen_width, screen_height, dpi);
+
     let mut findings = Vec::new();
     let interactive: Vec<_> = snapshot
         .nodes
@@ -148,29 +275,57 @@ pub fn audit_mobile_ui_with_options(
 
     // 1. Structural & touch-target accessibility checks on interactive nodes.
     for node in &interactive {
-        // Touch target minimum size (Material 3 / WCAG 2.5.8: 48dp recommended, <36dp error).
-        if node.clickable || node.checkable {
-            let (w_dp, h_dp) = node.bounds.dp_size(dpi);
-            if w_dp < 36.0 || h_dp < 36.0 {
-                findings.push(AuditFinding {
-                    severity: AuditSeverity::Error,
-                    rule: "tap-target-too-small".to_string(),
-                    ref_id: node.ref_id.clone(),
-                    detail: format!(
-                        "{} {:?} is {:.1}x{:.1}dp (minimum 48x48dp, critical <36dp)",
-                        node.role, node.label, w_dp, h_dp
-                    ),
-                });
-            } else if w_dp < 48.0 || h_dp < 48.0 {
-                findings.push(AuditFinding {
-                    severity: AuditSeverity::Warn,
-                    rule: "tap-target-below-48dp".to_string(),
-                    ref_id: node.ref_id.clone(),
-                    detail: format!(
-                        "{} {:?} is {:.1}x{:.1}dp (recommended >=48x48dp)",
-                        node.role, node.label, w_dp, h_dp
-                    ),
-                });
+        if is_ios {
+            // Apple HIG minimum touch target: 44x44 pt (critical <32 pt).
+            if (node.clickable || node.checkable || node.editable) && !node.scrollable {
+                let (w_pt, h_pt) = node.bounds.dp_size(bounds_dpi);
+                if w_pt < 32.0 || h_pt < 32.0 {
+                    findings.push(AuditFinding {
+                        severity: AuditSeverity::Error,
+                        rule: "tap-target-too-small".to_string(),
+                        ref_id: node.ref_id.clone(),
+                        detail: format!(
+                            "{} {:?} is {:.1}x{:.1}pt (Apple HIG minimum 44x44pt, critical <32pt)",
+                            node.role, node.label, w_pt, h_pt
+                        ),
+                    });
+                } else if w_pt < 44.0 || h_pt < 44.0 {
+                    findings.push(AuditFinding {
+                        severity: AuditSeverity::Warn,
+                        rule: "tap-target-below-44pt".to_string(),
+                        ref_id: node.ref_id.clone(),
+                        detail: format!(
+                            "{} {:?} is {:.1}x{:.1}pt (Apple HIG minimum >=44x44pt)",
+                            node.role, node.label, w_pt, h_pt
+                        ),
+                    });
+                }
+            }
+        } else {
+            // Material 3 / WCAG 2.5.8 minimum touch target: 48x48 dp (critical <36 dp).
+            if node.clickable || node.checkable {
+                let (w_dp, h_dp) = node.bounds.dp_size(bounds_dpi);
+                if w_dp < 36.0 || h_dp < 36.0 {
+                    findings.push(AuditFinding {
+                        severity: AuditSeverity::Error,
+                        rule: "tap-target-too-small".to_string(),
+                        ref_id: node.ref_id.clone(),
+                        detail: format!(
+                            "{} {:?} is {:.1}x{:.1}dp (minimum 48x48dp, critical <36dp)",
+                            node.role, node.label, w_dp, h_dp
+                        ),
+                    });
+                } else if w_dp < 48.0 || h_dp < 48.0 {
+                    findings.push(AuditFinding {
+                        severity: AuditSeverity::Warn,
+                        rule: "tap-target-below-48dp".to_string(),
+                        ref_id: node.ref_id.clone(),
+                        detail: format!(
+                            "{} {:?} is {:.1}x{:.1}dp (recommended >=48x48dp)",
+                            node.role, node.label, w_dp, h_dp
+                        ),
+                    });
+                }
             }
         }
 
@@ -183,7 +338,7 @@ pub fn audit_mobile_ui_with_options(
                 p.depth < node.depth
                     && p.clickable
                     && !p.scrollable
-                    && !p.label.is_empty()
+                    && !p.label.trim().is_empty()
                     && p.bounds.left <= node.bounds.left
                     && p.bounds.top <= node.bounds.top
                     && p.bounds.right >= node.bounds.right
@@ -192,31 +347,29 @@ pub fn audit_mobile_ui_with_options(
         if (node.clickable || node.editable || node.checkable)
             && !node.scrollable
             && !enclosed_by_labeled_row
-            && node.label.is_empty()
-            && node.content_desc.is_empty()
+            && node.label.trim().is_empty()
+            && node.content_desc.trim().is_empty()
         {
+            let detail = if is_ios {
+                format!(
+                    "interactive iOS {} (id={:?}) has no VoiceOver accessibilityLabel or visible text",
+                    node.role, node.resource_id
+                )
+            } else {
+                format!(
+                    "interactive {} (id={:?}) has no visible text or contentDescription",
+                    node.role, node.resource_id
+                )
+            };
             findings.push(AuditFinding {
                 severity: AuditSeverity::Warn,
                 rule: "missing-a11y-label".to_string(),
                 ref_id: node.ref_id.clone(),
-                detail: format!(
-                    "interactive {} (id={:?}) has no visible text or contentDescription",
-                    node.role, node.resource_id
-                ),
+                detail,
             });
         }
 
-        // Clipped / off-screen interactive control.
-        let view_w = if screen_width > 0 {
-            screen_width
-        } else {
-            snapshot.screen_width
-        };
-        let view_h = if screen_height > 0 {
-            screen_height
-        } else {
-            snapshot.screen_height
-        };
+        // Clipped / off-screen interactive control (checked in logical points on iOS, pixels on Android).
         if view_w > 0 && view_h > 0 {
             let sw = view_w as i32;
             let sh = view_h as i32;
@@ -225,11 +378,19 @@ pub fn audit_mobile_ui_with_options(
                 || node.bounds.right > sw
                 || node.bounds.bottom > sh
             {
-                findings.push(AuditFinding {
-                    severity: AuditSeverity::Warn,
-                    rule: "clipped-bounds".to_string(),
-                    ref_id: node.ref_id.clone(),
-                    detail: format!(
+                let detail = if logical_pt {
+                    format!(
+                        "{} extends outside {}x{}pt logical viewport: [{},{}..{},{}]",
+                        node.role,
+                        sw,
+                        sh,
+                        node.bounds.left,
+                        node.bounds.top,
+                        node.bounds.right,
+                        node.bounds.bottom
+                    )
+                } else {
+                    format!(
                         "{} extends outside {}x{} viewport: [{},{}..{},{}]",
                         node.role,
                         sw,
@@ -238,7 +399,13 @@ pub fn audit_mobile_ui_with_options(
                         node.bounds.top,
                         node.bounds.right,
                         node.bounds.bottom
-                    ),
+                    )
+                };
+                findings.push(AuditFinding {
+                    severity: AuditSeverity::Warn,
+                    rule: "clipped-bounds".to_string(),
+                    ref_id: node.ref_id.clone(),
+                    detail,
                 });
             }
         }
@@ -271,32 +438,27 @@ pub fn audit_mobile_ui_with_options(
     // 3. Jetpack Compose semantics & accessibility checks.
     run_compose_audit(snapshot, &interactive, &mut findings);
 
-    // 4. Decode screenshot once when provided so both density/media checks and WCAG reuse pixels.
-    let decoded_rgba: Option<RgbaImage> = screenshot_bytes
-        .and_then(|bytes| image::load_from_memory(bytes).ok())
-        .map(|img| img.to_rgba8());
-
-    // 5. Deterministic density & blank-media placeholder checks (Warn by default, Error under strict_density).
+    // 4. Deterministic density & blank-media placeholder checks (Warn by default, Error under strict_density).
     run_density_and_media_audit(
         snapshot,
         decoded_rgba.as_ref(),
-        screen_width,
-        screen_height,
-        dpi,
+        view_w,
+        view_h,
+        bounds_dpi,
         options.strict_density,
         &mut findings,
     );
 
-    // 6. Optional WCAG 2.1 contrast audit against decoded PNG/WebP screenshot pixels.
+    // 5. Optional WCAG 2.1 contrast audit against decoded PNG/WebP screenshot pixels.
     let mut wcag_checks = Vec::new();
     if options.include_wcag {
         if let Some(rgba) = decoded_rgba.as_ref() {
             run_wcag_contrast_audit(
                 snapshot,
                 rgba,
-                screen_width,
-                screen_height,
-                dpi,
+                view_w,
+                view_h,
+                bounds_dpi,
                 &mut wcag_checks,
                 &mut findings,
             );
@@ -2898,5 +3060,296 @@ mod tests {
             .any(|f| f.rule == "blank-media-placeholder"
                 && f.ref_id == "m1"
                 && f.severity == AuditSeverity::Error));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_ios_node(
+        ref_id: &str,
+        role: &str,
+        label: &str,
+        content_desc: &str,
+        bounds: Rect,
+        clickable: bool,
+        editable: bool,
+        checkable: bool,
+    ) -> UiNode {
+        UiNode {
+            ref_id: ref_id.to_string(),
+            role: role.to_string(),
+            label: label.to_string(),
+            content_desc: content_desc.to_string(),
+            resource_id: format!("ios_{ref_id}"),
+            class_name: match role {
+                "button" => "XCUIElementTypeButton",
+                "switch" => "XCUIElementTypeSwitch",
+                "text_field" => "XCUIElementTypeTextField",
+                "link" => "XCUIElementTypeLink",
+                "slider" => "XCUIElementTypeSlider",
+                _ => "XCUIElementTypeOther",
+            }
+            .to_string(),
+            package: "com.example.ios".to_string(),
+            bounds,
+            depth: 2,
+            clickable,
+            editable,
+            scrollable: false,
+            checkable,
+            checked: false,
+            enabled: true,
+            focused: false,
+            selected: false,
+            password: false,
+        }
+    }
+
+    #[test]
+    fn ios_hig_valid_44pt_controls_have_zero_false_positives_on_ipad_2x_and_iphone_3x() {
+        // iPad 2.0x (768x1024 logical pt, 320dpi) AND iPhone Pro 3.0x (393x852 logical pt, 480dpi):
+        // Valid 44x44pt Apple HIG controls MUST NOT be double-divided by Retina scale!
+        for (screen_w, screen_h, scale, dpi) in [(768u32, 1024u32, 2.0f32, 320u32), (393, 852, 3.0, 480)] {
+            let snap = UiSnapshot {
+                platform: Platform::Ios,
+                package: Some("com.example.ios".to_string()),
+                screen_width: screen_w,
+                screen_height: screen_h,
+                total_raw_nodes: 5,
+                display_id: None,
+                scale_factor: Some(scale),
+                coord_unit: Some(CoordUnit::LogicalPt),
+                blocking_dialog: None,
+                keyboard_visible: false,
+                nodes: vec![
+                    make_ios_node("e1", "button", "Save", "", Rect::new(16, 60, 60, 104), true, false, false),
+                    make_ios_node("e2", "switch", "Notifications", "", Rect::new(16, 120, 67, 164), true, false, true),
+                    make_ios_node("e3", "text_field", "Email", "", Rect::new(16, 180, 340, 224), true, true, false),
+                    make_ios_node("e4", "link", "Privacy Policy", "", Rect::new(16, 240, 160, 284), true, false, false),
+                    make_ios_node("e5", "slider", "", "Volume", Rect::new(16, 300, 300, 344), true, false, false),
+                ],
+            };
+
+            let report = audit_mobile_ui(&snap, dpi);
+            assert_eq!(
+                report.errors, 0,
+                "scale={scale} expected 0 errors for valid 44pt iOS controls, got: {:?}",
+                report.findings
+            );
+            assert_eq!(
+                report.warnings, 0,
+                "scale={scale} expected 0 warnings for valid 44pt iOS controls, got: {:?}",
+                report.findings
+            );
+            assert_eq!(report.density_dpi, dpi);
+
+            // Passing physical pixel screenshot dimensions (screen_w*scale x screen_h*scale)
+            // alongside the logical-point snapshot must ALSO yield zero false positives.
+            let phys_w = (screen_w as f32 * scale).round() as u32;
+            let phys_h = (screen_h as f32 * scale).round() as u32;
+            let report_phys_dims = audit_mobile_ui_with_screenshot(
+                &snap,
+                dpi,
+                None,
+                phys_w,
+                phys_h,
+                false,
+            );
+            assert_eq!(
+                report_phys_dims.findings.len(),
+                0,
+                "scale={scale} physical viewport dims should normalize to logical pt: {:?}",
+                report_phys_dims.findings
+            );
+        }
+    }
+
+    #[test]
+    fn ios_hig_catches_sub_44pt_targets_unlabeled_voiceover_clipped_and_overlapping() {
+        // iPhone Pro 3.0x: logical 393x852 pt, physical 1179x2556 px.
+        let snap = UiSnapshot {
+            platform: Platform::Ios,
+            package: Some("com.example.ios".to_string()),
+            screen_width: 393,
+            screen_height: 852,
+            total_raw_nodes: 9,
+            display_id: None,
+            scale_factor: Some(3.0),
+            coord_unit: Some(CoordUnit::LogicalPt),
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![
+                // e1: 40x40 pt -> Warn (tap-target-below-44pt), NOT Error (>=32pt).
+                make_ios_node("e1", "button", "Info", "", Rect::new(16, 60, 56, 100), true, false, false),
+                // e2: 24x24 pt -> Error (tap-target-too-small, <32pt).
+                make_ios_node("e2", "button", "Close", "", Rect::new(80, 60, 104, 84), true, false, false),
+                // e3..e7: Unlabeled VoiceOver interactive controls (button, switch, text_field, link, slider),
+                // all valid >=44pt so ONLY missing-a11y-label triggers on them.
+                make_ios_node("e3", "button", "", "", Rect::new(16, 130, 60, 174), true, false, false),
+                make_ios_node("e4", "switch", "", "", Rect::new(16, 190, 67, 234), true, false, true),
+                make_ios_node("e5", "text_field", "", "", Rect::new(16, 250, 320, 294), true, true, false),
+                make_ios_node("e6", "link", "", "", Rect::new(16, 310, 160, 354), true, false, false),
+                make_ios_node("e7", "slider", "", "", Rect::new(16, 370, 300, 414), true, false, false),
+                // e8: Clipped past 393pt logical right edge (even when caller passes 1179x2556 physical dims!).
+                make_ios_node("e8", "button", "Next", "", Rect::new(360, 440, 420, 484), true, false, false),
+                // e9 & e10: Heavily overlapping peer interactive targets in logical points (IoU > 0.45).
+                make_ios_node("e9", "button", "Cancel", "", Rect::new(20, 520, 140, 564), true, false, false),
+                make_ios_node("e10", "button", "Retry", "", Rect::new(28, 522, 148, 566), true, false, false),
+            ],
+        };
+
+        // Pass physical pixel dims (1179x2556) to verify logical-pt viewport normalization catches e8!
+        let report = audit_mobile_ui_with_screenshot(&snap, 480, None, 1179, 2556, false);
+
+        assert!(
+            report.findings.iter().any(|f| {
+                f.ref_id == "e1"
+                    && f.severity == AuditSeverity::Warn
+                    && f.rule == "tap-target-below-44pt"
+                    && f.detail.contains("40.0x40.0pt")
+            }),
+            "expected tap-target-below-44pt on e1, got: {:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| {
+                f.ref_id == "e2"
+                    && f.severity == AuditSeverity::Error
+                    && f.rule == "tap-target-too-small"
+                    && f.detail.contains("24.0x24.0pt")
+            }),
+            "expected tap-target-too-small error on e2, got: {:?}",
+            report.findings
+        );
+        for ref_id in ["e3", "e4", "e5", "e6", "e7"] {
+            assert!(
+                report.findings.iter().any(|f| {
+                    f.ref_id == ref_id
+                        && f.severity == AuditSeverity::Warn
+                        && f.rule == "missing-a11y-label"
+                        && f.detail.contains("VoiceOver")
+                }),
+                "expected VoiceOver missing-a11y-label on {ref_id}, got: {:?}",
+                report.findings
+            );
+        }
+        assert!(
+            report.findings.iter().any(|f| {
+                f.ref_id == "e8"
+                    && f.severity == AuditSeverity::Warn
+                    && f.rule == "clipped-bounds"
+                    && f.detail.contains("393x852pt")
+            }),
+            "expected logical clipped-bounds on e8, got: {:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| {
+                f.ref_id == "e9+e10"
+                    && f.severity == AuditSeverity::Warn
+                    && f.rule == "overlapping-targets"
+            }),
+            "expected overlapping-targets on e9+e10, got: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn android_material_48dp_vs_ios_hig_44pt_distinction_holds() {
+        // A 45x45 logical unit button passes Apple HIG (44pt) on iOS, while a 45x45dp button
+        // (135x135px @ 480dpi) warns on Android Material (48dp).
+        let ios_snap = UiSnapshot {
+            platform: Platform::Ios,
+            package: Some("com.example.ios".to_string()),
+            screen_width: 393,
+            screen_height: 852,
+            total_raw_nodes: 1,
+            display_id: None,
+            scale_factor: Some(3.0),
+            coord_unit: Some(CoordUnit::LogicalPt),
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![make_ios_node(
+                "e1",
+                "button",
+                "OK",
+                "",
+                Rect::new(20, 100, 65, 145),
+                true,
+                false,
+                false,
+            )],
+        };
+        let ios_report = audit_mobile_ui(&ios_snap, 480);
+        assert_eq!(ios_report.findings.len(), 0, "45pt passes iOS HIG 44pt");
+
+        let android_snap = UiSnapshot {
+            platform: Platform::Android,
+            package: Some("com.example.android".to_string()),
+            screen_width: 1080,
+            screen_height: 2400,
+            total_raw_nodes: 1,
+            display_id: None,
+            scale_factor: Some(3.0),
+            coord_unit: Some(CoordUnit::PhysicalPx),
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![make_node("e1", "button", "OK", Rect::new(60, 300, 195, 435), true)],
+        };
+        let android_report = audit_mobile_ui(&android_snap, 480);
+        assert_eq!(android_report.errors, 0);
+        assert!(
+            android_report
+                .findings
+                .iter()
+                .any(|f| f.ref_id == "e1" && f.rule == "tap-target-below-48dp"),
+            "45dp (135px @ 480dpi) must warn on Android Material 48dp: {:?}",
+            android_report.findings
+        );
+    }
+
+    #[test]
+    fn ios_wcag_contrast_maps_logical_points_onto_2x_retina_screenshot() {
+        // iPad 2.0x: logical 200x300 pt, physical 400x600 px screenshot.
+        let mut img = RgbaImage::from_pixel(400, 600, image::Rgba([255, 255, 255, 255]));
+        // Node e1 at logical [20, 40..120, 84] (100x44pt) -> physical [40, 80..240, 168].
+        // Paint low-contrast gray #999999 on #bbbbbb (~1.42:1 -> wcag-contrast-too-low Error).
+        paint_box(&mut img, 40, 80, 240, 168, [187, 187, 187, 255]);
+        paint_box(&mut img, 80, 104, 200, 144, [153, 153, 153, 255]);
+        let png = encode_png(&img);
+
+        let snap = UiSnapshot {
+            platform: Platform::Ios,
+            package: Some("com.example.ios".to_string()),
+            screen_width: 200,
+            screen_height: 300,
+            total_raw_nodes: 1,
+            display_id: None,
+            scale_factor: Some(2.0),
+            coord_unit: Some(CoordUnit::LogicalPt),
+            blocking_dialog: None,
+            keyboard_visible: false,
+            nodes: vec![make_ios_node(
+                "e1",
+                "button",
+                "Low Contrast",
+                "",
+                Rect::new(20, 40, 120, 84),
+                true,
+                false,
+                false,
+            )],
+        };
+
+        // Pass physical screenshot dimensions (400, 600) to confirm WCAG + clipped checks normalize cleanly.
+        let report = audit_snapshot_with_screenshot(&snap, Some(&png), 400, 600, true);
+        assert_eq!(report.wcag_checks.len(), 1);
+        assert!(!report.wcag_checks[0].passes_aa);
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.ref_id == "e1" && f.rule == "wcag-contrast-too-low"));
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule.starts_with("tap-target") || f.rule == "clipped-bounds"));
     }
 }

@@ -20,10 +20,11 @@ pub use report::{
     QaCaseReport, QaCaseStatus, QaHtmlReportData, QaTelemetryMetrics, ReportError,
 };
 pub use vision::{
-    annotate_set_of_mark, compare_and_build_diff_strip, compare_visual_regression,
-    compute_coord_scale_hint, compute_dhash, crop_and_prepare_screenshot, crop_png_bytes,
-    dhash_distance, encode_for_agent, wrap_preencoded_webp, AnnotatedScreen, CoordScaleHint,
-    CropRegion, EncodedImage, SetOfMarkEntry, SsimDiffResult, VisionError,
+    annotate_set_of_mark, annotate_set_of_mark_for_snapshot, annotate_set_of_mark_scaled,
+    compare_and_build_diff_strip, compare_visual_regression, compute_coord_scale_hint,
+    compute_dhash, crop_and_prepare_screenshot, crop_png_bytes, dhash_distance, encode_for_agent,
+    resolve_snapshot_pixel_scale, wrap_preencoded_webp, AnnotatedScreen, CoordScaleHint,
+    CoordUnit, CropRegion, EncodedImage, SetOfMarkEntry, SsimDiffResult, VisionError,
 };
 pub use xml::{
     find_by_selector, format_best_delta, format_node_line, format_snapshot, format_snapshot_diff,
