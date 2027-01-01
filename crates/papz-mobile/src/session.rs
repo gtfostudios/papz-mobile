@@ -35,8 +35,9 @@ use papz_mobile_ios::{
         parse_usbmuxd_target, HostProviderConfig,
     },
     inspect_local_ddi_cache, is_memory_constrained_product, list_webinspector_targets_usb,
-    negotiate_ios_capabilities, parse_mobileprovision_expiry, parse_mobileprovision_expiry_at,
-    product_type_default_scale, scale_rect_pt_to_px, simctl as ios_simctl,
+    negotiate_ios_capabilities, parse_ios_ax_tree_json, parse_mobileprovision_expiry,
+    parse_mobileprovision_expiry_at, product_type_default_scale, scale_rect_pt_to_px,
+    simctl as ios_simctl,
     start_tcp_port_forward, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain, IosCapabilities,
     IosDevice, IosDeviceDetails, IosDisplayBackend, IosError, IosInputBackend, IosSigningGuidance,
     IosSigningToolStatus, IosSimulator, IosTarget, IosVoiceSttBackend, LockdownClient,
@@ -63,7 +64,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use papz_mobile_proto::{
-    default_paired_store_path, fetch_companion_status, PairedDeviceStore,
+    default_paired_store_path, fetch_companion_status, FarmEndpoint, PairedDeviceStore,
+    RemoteDevice, RemoteFarmClient,
 };
 use papz_mobile_ui::{
     annotate_set_of_mark_for_snapshot, audit_mobile_ui_with_options, build_contact_sheet,
@@ -124,6 +126,7 @@ impl TabState {
 pub enum ActiveDriver {
     Android(AndroidDevice),
     Ios(IosDevice),
+    Remote(RemoteDevice),
 }
 
 impl ActiveDriver {
@@ -132,6 +135,7 @@ impl ActiveDriver {
         match self {
             Self::Android(dev) => dev.serial(),
             Self::Ios(dev) => dev.serial(),
+            Self::Remote(rem) => rem.serial(),
         }
     }
 
@@ -140,6 +144,7 @@ impl ActiveDriver {
         match self {
             Self::Android(_) => Platform::Android,
             Self::Ios(_) => Platform::Ios,
+            Self::Remote(rem) => rem.platform(),
         }
     }
 }
@@ -150,8 +155,8 @@ pub struct MobileSession {
     pub adb: AdbClient,
     active_serial: Option<String>,
     active_ios: Option<IosDevice>,
-    /// True once [`Self::select_device`] has resolved `active_serial` (and `active_ios` for iOS
-    /// targets), preventing broker-managed sessions from skipping initial resolution on an
+    /// True once [`Self::select_device`] has resolved `active_serial` (and `active_ios` /
+    /// `active_remote`), preventing broker-managed sessions from skipping initial resolution on an
     /// explicit `-s <serial>` hint while still avoiding redundant re-selection afterward.
     device_resolved: bool,
     ios_runner_override: Option<String>,
@@ -160,6 +165,9 @@ pub struct MobileSession {
     ios_runner_verified: HashSet<String>,
     active_lease: Option<DeviceLease>,
     broker_managed: bool,
+    remote_farm: Option<FarmEndpoint>,
+    remote_client: Option<Arc<RemoteFarmClient>>,
+    active_remote: Option<RemoteDevice>,
     last_density_dpi: Option<u32>,
     tabs: HashMap<String, TabState>,
     active_tab: String,
@@ -186,10 +194,62 @@ impl MobileSession {
             ios_runner_verified: HashSet::new(),
             active_lease: None,
             broker_managed: false,
+            remote_farm: None,
+            remote_client: None,
+            active_remote: None,
             last_density_dpi: None,
             tabs,
             active_tab: DEFAULT_TAB_NAME.to_string(),
         })
+    }
+
+    /// Configures or clears a remote LAN Device Farm endpoint (`--remote` / `[farm].remote_url`).
+    pub fn set_remote_farm(&mut self, endpoint: Option<FarmEndpoint>) {
+        if self.remote_farm != endpoint {
+            self.remote_client = None;
+            self.active_remote = None;
+            self.active_ios = None;
+            self.device_resolved = false;
+        }
+        self.remote_farm = endpoint;
+    }
+
+    /// Returns `true` when this session targets a remote LAN Device Farm host.
+    #[must_use]
+    pub fn is_remote_farm(&self) -> bool {
+        self.remote_farm.is_some()
+    }
+
+    /// Releases any held exclusive remote LAN Device Farm lease cleanly on exit.
+    pub async fn release_remote_lease(&mut self) {
+        if let Some(rem) = self.active_remote.take() {
+            let _ = rem.release_lease().await;
+            self.device_resolved = false;
+        }
+    }
+
+    async fn ensure_remote_client(&mut self) -> Result<Arc<RemoteFarmClient>> {
+        if let Some(ref client) = self.remote_client {
+            return Ok(Arc::clone(client));
+        }
+        let ep = self
+            .remote_farm
+            .as_ref()
+            .ok_or_else(|| anyhow!("no remote LAN Device Farm endpoint configured"))?;
+        let client_name = std::env::var("PAPZ_MOBILE_AGENT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("papz-cli-{}", std::process::id()));
+        let client = Arc::new(
+            RemoteFarmClient::connect(ep, &client_name)
+                .await
+                .with_context(|| {
+                    format!("failed to connect to remote LAN Device Farm at {}", ep.addr)
+                })?,
+        );
+        self.remote_client = Some(Arc::clone(&client));
+        Ok(client)
     }
 
     /// Enables or disables transparent background `PapzIosRunner` auto-start for physical USB iOS
@@ -307,6 +367,7 @@ impl MobileSession {
     pub fn set_preferred_serial(&mut self, serial: String) {
         if self.active_serial.as_deref() != Some(serial.as_str()) {
             self.active_ios = None;
+            self.active_remote = None;
             self.device_resolved = false;
         }
         self.active_serial = Some(serial);
@@ -337,6 +398,9 @@ impl MobileSession {
             ios_runner_verified: self.ios_runner_verified.clone(),
             active_lease: None,
             broker_managed: true,
+            remote_farm: self.remote_farm.clone(),
+            remote_client: self.remote_client.clone(),
+            active_remote: self.active_remote.clone(),
             last_density_dpi: self.last_density_dpi,
             tabs,
             active_tab: DEFAULT_TAB_NAME.to_string(),
@@ -370,6 +434,9 @@ impl MobileSession {
             ios_runner_verified: self.ios_runner_verified.clone(),
             active_lease: None,
             broker_managed: true,
+            remote_farm: self.remote_farm.clone(),
+            remote_client: self.remote_client.clone(),
+            active_remote: self.active_remote.clone(),
             last_density_dpi: self.last_density_dpi,
             tabs,
             active_tab: normalized,
@@ -564,21 +631,24 @@ impl MobileSession {
         Ok(img)
     }
 
-    #[allow(dead_code)]
-    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
-        self.adb
-            .list_devices()
-            .await
-            .context("failed to query ADB device list")
+    /// Lists devices from the configured remote LAN Device Farm (caching `RemoteFarmClient`),
+    /// or enumerates local Android ADB + iOS devices when operating locally.
+    pub async fn list_devices(&mut self) -> Result<Vec<DeviceInfo>> {
+        if self.remote_farm.is_some() {
+            let client = self.ensure_remote_client().await?;
+            let entries = client.list_devices().await?;
+            return Ok(entries.into_iter().map(|e| e.info).collect());
+        }
+        self.list_local_devices().await
     }
 
-    /// Unified multi-platform discovery combining Android ADB devices and iOS Simulators /
-    /// `usbmuxd` USB devices.
+    /// Unified multi-platform local discovery combining Android ADB devices and iOS Simulators /
+    /// `usbmuxd` USB devices without mutating session state (used by local broker target checks).
     ///
     /// Gracefully returns 0 iOS devices when `xcrun` or `usbmuxd` is absent (never breaking
     /// Android discovery). When ADB is unreachable on an iOS-only host (e.g. macOS without `adb`),
     /// returns discovered iOS devices instead of failing.
-    pub async fn list_all_devices(&self) -> Result<Vec<DeviceInfo>> {
+    pub async fn list_local_devices(&self) -> Result<Vec<DeviceInfo>> {
         let (adb_res, ios_discovered) =
             tokio::join!(self.adb.list_devices(), discover_ios_devices());
         let ios_infos: Vec<DeviceInfo> = ios_discovered.into_iter().map(|d| d.info).collect();
@@ -597,6 +667,12 @@ impl MobileSession {
                 }
             }
         }
+    }
+
+    /// Unified multi-platform discovery (remote LAN Device Farm when configured, else local
+    /// Android ADB + iOS devices).
+    pub async fn list_all_devices(&mut self) -> Result<Vec<DeviceInfo>> {
+        self.list_devices().await
     }
 
     /// Resolves `(width, height)` in the driver's native input coordinate space (Android physical
@@ -631,7 +707,52 @@ impl MobileSession {
                 }
                 (768, 1024)
             }
+            ActiveDriver::Remote(rem) => {
+                if let Some(snap) = self.last_snapshot() {
+                    if snap.screen_width > 0 && snap.screen_height > 0 {
+                        return (snap.screen_width, snap.screen_height);
+                    }
+                }
+                if let Ok(details) = DeviceDriver::device_details(rem).await {
+                    if let (Some(w), Some(ht)) = (details.screen_width, details.screen_height) {
+                        if w > 0 && ht > 0 {
+                            return (w, ht);
+                        }
+                    }
+                }
+                if rem.platform() == Platform::Ios {
+                    (768, 1024)
+                } else {
+                    (1080, 2400)
+                }
+            }
         }
+    }
+
+    /// Resolves `(logical_width, logical_height, optional_device_info)` for starting the
+    /// cross-platform `DeviceDriver` live watch server on a [`RemoteDevice`].
+    pub async fn resolve_remote_watch_metadata(
+        &self,
+        rem: &RemoteDevice,
+    ) -> (u32, u32, Option<DeviceInfo>) {
+        let mut device_info = Some(rem.info().clone());
+        let mut dims = None;
+        if let Ok(details) = DeviceDriver::device_details(rem).await {
+            if let (Some(w), Some(h)) = (details.screen_width, details.screen_height) {
+                if w > 0 && h > 0 {
+                    dims = Some((w, h));
+                }
+            }
+            device_info = Some(details.info);
+        }
+        let (w, h) = match dims {
+            Some(d) => d,
+            None => {
+                self.resolve_driver_geometry(&ActiveDriver::Remote(rem.clone()))
+                    .await
+            }
+        };
+        (w, h, device_info)
     }
 
     /// Resolves `(logical_width, logical_height, optional_device_info)` for starting the
@@ -1058,6 +1179,10 @@ impl MobileSession {
         })
     }
 
+    pub(crate) fn build_direct_ios_device_public(&self, id: &str, addr: &str) -> Result<IosDevice> {
+        self.build_direct_ios_device(id, addr)
+    }
+
     fn build_direct_ios_device(&self, id: &str, addr: &str) -> Result<IosDevice> {
         let trimmed = addr.trim();
         if let Some(rest) = trimmed.strip_prefix("usb:") {
@@ -1158,10 +1283,97 @@ impl MobileSession {
         dev
     }
 
-    /// Selects a device serial (or auto-selects when exactly one online Android or iOS device is
-    /// attached) and acquires its exclusive `"dev"` advisory `flock` lease unless coordinated by
-    /// the Clearing House broker (`self.broker_managed == true`).
+    /// Selects a device serial (or auto-selects when online devices are attached) and acquires
+    /// either a remote LAN Device Farm lease (when `remote_farm` is configured) or a local
+    /// exclusive `"dev"` advisory `flock` lease unless coordinated by the Clearing House broker.
     pub async fn select_device(&mut self, serial: Option<&str>) -> Result<DeviceInfo> {
+        // 1. Remote LAN Device Farm path: resolve remote inventory, acquire farm lease, skip local locks/ADB/usbmuxd.
+        if self.remote_farm.is_some() {
+            let requested = serial
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| self.active_serial.clone());
+
+            if self.device_resolved {
+                if let Some(ref existing) = self.active_remote {
+                    if requested.as_deref().is_none_or(|r| r == existing.serial()) {
+                        return Ok(existing.info().clone());
+                    }
+                }
+            }
+
+            if let Some(prev) = self.active_remote.take() {
+                let _ = prev.release_lease().await;
+            }
+
+            let client = self.ensure_remote_client().await?;
+            let entries = client.list_devices().await?;
+
+            let chosen = if let Some(ref target) = requested {
+                entries
+                    .into_iter()
+                    .find(|e| e.info.serial == *target)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "device '{target}' not found on remote LAN Device Farm {}",
+                            client.endpoint_addr()
+                        )
+                    })?
+            } else {
+                entries
+                    .into_iter()
+                    .find(|e| e.info.state == DeviceState::Online)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "no online devices available on remote LAN Device Farm {}",
+                            client.endpoint_addr()
+                        )
+                    })?
+            };
+
+            if chosen.info.state != DeviceState::Online {
+                bail!(
+                    "remote device '{}' ({}) on {} is in state '{}'",
+                    chosen.info.serial,
+                    chosen.info.platform,
+                    client.endpoint_addr(),
+                    chosen.info.state
+                );
+            }
+
+            let agent_id = client.client_name().to_string();
+            let ttl_secs = Some(self.config.farm.default_lease_ttl_secs);
+            let grant = client
+                .acquire_lease(&chosen.info.serial, &agent_id, ttl_secs)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to acquire remote farm lease for '{}' on {}",
+                        chosen.info.serial,
+                        client.endpoint_addr()
+                    )
+                })?;
+
+            if self.active_serial.as_deref() != Some(chosen.info.serial.as_str()) {
+                self.last_density_dpi = None;
+                for tab in self.tabs.values_mut() {
+                    tab.clear_cached_state();
+                }
+            }
+
+            let info = chosen.info.clone();
+            let remote_dev =
+                RemoteDevice::from_entry(Arc::clone(&client), chosen, Some(grant.lease_id));
+            self.active_lease = None;
+            self.active_ios = None;
+            self.active_remote = Some(remote_dev);
+            self.active_serial = Some(info.serial.clone());
+            self.device_resolved = true;
+            return Ok(info);
+        }
+
+        // 2. Local Android / iOS resolution path.
         // Box the discovery future to keep debug-mode async state machines lean across MCP dispatch.
         let (chosen, ios_dev) = Box::pin(self.resolve_online_device(serial)).await?;
 
@@ -1417,9 +1629,27 @@ impl MobileSession {
         Ok(())
     }
 
-    /// Returns the active cross-platform device driver (`Android` or `Ios`), selecting one on demand
-    /// and transparently auto-starting the managed iOS runner on `PhysicalUsb` devices when needed.
+    /// Returns the active cross-platform device driver (`Android`, `Ios`, or `Remote`), selecting
+    /// one on demand and transparently auto-starting the managed iOS runner on local `PhysicalUsb`
+    /// devices when needed.
     pub async fn active_driver(&mut self, serial_override: Option<&str>) -> Result<ActiveDriver> {
+        if self.remote_farm.is_some() {
+            if let Some(s) = serial_override {
+                if !self.device_resolved
+                    || self.active_remote.as_ref().is_none_or(|r| r.serial() != s)
+                {
+                    Box::pin(self.select_device(Some(s))).await?;
+                }
+            } else if self.active_remote.is_none() || !self.device_resolved {
+                Box::pin(self.select_device(None)).await?;
+            }
+            let rem = self
+                .active_remote
+                .clone()
+                .ok_or_else(|| anyhow!("no active remote farm device selected"))?;
+            return Ok(ActiveDriver::Remote(rem));
+        }
+
         if let Some(s) = serial_override {
             Box::pin(self.select_device(Some(s))).await?;
         } else if self.active_serial.is_none()
@@ -1439,7 +1669,7 @@ impl MobileSession {
         Ok(ActiveDriver::Android(self.adb.device(serial)))
     }
 
-    /// Returns the active Android ADB device, failing cleanly when an iOS device is selected.
+    /// Returns the active Android ADB device, failing cleanly when an iOS or remote device is selected.
     pub async fn active_device(&mut self, serial_override: Option<&str>) -> Result<AndroidDevice> {
         self.android_only_device(
             serial_override,
@@ -1449,7 +1679,7 @@ impl MobileSession {
         .await
     }
 
-    /// Returns the active Android ADB device or an actionable iOS-specific error naming `feature`.
+    /// Returns the active Android ADB device or an actionable platform-specific error naming `feature`.
     async fn android_only_device(
         &mut self,
         serial_override: Option<&str>,
@@ -1461,6 +1691,12 @@ impl MobileSession {
             ActiveDriver::Ios(ios) => bail!(
                 "{feature} is Android-only; active target '{}' is iOS ({ios_hint})",
                 ios.serial()
+            ),
+            ActiveDriver::Remote(rem) => bail!(
+                "{feature} requires direct local Android ADB access; active target '{}' ({}) is connected via remote LAN Device Farm at {}",
+                rem.serial(),
+                rem.platform(),
+                rem.endpoint_addr()
             ),
         }
     }
@@ -1492,7 +1728,9 @@ impl MobileSession {
 
     pub async fn probe_details(&mut self, serial_override: Option<&str>) -> Result<DeviceDetails> {
         let info = self.select_device(serial_override).await?;
-        let details = if let Some(ios) = self.active_ios.clone() {
+        let details = if let Some(rem) = self.active_remote.clone() {
+            DeviceDriver::device_details(&rem).await?
+        } else if let Some(ios) = self.active_ios.clone() {
             // Best-effort auto-start so `info` can populate screen geometry & bundle_id when possible.
             let _ = Box::pin(self.ensure_ios_runner_ready(&ios)).await;
             ios.device_details().await?
@@ -1540,6 +1778,22 @@ impl MobileSession {
                     .check_scoped_action(action, LeaseScope::Control, fg.as_deref())
                     .map_err(|e| anyhow!("{e}"))
             }
+            ActiveDriver::Remote(_) => {
+                let lease_has_pkgs = self
+                    .policy
+                    .active_lease
+                    .as_ref()
+                    .map(|l| !l.claims.allowed_packages.is_empty())
+                    .unwrap_or(false);
+                let fg = if self.policy.enforce_package_allowlist || lease_has_pkgs {
+                    self.last_snapshot().and_then(|s| s.package.clone())
+                } else {
+                    None
+                };
+                self.policy
+                    .check_scoped_action(action, LeaseScope::Control, fg.as_deref())
+                    .map_err(|e| anyhow!("{e}"))
+            }
         }
     }
 
@@ -1569,6 +1823,25 @@ impl MobileSession {
                             .ok()
                             .and_then(|h| h.bundle_id),
                     )
+                } else {
+                    None
+                };
+                self.policy
+                    .check_scoped_action(action, LeaseScope::ReadOnly, fg.as_deref())
+                    .map_err(|e| anyhow!("{e}"))
+            }
+            ActiveDriver::Remote(_) => {
+                let lease_has_pkgs = self
+                    .policy
+                    .active_lease
+                    .as_ref()
+                    .map(|l| !l.claims.allowed_packages.is_empty())
+                    .unwrap_or(false);
+                if !self.policy.require_lease && !lease_has_pkgs {
+                    return Ok(());
+                }
+                let fg = if lease_has_pkgs {
+                    self.last_snapshot().and_then(|s| s.package.clone())
                 } else {
                     None
                 };
@@ -1627,6 +1900,71 @@ impl MobileSession {
             .map_err(|e| anyhow!("{e}"))
     }
 
+    /// Captures raw platform UI hierarchy (Android UIAutomator XML or iOS AX tree JSON) while
+    /// enforcing read policy and ensuring any managed iOS runner is started. Used by `LocalFarmBackend`.
+    pub async fn dump_ui_hierarchy_raw(
+        &mut self,
+        serial_override: Option<&str>,
+        display_id: Option<u32>,
+    ) -> Result<String> {
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("snapshot", &driver).await?;
+        let effective_did = display_id.or_else(|| self.active_display_id());
+        match &driver {
+            ActiveDriver::Android(dev) => match effective_did {
+                Some(did) => Ok(dev.dump_ui_xml_on_display(did).await?),
+                None => Ok(dev.dump_ui_xml().await?),
+            },
+            ActiveDriver::Ios(ios) => Ok(DeviceDriver::dump_ui_hierarchy(ios, None).await?),
+            ActiveDriver::Remote(rem) => {
+                let did = if rem.platform() == Platform::Android {
+                    effective_did
+                } else {
+                    None
+                };
+                Ok(DeviceDriver::dump_ui_hierarchy(rem, did).await?)
+            }
+        }
+    }
+
+    async fn parse_remote_snapshot(
+        &mut self,
+        rem: &RemoteDevice,
+        active_did: Option<u32>,
+        include_all: bool,
+    ) -> Result<UiSnapshot> {
+        let did = if rem.platform() == Platform::Android {
+            active_did
+        } else {
+            None
+        };
+        let raw = DeviceDriver::dump_ui_hierarchy(rem, did).await?;
+        match rem.platform() {
+            Platform::Ios => {
+                let fallback_scale = remote_ios_scale_factor(rem, self.last_density_dpi);
+                let snap = parse_ios_ax_tree_json(&raw, fallback_scale)?;
+                if let Some(sf) = snap.scale_factor {
+                    self.last_density_dpi = Some((sf * 160.0).round() as u32);
+                }
+                Ok(snap)
+            }
+            Platform::Android => {
+                let (sw, sh) = self
+                    .resolve_driver_geometry(&ActiveDriver::Remote(rem.clone()))
+                    .await;
+                Ok(parse_android_ui_xml(
+                    &raw,
+                    &self.policy,
+                    ParseUiOptions {
+                        screen_width: sw,
+                        screen_height: sh,
+                        include_all,
+                    },
+                )?)
+            }
+        }
+    }
+
     /// Captures a semantic UI snapshot (Android XML via `roxmltree` or iOS AX JSON via `PapzIosRunner`)
     /// and returns `(snapshot, formatted)`.
     pub async fn snapshot(
@@ -1664,6 +2002,10 @@ impl MobileSession {
                     self.last_density_dpi = Some((sf * 160.0).round() as u32);
                 }
                 snap
+            }
+            ActiveDriver::Remote(rem) => {
+                self.parse_remote_snapshot(rem, active_did, include_all)
+                    .await?
             }
         };
         if let Some(did) = active_did {
@@ -1779,6 +2121,17 @@ impl MobileSession {
                 }
                 snap
             }
+            ActiveDriver::Remote(rem) => {
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                let mut snap = self.parse_remote_snapshot(rem, active_did, false).await?;
+                if snap.nodes.len() <= 1 && snap.blocking_dialog.is_none() {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    if let Ok(retry) = self.parse_remote_snapshot(rem, active_did, false).await {
+                        snap = retry;
+                    }
+                }
+                snap
+            }
         };
 
         if let Some(did) = active_did {
@@ -1792,7 +2145,7 @@ impl MobileSession {
         // 3. Build UTF-8 byte-smallest delta (diff vs full) and merge up to 3 unique sanitized toasts.
         let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
         let mut delta = format_best_delta(prev, &snap, limit);
-        if driver.platform() == Platform::Android {
+        if matches!(driver, ActiveDriver::Android(_)) {
             if let Ok((_, events)) = self.recent_events(serial_override, None).await {
                 for ev in events {
                     if delta.status_text.len() >= 3 {
@@ -2155,7 +2508,10 @@ impl MobileSession {
                 Some(snap) if snap.coord_unit == Some(CoordUnit::LogicalPt) => {
                     let sf = snap.scale_factor.unwrap_or_else(|| match &driver {
                         ActiveDriver::Ios(ios) => ios.scale_factor(),
-                        ActiveDriver::Android(_) => 1.0,
+                        ActiveDriver::Remote(rem) if rem.platform() == Platform::Ios => {
+                            remote_ios_scale_factor(rem, self.last_density_dpi)
+                        }
+                        ActiveDriver::Android(_) | ActiveDriver::Remote(_) => 1.0,
                     });
                     scale_rect_pt_to_px(node.bounds, sf)
                 }
@@ -2330,6 +2686,23 @@ impl MobileSession {
                     DeviceDriver::tap(ios, x, y, None).await?;
                 }
             }
+            ActiveDriver::Remote(rem) => {
+                let did = if rem.platform() == Platform::Android {
+                    self.active_display_id()
+                } else {
+                    None
+                };
+                if double_tap {
+                    DeviceDriver::tap(rem, x, y, did).await?;
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+                    DeviceDriver::tap(rem, x, y, did).await?;
+                } else if let Some(ms) = long_press_ms {
+                    let hold = ms.clamp(250, 5_000);
+                    DeviceDriver::swipe(rem, x, y, x, y, hold, did).await?;
+                } else {
+                    DeviceDriver::tap(rem, x, y, did).await?;
+                }
+            }
         }
         Ok((x, y))
     }
@@ -2372,6 +2745,14 @@ impl MobileSession {
         match &driver {
             ActiveDriver::Android(dev) => dev.drag(x1, y1, x2, y2, duration_ms).await?,
             ActiveDriver::Ios(ios) => ios.drag(x1, y1, x2, y2, duration_ms).await?,
+            ActiveDriver::Remote(rem) => {
+                let did = if rem.platform() == Platform::Android {
+                    self.active_display_id()
+                } else {
+                    None
+                };
+                DeviceDriver::swipe(rem, x1, y1, x2, y2, duration_ms, did).await?;
+            }
         }
         Ok((x1, y1, x2, y2))
     }
@@ -2407,6 +2788,10 @@ impl MobileSession {
             ActiveDriver::Ios(ios) => {
                 ios.pinch(cx, cy, start_dist, end_dist, duration_ms).await?
             }
+            ActiveDriver::Remote(rem) => bail!(
+                "2-finger pinch gesture is not supported over remote LAN Device Farm (device '{}')",
+                rem.serial()
+            ),
         }
         Ok((cx, cy))
     }
@@ -2479,6 +2864,14 @@ impl MobileSession {
                 }
                 ActiveDriver::Ios(ios) => {
                     DeviceDriver::swipe(ios, x1, y1, x2, y2, duration_ms, None).await?;
+                }
+                ActiveDriver::Remote(rem) => {
+                    let did = if rem.platform() == Platform::Android {
+                        self.active_display_id()
+                    } else {
+                        None
+                    };
+                    DeviceDriver::swipe(rem, x1, y1, x2, y2, duration_ms, did).await?;
                 }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -2571,6 +2964,31 @@ impl MobileSession {
                     DeviceDriver::press_key(ios, MobileKey::Enter, None).await?;
                 }
             }
+            ActiveDriver::Remote(rem) => {
+                let did = if rem.platform() == Platform::Android {
+                    self.active_display_id()
+                } else {
+                    None
+                };
+                if ref_id.is_some() || selector.is_some() {
+                    let (x, y) = self
+                        .resolve_target_coords(
+                            serial_override,
+                            &serial,
+                            ref_id,
+                            selector,
+                            None,
+                            "type",
+                        )
+                        .await?;
+                    DeviceDriver::tap(rem, x, y, did).await?;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                DeviceDriver::input_text(rem, text, did).await?;
+                if submit {
+                    DeviceDriver::press_key(rem, MobileKey::Enter, did).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -2583,11 +3001,21 @@ impl MobileSession {
         match &driver {
             ActiveDriver::Android(dev) => dev.hide_keyboard().await?,
             ActiveDriver::Ios(ios) => ios.hide_keyboard().await?,
+            ActiveDriver::Remote(rem) => {
+                if self
+                    .last_snapshot()
+                    .is_some_and(|snap| snap.keyboard_visible)
+                    && rem.platform() == Platform::Android
+                {
+                    DeviceDriver::press_key(rem, MobileKey::Back, self.active_display_id())
+                        .await?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Writes UTF-8 text to the device clipboard (Android `papz-helper.dex` or iOS `UIPasteboard`/`simctl`).
+    /// Writes UTF-8 text to the device clipboard (Android `papz-helper.dex`, iOS, or remote farm).
     pub async fn clipboard_set(
         &mut self,
         serial_override: Option<&str>,
@@ -2599,6 +3027,7 @@ impl MobileSession {
         match &driver {
             ActiveDriver::Android(dev) => dev.clipboard_set(text).await?,
             ActiveDriver::Ios(ios) => SystemStateExt::set_clipboard(ios, text).await?,
+            ActiveDriver::Remote(rem) => SystemStateExt::set_clipboard(rem, text).await?,
         }
         Ok(())
     }
@@ -2611,6 +3040,7 @@ impl MobileSession {
         let raw = match &driver {
             ActiveDriver::Android(dev) => dev.clipboard_get().await?,
             ActiveDriver::Ios(ios) => SystemStateExt::get_clipboard(ios).await?,
+            ActiveDriver::Remote(rem) => SystemStateExt::get_clipboard(rem).await?,
         };
         Ok(self.policy.sanitize_untrusted(&raw))
     }
@@ -2665,17 +3095,23 @@ impl MobileSession {
             ActiveDriver::Ios(ios) => {
                 DeviceDriver::swipe(ios, x1, y1, x2, y2, duration_ms, None).await?;
             }
+            ActiveDriver::Remote(rem) => {
+                let did = if rem.platform() == Platform::Android {
+                    self.active_display_id()
+                } else {
+                    None
+                };
+                DeviceDriver::swipe(rem, x1, y1, x2, y2, duration_ms, did).await?;
+            }
         }
         Ok((x1, y1, x2, y2))
     }
 
-    pub async fn press_key(
+    pub async fn press_mobile_key(
         &mut self,
         serial_override: Option<&str>,
-        key_name: &str,
-    ) -> Result<MobileKey> {
-        let key = MobileKey::parse(key_name)
-            .ok_or_else(|| anyhow!("unknown key '{key_name}' (try back, home, recents, enter, del, power, or numeric keycode)"))?;
+        key: MobileKey,
+    ) -> Result<()> {
         let driver = self.active_driver(serial_override).await?;
         self.enforce_mutation_policy_driver("key", &driver).await?;
         match &driver {
@@ -2689,7 +3125,26 @@ impl MobileSession {
             ActiveDriver::Ios(ios) => {
                 DeviceDriver::press_key(ios, key, None).await?;
             }
+            ActiveDriver::Remote(rem) => {
+                let did = if rem.platform() == Platform::Android {
+                    self.active_display_id()
+                } else {
+                    None
+                };
+                DeviceDriver::press_key(rem, key, did).await?;
+            }
         }
+        Ok(())
+    }
+
+    pub async fn press_key(
+        &mut self,
+        serial_override: Option<&str>,
+        key_name: &str,
+    ) -> Result<MobileKey> {
+        let key = MobileKey::parse(key_name)
+            .ok_or_else(|| anyhow!("unknown key '{key_name}' (try back, home, recents, enter, del, power, or numeric keycode)"))?;
+        self.press_mobile_key(serial_override, key).await?;
         Ok(key)
     }
 
@@ -2732,6 +3187,16 @@ impl MobileSession {
                 }
                 bail!("launch requires either package (bundle_id) or uri")
             }
+            ActiveDriver::Remote(rem) => {
+                if let Some(pkg) = package {
+                    return Ok(rem.launch_app(pkg).await?);
+                }
+                if let Some(link) = uri {
+                    rem.open_url(link).await?;
+                    return Ok(format!("opened {link}"));
+                }
+                bail!("launch requires either package or uri")
+            }
         }
     }
 
@@ -2743,6 +3208,7 @@ impl MobileSession {
         match &driver {
             ActiveDriver::Android(dev) => dev.stop_app(package).await?,
             ActiveDriver::Ios(ios) => ios.terminate_app(package).await?,
+            ActiveDriver::Remote(rem) => rem.force_stop_app(package).await?,
         }
         Ok(())
     }
@@ -2884,6 +3350,13 @@ impl MobileSession {
                     "listing installed apps is not supported over direct PapzIosRunner '{id}'; attach the physical iOS device over USB and use `papz-mobile ios apps` (with `--features idevice-host`)"
                 ),
             },
+            ActiveDriver::Remote(rem) => {
+                let pkgs = rem.list_packages(third_party_only).await?;
+                Ok(pkgs
+                    .into_iter()
+                    .map(|p| self.policy.sanitize_untrusted(&p))
+                    .collect())
+            }
         }
     }
 
@@ -2937,6 +3410,10 @@ impl MobileSession {
                     ios.serial()
                 ),
             },
+            ActiveDriver::Remote(rem) => bail!(
+                "grant_permission is not supported over remote LAN Device Farm (device '{}')",
+                rem.serial()
+            ),
         }
     }
 
@@ -2967,6 +3444,10 @@ impl MobileSession {
                     ios.serial()
                 ),
             },
+            ActiveDriver::Remote(rem) => bail!(
+                "revoke_permission is not supported over remote LAN Device Farm (device '{}')",
+                rem.serial()
+            ),
         }
     }
 
@@ -2985,11 +3466,15 @@ impl MobileSession {
                 let orient = parse_ios_orientation(mode)?;
                 SystemStateExt::set_orientation(ios, orient).await?;
             }
+            ActiveDriver::Remote(rem) => {
+                let orient = parse_ios_orientation(mode)?;
+                SystemStateExt::set_orientation(rem, orient).await?;
+            }
         }
         Ok(())
     }
 
-    /// Enables or exits status-bar Demo Mode (Android SystemUI Demo Mode or iOS Simulator `simctl`).
+    /// Enables or exits status-bar Demo Mode (Android SystemUI Demo Mode, iOS Simulator, or remote farm).
     pub async fn set_demo_mode(
         &mut self,
         serial_override: Option<&str>,
@@ -3001,6 +3486,7 @@ impl MobileSession {
         match &driver {
             ActiveDriver::Android(dev) => dev.set_demo_mode(enabled).await?,
             ActiveDriver::Ios(ios) => SystemStateExt::set_demo_mode(ios, enabled).await?,
+            ActiveDriver::Remote(rem) => SystemStateExt::set_demo_mode(rem, enabled).await?,
         }
         Ok(())
     }
@@ -3072,6 +3558,10 @@ impl MobileSession {
                     ios.serial()
                 ),
             },
+            ActiveDriver::Remote(rem) => bail!(
+                "mock GPS location is not supported over remote LAN Device Farm (device '{}')",
+                rem.serial()
+            ),
         }
     }
 
@@ -3136,6 +3626,58 @@ impl MobileSession {
         Ok(HostProviderConfig::from_env()?)
     }
 
+    /// Collects cross-platform telemetry summary (`TelemetrySummary`) across Android, iOS, and
+    /// remote LAN Device Farm targets. Used by `LocalFarmBackend::collect_telemetry`.
+    pub async fn collect_telemetry_summary(
+        &mut self,
+        serial_override: Option<&str>,
+        package: Option<&str>,
+    ) -> Result<TelemetrySummary> {
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("collect_telemetry", &driver)
+            .await?;
+        if let Some(pkg) = package {
+            self.policy
+                .check_scoped_action("collect_telemetry", LeaseScope::ReadOnly, Some(pkg))
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        match &driver {
+            ActiveDriver::Ios(ios) => Ok(TelemetryExt::collect_telemetry(ios, package).await?),
+            ActiveDriver::Remote(rem) => Ok(TelemetryExt::collect_telemetry(rem, package).await?),
+            ActiveDriver::Android(dev) => {
+                let pkg = self.resolve_target_package(dev, package).await.ok();
+                if let Some(ref p) = pkg {
+                    self.policy
+                        .check_scoped_action("collect_telemetry", LeaseScope::ReadOnly, Some(p))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let gfx = match pkg.as_deref() {
+                    Some(p) => dev.collect_gfxinfo(p).await.ok(),
+                    None => None,
+                };
+                let mem = match pkg.as_deref() {
+                    Some(p) => dev.collect_meminfo(p).await.ok(),
+                    None => None,
+                };
+                let crashes = dev
+                    .collect_crashes_detailed(pkg.as_deref(), Some(10))
+                    .await
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                Ok(TelemetrySummary {
+                    package: pkg,
+                    janky_frame_pct: gfx.as_ref().map(|g| g.janky_pct),
+                    p50_ms: gfx.as_ref().and_then(|g| g.p50_ms),
+                    p90_ms: gfx.as_ref().and_then(|g| g.p90_ms),
+                    p95_ms: gfx.as_ref().and_then(|g| g.p95_ms),
+                    p99_ms: gfx.as_ref().and_then(|g| g.p99_ms),
+                    total_pss_kb: mem.as_ref().map(|m| m.total_pss_kb),
+                    recent_crashes: crashes,
+                })
+            }
+        }
+    }
+
     /// Collects iOS telemetry via `TelemetryExt::collect_telemetry` (`PapzIosRunner` `/telemetry`,
     /// falling back gracefully to `/health` on older runners).
     #[allow(dead_code)]
@@ -3149,6 +3691,7 @@ impl MobileSession {
             .await?;
         match &driver {
             ActiveDriver::Ios(ios) => Ok(TelemetryExt::collect_telemetry(ios, package).await?),
+            ActiveDriver::Remote(rem) => Ok(TelemetryExt::collect_telemetry(rem, package).await?),
             ActiveDriver::Android(dev) => bail!(
                 "collect_ios_telemetry targets iOS devices; active target '{}' is Android (use mobile_perf_jank / mobile_perf_meminfo)",
                 dev.serial()
@@ -3263,10 +3806,31 @@ impl MobileSession {
                     p99_ms: summary.p99_ms,
                 })
             }
+            ActiveDriver::Remote(rem) => {
+                if let Some(pkg) = package {
+                    self.policy
+                        .check_scoped_action("collect_gfxinfo", LeaseScope::ReadOnly, Some(pkg))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let summary = TelemetryExt::collect_telemetry(rem, package).await?;
+                Ok(GfxStats {
+                    package: summary
+                        .package
+                        .or_else(|| package.map(ToString::to_string))
+                        .unwrap_or_else(|| rem.serial().to_string()),
+                    total_frames: 0,
+                    janky_frames: 0,
+                    janky_pct: summary.janky_frame_pct.unwrap_or(0.0),
+                    p50_ms: summary.p50_ms,
+                    p90_ms: summary.p90_ms,
+                    p95_ms: summary.p95_ms,
+                    p99_ms: summary.p99_ms,
+                })
+            }
         }
     }
 
-    /// Measures app launch latency (`am start -W [-S]` on Android, or timed `PapzIosRunner` `/app/launch` on iOS).
+    /// Measures app launch latency (`am start -W [-S]` on Android, timed runner launch on iOS/remote).
     pub async fn measure_startup(
         &mut self,
         serial_override: Option<&str>,
@@ -3304,10 +3868,29 @@ impl MobileSession {
                     this_time_ms: Some(elapsed_ms),
                 })
             }
+            ActiveDriver::Remote(rem) => {
+                if cold_stop {
+                    let _ = rem.force_stop_app(pkg).await;
+                }
+                let started = Instant::now();
+                rem.launch_app(pkg).await?;
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                Ok(StartupMetrics {
+                    component: pkg.to_string(),
+                    launch_state: if cold_stop {
+                        LaunchState::Cold
+                    } else {
+                        LaunchState::Warm
+                    },
+                    total_time_ms: elapsed_ms,
+                    wait_time_ms: Some(elapsed_ms),
+                    this_time_ms: Some(elapsed_ms),
+                })
+            }
         }
     }
 
-    /// Collects memory footprint metrics (`dumpsys meminfo` on Android, or `PapzIosRunner` `/telemetry` on iOS).
+    /// Collects memory footprint metrics (`dumpsys meminfo` on Android, `/telemetry` on iOS/remote).
     pub async fn collect_meminfo(
         &mut self,
         serial_override: Option<&str>,
@@ -3336,6 +3919,22 @@ impl MobileSession {
                         .package
                         .or_else(|| package.map(ToString::to_string))
                         .unwrap_or_else(|| ios.serial().to_string()),
+                    total_pss_kb: summary.total_pss_kb.unwrap_or(0),
+                    ..MemInfoMetrics::default()
+                })
+            }
+            ActiveDriver::Remote(rem) => {
+                if let Some(pkg) = package {
+                    self.policy
+                        .check_scoped_action("collect_meminfo", LeaseScope::ReadOnly, Some(pkg))
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                let summary = TelemetryExt::collect_telemetry(rem, package).await?;
+                Ok(MemInfoMetrics {
+                    package: summary
+                        .package
+                        .or_else(|| package.map(ToString::to_string))
+                        .unwrap_or_else(|| rem.serial().to_string()),
                     total_pss_kb: summary.total_pss_kb.unwrap_or(0),
                     ..MemInfoMetrics::default()
                 })
@@ -3538,6 +4137,53 @@ impl MobileSession {
                     options,
                 ))
             }
+            ActiveDriver::Remote(rem) => match rem.platform() {
+                Platform::Ios => {
+                    let (pt_w, pt_h) = if snap.screen_width > 0 && snap.screen_height > 0 {
+                        (snap.screen_width, snap.screen_height)
+                    } else {
+                        self.resolve_driver_geometry(&driver).await
+                    };
+                    let sf = snap
+                        .scale_factor
+                        .unwrap_or_else(|| remote_ios_scale_factor(rem, self.last_density_dpi));
+                    let dpi = (sf * 160.0).round().max(160.0) as u32;
+                    Ok(audit_mobile_ui_with_options(
+                        &snap,
+                        dpi,
+                        raw_png.as_deref(),
+                        pt_w,
+                        pt_h,
+                        options,
+                    ))
+                }
+                Platform::Android => {
+                    let (sw, sh) = if snap.screen_width > 0 && snap.screen_height > 0 {
+                        (snap.screen_width, snap.screen_height)
+                    } else {
+                        self.resolve_driver_geometry(&driver).await
+                    };
+                    let dpi = if let Some(cached) = self.last_density_dpi {
+                        cached
+                    } else {
+                        let d = DeviceDriver::device_details(rem)
+                            .await
+                            .ok()
+                            .and_then(|det| det.density_dpi)
+                            .unwrap_or(420);
+                        self.last_density_dpi = Some(d);
+                        d
+                    };
+                    Ok(audit_mobile_ui_with_options(
+                        &snap,
+                        dpi,
+                        raw_png.as_deref(),
+                        sw,
+                        sh,
+                        options,
+                    ))
+                }
+            },
         }
     }
 
@@ -3712,6 +4358,10 @@ impl MobileSession {
                 }
                 Ok(applied)
             }
+            ActiveDriver::Remote(rem) => bail!(
+                "display theme/font_scale overrides are not yet supported over remote LAN Device Farm (device '{}')",
+                rem.serial()
+            ),
         }
     }
 
@@ -3757,6 +4407,10 @@ impl MobileSession {
                     )
                 }
             },
+            ActiveDriver::Remote(rem) => bail!(
+                "WebView socket/Web Inspector discovery requires direct host USB/ADB access (device '{}' is connected via remote LAN Device Farm)",
+                rem.serial()
+            ),
         }
     }
 
@@ -3817,6 +4471,10 @@ impl MobileSession {
                 Ok((vm, guard))
             }
             ActiveDriver::Ios(ios) => connect_flutter_vm_ios(ios, explicit_ws_uri).await,
+            ActiveDriver::Remote(rem) => bail!(
+                "Flutter VM Service inspection requires direct local USB/ADB forwarding or an explicit --ws-uri (device '{}' is connected via remote LAN Device Farm)",
+                rem.serial()
+            ),
         }
     }
 
@@ -4158,6 +4816,18 @@ impl MobileSession {
                 )
                 .await
             }
+            ActiveDriver::Remote(rem) => {
+                self.qa_matrix_remote(
+                    &rem,
+                    out_dir,
+                    font_scales,
+                    html_out,
+                    include_wcag,
+                    strict_density,
+                    virtual_displays,
+                )
+                .await
+            }
             ActiveDriver::Android(dev) => {
                 // 1. Save current animation scales, active display, and foreground app before sweeping.
                 let saved_scales = dev.get_animation_scales().await.ok();
@@ -4440,6 +5110,98 @@ impl MobileSession {
             device_model: runner_health.as_ref().and_then(|h| h.device_model.clone()),
             app_package: fg_pkg,
             os_version: runner_health.as_ref().and_then(|h| h.os_version.clone()),
+            contact_sheet_bytes,
+            telemetry,
+            cases,
+        };
+        let html = render_qa_html_report(&html_data);
+        save_output_bytes(&target_html_path, html.as_bytes())?;
+
+        Ok(QaMatrixReport {
+            entries,
+            contact_sheet_path,
+            html_report_path: Some(target_html_path),
+            notes: report_notes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn qa_matrix_remote(
+        &mut self,
+        rem: &RemoteDevice,
+        out_dir: &Path,
+        font_scales: &[f32],
+        html_out: Option<&Path>,
+        include_wcag: bool,
+        strict_density: bool,
+        virtual_displays: &[VirtualDisplaySpec],
+    ) -> Result<QaMatrixReport> {
+        let mut report_notes: Vec<String> = Vec::new();
+        if !virtual_displays.is_empty() {
+            report_notes.push(
+                "Remote LAN Device Farm QA matrix does not provision virtual displays; running against the remote device's active display."
+                    .to_string(),
+            );
+        }
+        if font_scales.len() > 1 || font_scales.iter().any(|s| (*s - 1.0).abs() > 0.01) {
+            report_notes.push(
+                "Remote LAN Device Farm QA matrix captures current display theme & font scale (1.00x)."
+                    .to_string(),
+            );
+        }
+
+        let mut entries = Vec::new();
+        let mut tiles = Vec::new();
+        let mut cases = Vec::new();
+        let note = (!report_notes.is_empty()).then(|| report_notes.join("; "));
+        self.run_qa_matrix_cell_ios(
+            out_dir,
+            false,
+            1.0,
+            include_wcag,
+            strict_density,
+            note,
+            &mut entries,
+            &mut tiles,
+            &mut cases,
+        )
+        .await?;
+
+        let mut contact_sheet_bytes = None;
+        let mut contact_sheet_path = None;
+        if !tiles.is_empty() {
+            if let Ok(sheet_png) = build_contact_sheet(&tiles, 2, 540) {
+                let sheet_path = out_dir.join("contact_sheet.png");
+                save_output_bytes(&sheet_path, &sheet_png)?;
+                contact_sheet_bytes = Some(sheet_png);
+                contact_sheet_path = Some(sheet_path);
+            }
+        }
+
+        let details = DeviceDriver::device_details(rem).await.ok();
+        let fg_pkg = self.last_snapshot().and_then(|s| s.package.clone());
+        let telemetry = TelemetryExt::collect_telemetry(rem, fg_pkg.as_deref())
+            .await
+            .ok()
+            .map(|t| QaTelemetryMetrics {
+                memory_used_mb: t.total_pss_kb.map(|kb| kb / 1024),
+                frame_jank_percent: t.janky_frame_pct.map(f64::from),
+                ..QaTelemetryMetrics::default()
+            });
+
+        let target_html_path = html_out
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| out_dir.join("qa_report.html"));
+        let html_data = QaHtmlReportData {
+            title: format!(
+                "papz-mobile QA Matrix Report (Remote {})",
+                rem.platform()
+            ),
+            generated_at: Some(format!("unix:{}", now_unix_secs())),
+            device_serial: Some(rem.serial().to_string()),
+            device_model: details.as_ref().and_then(|d| d.info.model.clone()),
+            app_package: fg_pkg,
+            os_version: details.as_ref().and_then(|d| d.os_version.clone()),
             contact_sheet_bytes,
             telemetry,
             cases,
@@ -6329,7 +7091,34 @@ async fn grab_driver_raw_png(driver: &ActiveDriver, display_id: Option<u32>) -> 
         ActiveDriver::Ios(ios) => DeviceDriver::capture_screenshot_png(ios, None)
             .await
             .context("iOS screenshot capture failed"),
+        ActiveDriver::Remote(rem) => {
+            let did = if rem.platform() == Platform::Android {
+                display_id
+            } else {
+                None
+            };
+            DeviceDriver::capture_screenshot_png(rem, did)
+                .await
+                .context("remote LAN Device Farm screenshot capture failed")
+        }
     }
+}
+
+fn remote_ios_scale_factor(rem: &RemoteDevice, last_density_dpi: Option<u32>) -> f32 {
+    if let Some(dpi) = last_density_dpi {
+        if dpi >= 160 {
+            return (dpi as f32 / 160.0).clamp(1.0, 4.0);
+        }
+    }
+    if let Some(prod) = rem
+        .info()
+        .product
+        .as_deref()
+        .or(rem.info().model.as_deref())
+    {
+        return product_type_default_scale(prod);
+    }
+    2.0
 }
 
 fn parse_ios_orientation(mode: &str) -> Result<DeviceOrientation> {
@@ -8836,6 +9625,10 @@ mod tests {
                 "explicit iOS serial mistakenly routed to Android ADB: {}",
                 dev.serial()
             ),
+            ActiveDriver::Remote(rem) => panic!(
+                "explicit iOS serial mistakenly routed to Remote driver: {}",
+                rem.serial()
+            ),
         }
         assert!(sess.device_resolved);
         assert!(sess.active_lease.is_none());
@@ -8879,6 +9672,12 @@ mod tests {
             ActiveDriver::Android(dev) => assert_eq!(dev.serial(), "mock-android-1"),
             ActiveDriver::Ios(ios) => {
                 panic!("expected Android driver after switch, got iOS {}", ios.serial())
+            }
+            ActiveDriver::Remote(rem) => {
+                panic!(
+                    "expected Android driver after switch, got Remote {}",
+                    rem.serial()
+                )
             }
         }
         let queries_after_android = adb_queries.load(Ordering::SeqCst);

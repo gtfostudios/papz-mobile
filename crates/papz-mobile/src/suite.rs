@@ -1004,24 +1004,45 @@ async fn collect_failure_diagnostics(
 }
 
 async fn collect_ios_failure_note(sess: &mut MobileSession, package: Option<&str>) -> String {
-    let Ok(ActiveDriver::Ios(ios)) = sess.active_driver(None).await else {
-        return "iOS failure diagnostics unavailable (active driver is not iOS); syslog/crash collection does not use Android ADB".to_string();
+    let driver = match sess.active_driver(None).await {
+        Ok(d) => d,
+        Err(_) => {
+            return "iOS failure diagnostics unavailable (no active iOS driver); syslog/crash collection does not use Android ADB".to_string();
+        }
     };
-    let serial = ios.serial().to_string();
-    let health_summary = match ios
-        .runner_client()
-        .with_timeout(Duration::from_secs(2))
-        .health()
-        .await
-    {
-        Ok(h) => format!(
-            "ok={} model={} os={} bundle={}",
-            h.ok,
-            h.device_model.as_deref().unwrap_or("-"),
-            h.os_version.as_deref().unwrap_or("-"),
-            h.bundle_id.as_deref().or(package).unwrap_or("-"),
-        ),
-        Err(e) => format!("unreachable ({e})"),
+    let (serial, health_summary) = match driver {
+        ActiveDriver::Ios(ios) => {
+            let serial = ios.serial().to_string();
+            let health = match ios
+                .runner_client()
+                .with_timeout(Duration::from_secs(2))
+                .health()
+                .await
+            {
+                Ok(h) => format!(
+                    "ok={} model={} os={} bundle={}",
+                    h.ok,
+                    h.device_model.as_deref().unwrap_or("-"),
+                    h.os_version.as_deref().unwrap_or("-"),
+                    h.bundle_id.as_deref().or(package).unwrap_or("-"),
+                ),
+                Err(e) => format!("unreachable ({e})"),
+            };
+            (serial, health)
+        }
+        ActiveDriver::Remote(rem) if rem.platform() == Platform::Ios => {
+            let serial = rem.serial().to_string();
+            let health = format!(
+                "remote={} model={} bundle={}",
+                rem.endpoint_addr(),
+                rem.info().model.as_deref().unwrap_or("-"),
+                package.unwrap_or("-"),
+            );
+            (serial, health)
+        }
+        _ => {
+            return "iOS failure diagnostics unavailable (active driver is not iOS); syslog/crash collection does not use Android ADB".to_string();
+        }
     };
     let snap_summary = if let Some(s) = sess.last_snapshot() {
         format!(
@@ -1795,6 +1816,28 @@ async fn execute_step_inner(
         }
         "assert_no_crashes" | "assert-no-crashes" => {
             let pkg = step.effective_package(active_platform).or(suite_package);
+            if let Ok(ActiveDriver::Remote(rem)) = sess.active_driver(None).await {
+                if let Ok(summary) = TelemetryExt::collect_telemetry(&rem, pkg).await {
+                    if summary.recent_crashes > 0 {
+                        bail!(
+                            "remote crash assertion failed on {} ({}): telemetry reported {} recent crash(es) (pkg={})",
+                            rem.serial(),
+                            rem.platform(),
+                            summary.recent_crashes,
+                            summary.package.as_deref().or(pkg).unwrap_or("*")
+                        );
+                    }
+                    return Ok(format!(
+                        "confirmed 0 crashes via remote farm telemetry on {} (pkg={})",
+                        rem.serial(),
+                        summary.package.as_deref().or(pkg).unwrap_or("*")
+                    ));
+                }
+                return Ok(format!(
+                    "remote farm telemetry unavailable; no local ADB crash check applicable (pkg={})",
+                    pkg.unwrap_or("*")
+                ));
+            }
             if active_platform == Platform::Ios {
                 if let Ok(ActiveDriver::Ios(ios)) = sess.active_driver(None).await {
                     if let Ok(summary) = TelemetryExt::collect_telemetry(&ios, pkg).await {

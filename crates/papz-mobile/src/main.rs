@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod broker;
+mod farm;
 mod mcp;
 mod session;
 mod suite;
@@ -53,8 +54,9 @@ use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status,
     pair_approver_with_companion, pair_with_companion, request_and_wait_lease,
     request_companion_lease, run_pair_host_server, send_signed_admin_command, start_broker_server,
-    BrokerEndpoint, ClearingHouseClient, ClearingHouseLeaseGuard, DiscoverOptions,
-    LeaseRequestParams, PairHostOptions, PairedDeviceStore, COMPANION_DEFAULT_PORT,
+    start_farm_server, BrokerEndpoint, ClearingHouseClient, ClearingHouseLeaseGuard,
+    DiscoverOptions, LeaseRequestParams, PairHostOptions, PairedDeviceStore, RemoteFarmClient,
+    COMPANION_DEFAULT_PORT,
 };
 use papz_mobile_ui::{format_snapshot, UiSelector};
 use serde_json::json;
@@ -163,6 +165,18 @@ struct Cli {
     /// Target Android package hint for Clearing House virtual display slot isolation
     #[arg(long, global = true)]
     ch_package: Option<String>,
+
+    /// Remote LAN Device Farm endpoint (`tls://host[:port]` or `farm://host[:port]`)
+    #[arg(long, global = true, env = "PAPZ_MOBILE_REMOTE")]
+    remote: Option<String>,
+
+    /// Bearer token for authenticating to a remote LAN Device Farm (`--remote`)
+    #[arg(long, global = true, env = "PAPZ_MOBILE_REMOTE_TOKEN")]
+    remote_token: Option<String>,
+
+    /// Pinned SHA-256 TLS certificate fingerprint for a remote LAN Device Farm (`--remote`)
+    #[arg(long, global = true, env = "PAPZ_MOBILE_REMOTE_PIN")]
+    remote_pin: Option<String>,
 
     /// Machine-readable JSON output
     #[arg(long, global = true, conflicts_with = "ai")]
@@ -908,8 +922,52 @@ enum Commands {
         #[command(subcommand)]
         action: ClearingHouseCmd,
     },
+    /// Start a pinned-TLS LAN Device Farm host exposing local Android and iOS devices over the LAN
+    Serve {
+        /// TCP bind address (defaults to config farm.listen_addr, "0.0.0.0:8469")
+        #[arg(long)]
+        bind: Option<String>,
+        /// Repeatable allowed client CIDR(s) (overrides config farm.allowed_cidrs if provided)
+        #[arg(long = "allow-cidr")]
+        allow_cidr: Vec<String>,
+        /// Disable RFC 6762 mDNS `_papz-farm._tcp.local` advertisement
+        #[arg(long)]
+        no_mdns: bool,
+        /// Path to bearer token file (auto-generated with 0600 perms if missing)
+        #[arg(long)]
+        token_path: Option<PathBuf>,
+        /// Path to self-signed ECDSA P-256 TLS certificate file (auto-generated if missing)
+        #[arg(long)]
+        cert_path: Option<PathBuf>,
+        /// Path to self-signed ECDSA P-256 TLS private key file (auto-generated if missing)
+        #[arg(long)]
+        key_path: Option<PathBuf>,
+        /// Human-readable host name advertised to clients and over mDNS
+        #[arg(long)]
+        host_name: Option<String>,
+        /// Default per-device exclusive lease TTL in seconds (1..=3600)
+        #[arg(long)]
+        lease_ttl: Option<u64>,
+        /// Require clients to explicitly acquire a device lease before executing device RPCs
+        #[arg(long)]
+        require_lease: bool,
+        /// Atomically write non-secret JSON readiness metadata once listening (zero secrets written)
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
+    },
+    /// Inspect a remote LAN Device Farm host (`status`)
+    Farm {
+        #[command(subcommand)]
+        action: FarmAction,
+    },
     /// Print active configuration as redacted TOML
     DumpConfig,
+}
+
+#[derive(Debug, Subcommand)]
+enum FarmAction {
+    /// Query remote LAN Device Farm host health, uptime, active leases, and attached devices
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1700,6 +1758,64 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         .await;
     }
 
+    if let Commands::Serve {
+        bind,
+        allow_cidr,
+        no_mdns,
+        token_path,
+        cert_path,
+        key_path,
+        host_name,
+        lease_ttl,
+        require_lease,
+        ready_file,
+    } = cli.command
+    {
+        let plan = farm::prepare_farm_server_options(
+            &loaded.config.farm,
+            bind.as_deref(),
+            &allow_cidr,
+            no_mdns,
+            token_path,
+            cert_path,
+            key_path,
+            host_name.as_deref(),
+            lease_ttl,
+            require_lease,
+        )?;
+        let backend = Arc::new(farm::LocalFarmBackend::new(loaded.config));
+        let handle = start_farm_server(plan.server_options, backend)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        if let Some(ref ready_path) = ready_file {
+            farm::write_farm_ready_file(ready_path, &handle, &plan.token_path)?;
+        }
+
+        print_farm_serve_started(
+            mode,
+            &handle,
+            &plan.token_path,
+            &plan.allowed_cidrs,
+            plan.lease_ttl_secs,
+            plan.require_lease,
+        )?;
+        return farm::run_farm_foreground_until_signal(handle).await;
+    }
+
+    if let Commands::Farm { action } = cli.command {
+        return run_farm_command(
+            &loaded.config.farm,
+            cli.remote.as_deref(),
+            cli.remote_token.as_deref(),
+            cli.remote_pin.as_deref(),
+            cli.agent.as_deref(),
+            action,
+            mode,
+        )
+        .await;
+    }
+
     if let Commands::ApkAudit { path, top } = cli.command {
         let report = audit_artifact(&path)?;
         print_apk_audit_report(mode, &report, top)?;
@@ -1781,6 +1897,13 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         bail!("cannot combine --tab with --display-id or --virtual-display");
     }
 
+    let remote_farm_ep = farm::resolve_farm_endpoint(
+        &loaded.config.farm,
+        cli.remote.as_deref(),
+        cli.remote_token.as_deref(),
+        cli.remote_pin.as_deref(),
+    )?;
+
     if let Commands::Mcp {
         mode: mcp_mode_arg,
         caps,
@@ -1792,6 +1915,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         let mcp_mode = McpMode::from_str_lossy(effective);
         let parsed_caps = McpCapabilities::parse(&caps)?;
         let mut raw_sess = MobileSession::new(loaded.config, cli.serial)?;
+        if let Some(ep) = remote_farm_ep {
+            raw_sess.set_remote_farm(Some(ep));
+        }
         if cli.ios_runner.is_some() {
             raw_sess.set_ios_runner_override(cli.ios_runner.clone());
         }
@@ -1810,11 +1936,16 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             let mut guard = sess.lock().await;
             let _ = guard.destroy_virtual_display(None, vd_id).await;
         }
+        sess.lock().await.release_remote_lease().await;
         return srv_res;
     }
 
     let serial_hint = cli.serial.clone();
+    let skip_local_broker = remote_farm_ep.is_some();
     let mut sess = MobileSession::new(loaded.config, cli.serial)?;
+    if let Some(ep) = remote_farm_ep {
+        sess.set_remote_farm(Some(ep));
+    }
     if cli.ios_runner.is_some() {
         sess.set_ios_runner_override(cli.ios_runner.clone());
     }
@@ -1823,54 +1954,58 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
     }
 
     // 1. Transparent Clearing House check-in for device-interacting commands (plus `--tab` binding for `watch`).
+    // Bypass local Clearing House when targeting a remote LAN Device Farm (the farm host enforces per-device leasing).
     let ch_classification = classify_cli_command(&cli.command);
     let is_watch_cmd = matches!(cli.command, Commands::Watch { .. });
     let mut ch_lease: Option<broker::CliBrokerLease> = None;
     let mut ch_target_platform: Option<Platform> = None;
-    if let Some(ref tab_name) = cli.tab {
-        if ch_classification.is_some() || is_watch_cmd {
-            if ch_opts.no_broker || !sess.config.clearinghouse.enabled {
-                bail!(
-                    "--tab '{tab_name}' requires the Clearing House broker (cannot combine with --no-broker or clearinghouse.enabled = false)"
-                );
+    if !skip_local_broker {
+        if let Some(ref tab_name) = cli.tab {
+            if ch_classification.is_some() || is_watch_cmd {
+                if ch_opts.no_broker || !sess.config.clearinghouse.enabled {
+                    bail!(
+                        "--tab '{tab_name}' requires the Clearing House broker (cannot combine with --no-broker or clearinghouse.enabled = false)"
+                    );
+                }
+                let warm = broker::CliBrokerLease::acquire_warm_tab(
+                    &sess.config.clearinghouse,
+                    &ch_opts,
+                    tab_name,
+                    serial_hint.as_deref(),
+                )
+                .await?;
+                let warm_serial = warm.lease().device_serial.clone();
+                let warm_did = warm.lease().display_id;
+                sess.set_preferred_serial(warm_serial);
+                sess.select_tab(tab_name);
+                sess.set_active_display(warm_did);
+                ch_lease = Some(warm);
             }
-            let warm = broker::CliBrokerLease::acquire_warm_tab(
-                &sess.config.clearinghouse,
-                &ch_opts,
-                tab_name,
-                serial_hint.as_deref(),
-            )
-            .await?;
-            let warm_serial = warm.lease().device_serial.clone();
-            let warm_did = warm.lease().display_id;
-            sess.set_preferred_serial(warm_serial);
-            sess.select_tab(tab_name);
-            sess.set_active_display(warm_did);
-            ch_lease = Some(warm);
-        }
-    } else if let Some((ch_op, ref cmd_pkg)) = ch_classification {
-        if let Some((target_serial, platform)) =
-            resolve_broker_target(&sess, serial_hint.as_deref()).await
-        {
-            ch_target_platform = platform;
-            ch_lease = broker::CliBrokerLease::acquire(
-                &sess.config.clearinghouse,
-                &ch_opts,
-                &target_serial,
-                ch_op,
-                cmd_pkg.as_deref(),
-                cli.display_id,
-            )
-            .await?;
+        } else if let Some((ch_op, ref cmd_pkg)) = ch_classification {
+            if let Some((target_serial, platform)) =
+                resolve_broker_target(&sess, serial_hint.as_deref()).await
+            {
+                ch_target_platform = platform;
+                ch_lease = broker::CliBrokerLease::acquire(
+                    &sess.config.clearinghouse,
+                    &ch_opts,
+                    &target_serial,
+                    ch_op,
+                    cmd_pkg.as_deref(),
+                    cli.display_id,
+                )
+                .await?;
+            }
         }
     }
     if ch_lease.is_some() {
         sess.set_broker_managed(true);
     }
 
-    let skip_ephemeral_vd = ch_lease
-        .as_ref()
-        .is_some_and(broker::CliBrokerLease::is_warm_tab)
+    let skip_ephemeral_vd = skip_local_broker
+        || ch_lease
+            .as_ref()
+            .is_some_and(broker::CliBrokerLease::is_warm_tab)
         || matches!(
             cli.command,
             Commands::ReplayInfo { .. }
@@ -2010,6 +2145,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         let _ = lease.release().await;
     }
     sess.set_broker_managed(false);
+    sess.release_remote_lease().await;
     cmd_res
 }
 
@@ -4342,6 +4478,30 @@ async fn run_cli_command(
                     .with_clearinghouse_status(ch_provider);
                     serve_watch_backend(Arc::new(backend), config).await?;
                 }
+                ActiveDriver::Remote(rem) => {
+                    if video_mode == WatchVideoMode::H264Preferred {
+                        bail!(
+                            "H.264 hardware streaming (`--stream h264`) is not supported over remote LAN Device Farm; use `--stream auto` or `--stream webp`"
+                        );
+                    }
+                    let platform = rem.info().platform;
+                    let (logical_w, logical_h, device_info) =
+                        sess.resolve_remote_watch_metadata(&rem).await;
+                    let mut backend = DeviceDriverWatchBackend::new(Arc::new(rem))
+                        .with_platform(platform)
+                        .with_logical_size(logical_w, logical_h);
+                    if let Some(info) = device_info {
+                        backend = backend.with_device_info(info);
+                    }
+                    let config = WatchServerConfig {
+                        options: opts,
+                        prefer_h264: false,
+                        video_mode: WatchVideoMode::WebPOnly,
+                        ..WatchServerConfig::default()
+                    }
+                    .with_clearinghouse_status(ch_provider);
+                    serve_watch_backend(Arc::new(backend), config).await?;
+                }
                 ActiveDriver::Android(dev) => {
                     let config = WatchServerConfig {
                         options: opts,
@@ -4653,15 +4813,28 @@ async fn run_cli_command(
                     );
                     println!("#endpoints[{shown}/{total}]\tip\tport\tsource\tname\tadb_port");
                     for ep in report.endpoints.iter().take(shown) {
+                        let display_name = if ep.source == papz_mobile_proto::DiscoverySource::MdnsFarm {
+                            ep.host_name.as_deref().unwrap_or(&ep.device_name)
+                        } else {
+                            &ep.device_name
+                        };
+                        let extra_col = if ep.source == papz_mobile_proto::DiscoverySource::MdnsFarm {
+                            ep.farm_pin_prefix
+                                .as_deref()
+                                .map(|p| format!("pin:{p}"))
+                                .unwrap_or_else(|| "-".to_string())
+                        } else {
+                            ep.adb_connect_port
+                                .map(|p| p.to_string())
+                                .unwrap_or_else(|| "-".to_string())
+                        };
                         println!(
                             "{}\t{}\t{}\t{}\t{}",
                             ep.ip,
                             ep.port,
                             ep.source.as_str(),
-                            sanitize_field(&ep.device_name),
-                            ep.adb_connect_port
-                                .map(|p| p.to_string())
-                                .unwrap_or_else(|| "-".to_string())
+                            sanitize_field(display_name),
+                            sanitize_field(&extra_col)
                         );
                     }
                     if total > shown {
@@ -4680,17 +4853,31 @@ async fn run_cli_command(
                         report.endpoints.len()
                     );
                     for ep in &report.endpoints {
-                        let adb_hint = ep
-                            .adb_connect_port
-                            .map(|p| format!(" [adb:{p}]"))
-                            .unwrap_or_default();
+                        let extra_hint = if ep.source == papz_mobile_proto::DiscoverySource::MdnsFarm {
+                            let host_part = ep
+                                .host_name
+                                .as_deref()
+                                .filter(|h| !h.is_empty() && *h != ep.device_name.as_str())
+                                .map(|h| format!(" host={h}"))
+                                .unwrap_or_default();
+                            let pin_part = ep
+                                .farm_pin_prefix
+                                .as_deref()
+                                .map(|p| format!(" [pin:{p}]"))
+                                .unwrap_or_default();
+                            format!("{host_part}{pin_part}")
+                        } else {
+                            ep.adb_connect_port
+                                .map(|p| format!(" [adb:{p}]"))
+                                .unwrap_or_default()
+                        };
                         println!(
                             "  {}:{}  [{}]  {}{}",
                             ep.ip,
                             ep.port,
                             ep.source.as_str(),
                             ep.device_name,
-                            adb_hint
+                            extra_hint
                         );
                     }
                     for c in &auto_connected {
@@ -5299,6 +5486,8 @@ async fn run_cli_command(
         Commands::Mcp { .. }
         | Commands::DumpConfig
         | Commands::ServeApk { .. }
+        | Commands::Serve { .. }
+        | Commands::Farm { .. }
         | Commands::Ch { .. } => unreachable!(),
     }
 
@@ -5311,6 +5500,8 @@ fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)
     match cmd {
         // Offline / meta / self-coordinated commands bypass transparent check-in.
         Commands::Ch { .. }
+        | Commands::Serve { .. }
+        | Commands::Farm { .. }
         | Commands::Mcp { .. }
         | Commands::DumpConfig
         | Commands::ApkAudit { .. }
@@ -5473,7 +5664,7 @@ async fn resolve_broker_target(
     if let Some(runner) = sess.ios_runner_override() {
         return Some((format!("ios-runner:{runner}"), Some(Platform::Ios)));
     }
-    let devices = sess.list_all_devices().await.ok()?;
+    let devices = sess.list_local_devices().await.ok()?;
     let mut online = devices
         .into_iter()
         .filter(|d| d.state == DeviceState::Online);
@@ -5493,6 +5684,194 @@ async fn resolve_broker_target_serial(
     resolve_broker_target(sess, preferred)
         .await
         .map(|(serial, _)| serial)
+}
+
+fn print_farm_serve_started(
+    mode: OutputMode,
+    handle: &papz_mobile_proto::FarmServerHandle,
+    token_path: &std::path::Path,
+    allowed_cidrs: &[String],
+    lease_ttl_secs: u64,
+    require_lease: bool,
+) -> Result<()> {
+    let connect_host = if handle.listen_addr.ip().is_unspecified() {
+        "<host-lan-ip>".to_string()
+    } else {
+        handle.listen_addr.ip().to_string()
+    };
+    let port = handle.listen_addr.port();
+
+    match mode {
+        OutputMode::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "listen_addr": handle.listen_addr.to_string(),
+                    "host_name": handle.host_name,
+                    "pin_sha256": handle.pin_sha256,
+                    "token_path": token_path,
+                    "cert_path": handle.cert_path,
+                    "allowed_cidrs": allowed_cidrs,
+                    "mdns_active": handle.mdns_active,
+                    "lease_ttl_secs": lease_ttl_secs,
+                    "require_lease": require_lease,
+                }))?
+            );
+        }
+        OutputMode::Ai => {
+            println!(
+                "@papz-mobile cmd=serve listen={} host={} pin_sha256={} token_file={} mdns={} require_lease={} ttl_s={} cidrs={}",
+                sanitize_field(&handle.listen_addr.to_string()),
+                sanitize_field(&handle.host_name),
+                sanitize_field(&handle.pin_sha256),
+                sanitize_field(&token_path.display().to_string()),
+                handle.mdns_active,
+                require_lease,
+                lease_ttl_secs,
+                sanitize_field(&allowed_cidrs.join(",")),
+            );
+        }
+        OutputMode::Human => {
+            println!(
+                "Papz Mobile LAN Device Farm listening on tls://{} (host={})",
+                handle.listen_addr, handle.host_name
+            );
+            println!("  pin_sha256:    {}", handle.pin_sha256);
+            println!("  token_path:    {}", token_path.display());
+            println!("  cert_path:     {}", handle.cert_path.display());
+            println!("  allowed_cidrs: {}", allowed_cidrs.join(", "));
+            println!("  mdns_active:   {}", handle.mdns_active);
+            println!(
+                "  lease_policy:  ttl={}s, require_lease={}",
+                lease_ttl_secs, require_lease
+            );
+            println!("  Connect from a LAN client:");
+            println!(
+                "    papz-mobile --remote tls://{connect_host}:{port} --remote-pin {} --remote-token \"$(cat '{}')\" devices",
+                handle.pin_sha256,
+                token_path.display()
+            );
+            println!("  Press Ctrl-C to stop.");
+        }
+    }
+    Ok(())
+}
+
+async fn run_farm_command(
+    farm_cfg: &papz_mobile_core::FarmConfig,
+    cli_remote: Option<&str>,
+    cli_token: Option<&str>,
+    cli_pin: Option<&str>,
+    cli_agent: Option<&str>,
+    action: FarmAction,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        FarmAction::Status => {
+            let Some(ep) = farm::resolve_farm_endpoint(farm_cfg, cli_remote, cli_token, cli_pin)?
+            else {
+                bail!(
+                    "no remote LAN Device Farm configured (pass --remote tls://<host>:8469, set PAPZ_MOBILE_REMOTE, or configure [farm].remote_url)"
+                );
+            };
+            let client_name = cli_agent
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("papz-cli-{}", std::process::id()));
+            let client = RemoteFarmClient::connect(&ep, &client_name)
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to connect to remote farm {}: {e}", ep.addr))?;
+            let pong = client
+                .ping()
+                .await
+                .map_err(|e| anyhow::anyhow!("remote farm ping failed: {e}"))?;
+            let devices = client
+                .list_devices()
+                .await
+                .map_err(|e| anyhow::anyhow!("remote farm list_devices failed: {e}"))?;
+
+            match mode {
+                OutputMode::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "endpoint": ep.addr,
+                            "host_name": pong.host_name,
+                            "server_version": pong.server_version,
+                            "protocol_version": pong.protocol_version,
+                            "uptime_ms": pong.uptime_ms,
+                            "device_count": pong.device_count,
+                            "active_leases": pong.active_leases,
+                            "devices": devices,
+                        }))?
+                    );
+                }
+                OutputMode::Ai => {
+                    println!(
+                        "@papz-mobile cmd=farm-status endpoint={} host={} ver={} proto={} uptime_ms={} devices={} leases={}",
+                        sanitize_field(&ep.addr),
+                        sanitize_field(&pong.host_name),
+                        sanitize_field(&pong.server_version),
+                        pong.protocol_version,
+                        pong.uptime_ms,
+                        pong.device_count,
+                        pong.active_leases,
+                    );
+                    println!(
+                        "#devices[{}/{}]\tserial\tplatform\ttransport\tstate\tmodel\tlease_holder",
+                        devices.len(),
+                        devices.len()
+                    );
+                    for entry in &devices {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}",
+                            sanitize_field(&entry.info.serial),
+                            entry.info.platform,
+                            entry.info.transport,
+                            entry.info.state,
+                            sanitize_field(entry.info.model.as_deref().unwrap_or("-")),
+                            sanitize_field(entry.lease_holder.as_deref().unwrap_or("-")),
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    println!(
+                        "Papz Mobile LAN Device Farm — {} (tls://{})",
+                        pong.host_name, ep.addr
+                    );
+                    println!(
+                        "  version:       v{} (protocol v{})",
+                        pong.server_version, pong.protocol_version
+                    );
+                    println!("  uptime:        {} ms", pong.uptime_ms);
+                    println!("  devices:       {}", pong.device_count);
+                    println!("  active_leases: {}", pong.active_leases);
+                    if devices.is_empty() {
+                        println!("  (no attached devices)");
+                    } else {
+                        println!("  Devices:");
+                        for entry in &devices {
+                            let lease_note = match entry.lease_holder.as_deref() {
+                                Some(holder) => format!(" [leased:{holder}]"),
+                                None => String::new(),
+                            };
+                            println!(
+                                "    {:<36} platform={:<8} {:<10} {:<10} {}{}",
+                                entry.info.serial,
+                                entry.info.platform,
+                                entry.info.transport,
+                                entry.info.state,
+                                entry.info.model.as_deref().unwrap_or("-"),
+                                lease_note
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn run_ch_command(
@@ -10901,5 +11280,77 @@ mod tests {
             .join()
             .expect("join conflict parse");
         assert!(conflict, "--ipa and --profile must conflict");
+    }
+
+    #[test]
+    fn cli_parses_serve_farm_status_and_remote_global_flags() {
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "serve",
+            "--bind",
+            "127.0.0.1:8469",
+            "--allow-cidr",
+            "127.0.0.1/32",
+            "--allow-cidr",
+            "10.0.0.0/8",
+            "--no-mdns",
+            "--host-name",
+            "lab-mac",
+            "--lease-ttl",
+            "180",
+            "--require-lease",
+            "--ready-file",
+            "/tmp/farm-ready.json",
+        ]) {
+            Commands::Serve {
+                bind,
+                allow_cidr,
+                no_mdns,
+                host_name,
+                lease_ttl,
+                require_lease,
+                ready_file,
+                ..
+            } => {
+                assert_eq!(bind.as_deref(), Some("127.0.0.1:8469"));
+                assert_eq!(allow_cidr, vec!["127.0.0.1/32", "10.0.0.0/8"]);
+                assert!(no_mdns);
+                assert_eq!(host_name.as_deref(), Some("lab-mac"));
+                assert_eq!(lease_ttl, Some(180));
+                assert!(require_lease);
+                assert_eq!(ready_file, Some(PathBuf::from("/tmp/farm-ready.json")));
+            }
+            other => panic!("unexpected serve parse: {other:?}"),
+        }
+
+        let parsed = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                Cli::try_parse_from([
+                    "papz-mobile",
+                    "--remote",
+                    "tls://10.0.0.5:8469",
+                    "--remote-token",
+                    "tok-123",
+                    "--remote-pin",
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "farm",
+                    "status",
+                    "--json",
+                ])
+                .expect("parse farm status")
+            })
+            .expect("spawn parse thread")
+            .join()
+            .expect("join parse thread");
+        assert_eq!(parsed.remote.as_deref(), Some("tls://10.0.0.5:8469"));
+        assert_eq!(parsed.remote_token.as_deref(), Some("tok-123"));
+        assert!(parsed.remote_pin.is_some());
+        assert!(matches!(
+            parsed.command,
+            Commands::Farm {
+                action: FarmAction::Status
+            }
+        ));
     }
 }

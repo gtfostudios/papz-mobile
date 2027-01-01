@@ -3169,13 +3169,17 @@ async fn dispatch_single_tool_inner(
     let mut sticky_serial: Option<String> = None;
 
     if let Some(mode) = slot_mode {
-        // 1. Briefly snapshot ClearingHouseConfig & active_display_id without holding session across I/O.
-        let (ch_cfg, initial_display_id) = {
+        // 1. Briefly snapshot ClearingHouseConfig, active_display_id, and remote-farm mode without holding session across I/O.
+        let (ch_cfg, initial_display_id, is_remote_farm) = {
             let sess = session.lock().await;
-            (sess.config.clearinghouse.clone(), sess.active_display_id())
+            (
+                sess.config.clearinghouse.clone(),
+                sess.active_display_id(),
+                sess.is_remote_farm(),
+            )
         };
 
-        if !is_broker_bypassed(&ch_cfg) {
+        if !is_remote_farm && !is_broker_bypassed(&ch_cfg) {
             let caller_lease_id = args
                 .get("lease_id")
                 .and_then(Value::as_str)
