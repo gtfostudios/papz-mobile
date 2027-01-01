@@ -56,6 +56,42 @@ impl DiscoveredVmService {
     }
 }
 
+/// First-party `papz` Dart VM Service extension method names for debug/test media bridges.
+pub const EXT_PAPZ_AUDIO_INJECT: &str = "ext.papz.audio.inject";
+pub const EXT_PAPZ_AUDIO_CAPTURE: &str = "ext.papz.audio.capture";
+pub const EXT_PAPZ_CAMERA_INJECT: &str = "ext.papz.camera.inject";
+
+/// Detected first-party `ext.papz.*` media bridge extensions on the active Flutter isolate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct PapzFlutterExtensions {
+    pub audio_inject: bool,
+    pub audio_capture: bool,
+    pub camera_inject: bool,
+}
+
+impl PapzFlutterExtensions {
+    /// Extracts first-party `ext.papz.*` media capabilities from an isolate's `extensionRPCs`.
+    #[must_use]
+    pub fn from_extension_rpcs<S: AsRef<str>>(extensions: &[S]) -> Self {
+        let mut out = Self::default();
+        for ext in extensions {
+            match ext.as_ref() {
+                EXT_PAPZ_AUDIO_INJECT => out.audio_inject = true,
+                EXT_PAPZ_AUDIO_CAPTURE => out.audio_capture = true,
+                EXT_PAPZ_CAMERA_INJECT => out.camera_inject = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if at least one first-party `ext.papz.*` media extension is registered.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.audio_inject || self.audio_capture || self.camera_inject
+    }
+}
+
 /// Summary of the connected Dart VM and its primary Flutter isolate.
 #[derive(Debug, Clone, Serialize)]
 pub struct FlutterVmSummary {
@@ -482,6 +518,108 @@ impl FlutterVmClient {
         .await?;
         Ok(())
     }
+
+    /// Inspects the primary Flutter isolate's `extensionRPCs` for first-party `ext.papz.*`
+    /// audio and camera media bridge extensions.
+    pub async fn detect_papz_extensions(&mut self) -> Result<PapzFlutterExtensions, FlutterError> {
+        let summary = self.vm_summary().await?;
+        Ok(PapzFlutterExtensions::from_extension_rpcs(
+            &summary.extensions,
+        ))
+    }
+
+    /// Injects base64-encoded PCM audio into a first-party Flutter app exposing
+    /// `ext.papz.audio.inject`.
+    pub async fn inject_audio_pcm_base64(
+        &mut self,
+        pcm_base64: &str,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Value, FlutterError> {
+        if pcm_base64.trim().is_empty() {
+            return Err(FlutterError::Malformed(
+                "pcm_base64 must not be empty".to_string(),
+            ));
+        }
+        if sample_rate == 0 || channels == 0 {
+            return Err(FlutterError::Malformed(format!(
+                "sample_rate ({sample_rate}) and channels ({channels}) must be > 0"
+            )));
+        }
+        let summary = self.vm_summary().await?;
+        let params = build_audio_inject_params(&summary.isolate_id, pcm_base64, sample_rate, channels);
+        self.call(EXT_PAPZ_AUDIO_INJECT, params).await
+    }
+
+    /// Captures base64-encoded PCM audio from a first-party Flutter app exposing
+    /// `ext.papz.audio.capture`.
+    pub async fn capture_audio_base64(
+        &mut self,
+        duration_ms: u32,
+        sample_rate: u32,
+    ) -> Result<Value, FlutterError> {
+        if duration_ms == 0 || sample_rate == 0 {
+            return Err(FlutterError::Malformed(format!(
+                "duration_ms ({duration_ms}) and sample_rate ({sample_rate}) must be > 0"
+            )));
+        }
+        let summary = self.vm_summary().await?;
+        let params = build_audio_capture_params(&summary.isolate_id, duration_ms, sample_rate);
+        self.call(EXT_PAPZ_AUDIO_CAPTURE, params).await
+    }
+
+    /// Injects a base64-encoded camera frame (`image/jpeg`, `image/png`, `image/webp`, etc.)
+    /// into a first-party Flutter app exposing `ext.papz.camera.inject`.
+    pub async fn inject_camera_frame_base64(
+        &mut self,
+        image_base64: &str,
+        mime_type: &str,
+    ) -> Result<Value, FlutterError> {
+        if image_base64.trim().is_empty() {
+            return Err(FlutterError::Malformed(
+                "image_base64 must not be empty".to_string(),
+            ));
+        }
+        if mime_type.trim().is_empty() {
+            return Err(FlutterError::Malformed(
+                "mime_type must not be empty".to_string(),
+            ));
+        }
+        let summary = self.vm_summary().await?;
+        let params = build_camera_inject_params(&summary.isolate_id, image_base64, mime_type);
+        self.call(EXT_PAPZ_CAMERA_INJECT, params).await
+    }
+}
+
+// Dart `registerExtension` delivers `Map<String, String>` params, so integers are stringified.
+fn build_audio_inject_params(
+    isolate_id: &str,
+    pcm_base64: &str,
+    sample_rate: u32,
+    channels: u16,
+) -> Value {
+    json!({
+        "isolateId": isolate_id,
+        "pcmBase64": pcm_base64,
+        "sampleRate": sample_rate.to_string(),
+        "channels": channels.to_string()
+    })
+}
+
+fn build_audio_capture_params(isolate_id: &str, duration_ms: u32, sample_rate: u32) -> Value {
+    json!({
+        "isolateId": isolate_id,
+        "durationMs": duration_ms.to_string(),
+        "sampleRate": sample_rate.to_string()
+    })
+}
+
+fn build_camera_inject_params(isolate_id: &str, image_base64: &str, mime_type: &str) -> Value {
+    json!({
+        "isolateId": isolate_id,
+        "imageBase64": image_base64,
+        "mimeType": mime_type
+    })
 }
 
 fn flatten_widget_node(
@@ -657,6 +795,130 @@ mod tests {
         assert_eq!(nodes[1].widget, "ElevatedButton");
         assert_eq!(nodes[1].description, "Refresh Feed");
         assert_eq!(nodes[1].location, "home.dart:58");
+
+        drop(client);
+        let _ = server.await;
+    }
+
+    #[test]
+    fn detects_papz_extensions_and_formats_dart_string_params() {
+        let exts = PapzFlutterExtensions::from_extension_rpcs(&[
+            "ext.flutter.reassemble",
+            EXT_PAPZ_AUDIO_INJECT,
+            EXT_PAPZ_CAMERA_INJECT,
+        ]);
+        assert_eq!(
+            exts,
+            PapzFlutterExtensions {
+                audio_inject: true,
+                audio_capture: false,
+                camera_inject: true,
+            }
+        );
+        assert!(exts.any());
+        assert!(!PapzFlutterExtensions::default().any());
+
+        let audio_inject = build_audio_inject_params("isolates/1", "AQID", 16_000, 1);
+        assert_eq!(audio_inject["isolateId"], "isolates/1");
+        assert_eq!(audio_inject["pcmBase64"], "AQID");
+        assert_eq!(audio_inject["sampleRate"], "16000");
+        assert_eq!(audio_inject["channels"], "1");
+
+        let audio_capture = build_audio_capture_params("isolates/1", 1500, 16_000);
+        assert_eq!(audio_capture["durationMs"], "1500");
+        assert_eq!(audio_capture["sampleRate"], "16000");
+
+        let camera_inject = build_camera_inject_params("isolates/1", "/9j/4AAQ", "image/jpeg");
+        assert_eq!(camera_inject["imageBase64"], "/9j/4AAQ");
+        assert_eq!(camera_inject["mimeType"], "image/jpeg");
+    }
+
+    #[tokio::test]
+    async fn flutter_vm_client_calls_papz_media_extensions_against_mock_ws() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap();
+                let params = &req["params"];
+                let result = match method {
+                    "getVM" => json!({
+                        "version": "3.24.0 (stable)",
+                        "pid": 5150,
+                        "isolates": [{ "id": "isolates/7", "name": "main" }]
+                    }),
+                    "getIsolate" => json!({
+                        "extensionRPCs": [
+                            "ext.flutter.reassemble",
+                            "ext.papz.audio.inject",
+                            "ext.papz.audio.capture",
+                            "ext.papz.camera.inject"
+                        ]
+                    }),
+                    "ext.papz.audio.inject" => {
+                        assert_eq!(params["isolateId"], "isolates/7");
+                        assert_eq!(params["pcmBase64"], "AAAA");
+                        assert_eq!(params["sampleRate"], "16000");
+                        assert_eq!(params["channels"], "1");
+                        json!({ "ok": true, "injectedBytes": 3 })
+                    }
+                    "ext.papz.audio.capture" => {
+                        assert_eq!(params["isolateId"], "isolates/7");
+                        assert_eq!(params["durationMs"], "500");
+                        assert_eq!(params["sampleRate"], "16000");
+                        json!({ "pcmBase64": "AQID", "sampleRate": 16000 })
+                    }
+                    "ext.papz.camera.inject" => {
+                        assert_eq!(params["isolateId"], "isolates/7");
+                        assert_eq!(params["imageBase64"], "iVBORw0=");
+                        assert_eq!(params["mimeType"], "image/png");
+                        json!({ "ok": true, "width": 640, "height": 480 })
+                    }
+                    other => panic!("unexpected Dart VM method: {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                ws.send(Message::Text(resp.to_string())).await.unwrap();
+            }
+        });
+
+        let mut client =
+            FlutterVmClient::connect(&format!("ws://127.0.0.1:{port}/ws"), Duration::from_secs(2))
+                .await
+                .expect("connect");
+
+        let exts = client.detect_papz_extensions().await.expect("detect");
+        assert_eq!(
+            exts,
+            PapzFlutterExtensions {
+                audio_inject: true,
+                audio_capture: true,
+                camera_inject: true,
+            }
+        );
+
+        let inj = client
+            .inject_audio_pcm_base64("AAAA", 16_000, 1)
+            .await
+            .expect("audio inject");
+        assert_eq!(inj["ok"], true);
+
+        let cap = client
+            .capture_audio_base64(500, 16_000)
+            .await
+            .expect("audio capture");
+        assert_eq!(cap["pcmBase64"], "AQID");
+
+        let cam = client
+            .inject_camera_frame_base64("iVBORw0=", "image/png")
+            .await
+            .expect("camera inject");
+        assert_eq!(cam["ok"], true);
+        assert_eq!(cam["width"], 640);
 
         drop(client);
         let _ = server.await;

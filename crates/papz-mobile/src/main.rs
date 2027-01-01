@@ -9,13 +9,14 @@ mod suite;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use papz_mobile_core::CidrSet;
 use mcp::{run_stdio_server, McpCapabilities, McpMode};
+use papz_mobile_adb::AudioUsage;
 use papz_mobile_core::{
     default_lease_store_path, default_local_approver_key_path, now_unix_secs, parse_duration_secs,
-    AdminCommandClaims, CropRegion, LeaseScope, LocalApproverKey, MobileConfig, SessionLeaseStore,
-    SwipeDirection, VideoStreamConfig,
+    AdminCommandClaims, CidrSet, CropRegion, LeaseScope, LocalApproverKey, MobileConfig,
+    SessionLeaseStore, SwipeDirection, VideoStreamConfig,
 };
+use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_media::{
     inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchOptions,
     WatchServerConfig, WatchVideoMode,
@@ -28,8 +29,12 @@ use papz_mobile_proto::{
 };
 use papz_mobile_ui::UiSelector;
 use serde_json::json;
-use session::{parse_virtual_display_spec, MobileSession};
+use session::{
+    parse_virtual_display_spec, AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction,
+    MobileSession, VoiceSpeakRequest,
+};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 
@@ -419,12 +424,34 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
-    /// Inject a mock GPS fix (Android 12+ `cmd location providers`)
+    /// Inject a mock GPS fix (`location <lat> <lon>`) or play a GPX/KML route (`location play-gpx <path>`)
     Location {
+        #[command(subcommand)]
+        action: Option<LocationAction>,
         #[arg(allow_hyphen_values = true)]
-        lat: f64,
+        lat: Option<f64>,
         #[arg(allow_hyphen_values = true)]
-        lon: f64,
+        lon: Option<f64>,
+    },
+    /// Two-way voice injection, playback audio capture, and local TTS/STT provider discovery
+    Voice {
+        #[command(subcommand)]
+        action: VoiceAction,
+    },
+    /// Camera frame injection (Flutter `ext.papz.camera.inject` or emulator `v4l2loopback` hint)
+    Camera {
+        #[command(subcommand)]
+        action: CameraAction,
+    },
+    /// Simulate emulator/device hardware events (`fingerprint`, `sensor`, `shake`, `posture`, `battery`)
+    Simulate {
+        #[command(subcommand)]
+        action: SimulateAction,
+    },
+    /// Accessibility sweeps including TalkBack announcement + audio verification
+    A11y {
+        #[command(subcommand)]
+        action: A11yAction,
     },
     /// Set per-app locale tag (Android 13+ `cmd locale set-app-locales`)
     Locale {
@@ -782,6 +809,165 @@ enum VdisplayAction {
     List,
 }
 
+#[derive(Debug, Subcommand)]
+enum LocationAction {
+    /// Parse a GPX 1.1 / KML route file and play interpolated GPS fixes to emulator or mock location
+    PlayGpx {
+        /// Path to a `.gpx` or `.kml` route file
+        path: PathBuf,
+        /// Playback speed in meters/second (default 10.0)
+        #[arg(long, default_value_t = 10.0)]
+        speed_mps: f64,
+        /// Interpolation fix interval in milliseconds (default 500)
+        #[arg(long, default_value_t = 500)]
+        step_ms: u64,
+        /// Maximum number of GPS fixes to play (default 50)
+        #[arg(long, default_value_t = 50)]
+        max_points: usize,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct VoiceSpeakArgs {
+    /// Text to synthesize via local TTS provider
+    #[arg(long)]
+    text: Option<String>,
+    /// Local RIFF/WAV file path to inject
+    #[arg(long)]
+    wav: Option<PathBuf>,
+    /// Deterministic sine wave frequency in Hz
+    #[arg(long)]
+    tone_hz: Option<f64>,
+    /// Sine tone duration in milliseconds (default 1000)
+    #[arg(long)]
+    duration_ms: Option<u32>,
+    /// Explicit TTS provider name (e.g. espeak-ng, piper, papz-voice-sidecar, tone)
+    #[arg(long)]
+    provider: Option<String>,
+    /// Optional TTS voice identifier/model
+    #[arg(long)]
+    voice: Option<String>,
+    /// Optional Android package name for UID-scoped AudioPolicy routing
+    #[arg(long)]
+    package: Option<String>,
+    /// Optional leading & trailing silence padding in milliseconds
+    #[arg(long)]
+    pad_ms: Option<u32>,
+    /// Optional deterministic white-noise mixing SNR in dB
+    #[arg(long, allow_hyphen_values = true)]
+    snr_db: Option<f32>,
+    /// Audio route: auto|emu-grpc|app-bridge|android-policy|host-audio
+    #[arg(long, default_value = "auto")]
+    route: String,
+    /// Concurrently capture device reply audio via full-duplex AudioPolicy
+    #[arg(long)]
+    listen_reply: bool,
+    /// Reply capture window after injection completes in milliseconds (default 3000)
+    #[arg(long, default_value_t = 3_000)]
+    reply_ms: u32,
+    /// Optional target tone frequency (Hz) for Goertzel spectral verification on captured reply
+    #[arg(long)]
+    verify_tone_hz: Option<f64>,
+    /// Run best-effort local STT transcription on captured reply audio
+    #[arg(long)]
+    transcribe: bool,
+    /// Optional output path to save captured reply audio as RIFF/WAV
+    #[arg(long)]
+    save_wav: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceAction {
+    /// List locally discovered TTS and STT providers on `$PATH` / env overrides
+    Providers,
+    /// Inject TTS speech, a WAV file, or a sine tone via the 4-tier audio route resolver
+    Speak(Box<VoiceSpeakArgs>),
+    /// Capture Android playback audio (`media|a11y|voice|all`) via `papz-helper.dex` AudioPolicy
+    Capture {
+        /// Playback usage selector: media|a11y|voice|all (default all)
+        #[arg(long, default_value = "all")]
+        usage: String,
+        /// Capture duration in milliseconds (default 3000)
+        #[arg(long, default_value_t = 3_000)]
+        duration_ms: u32,
+        /// Optional Android package name for UID-scoped capture
+        #[arg(long)]
+        package: Option<String>,
+        /// Optional target tone frequency (Hz) for Goertzel spectral verification
+        #[arg(long)]
+        verify_tone_hz: Option<f64>,
+        /// Run best-effort local STT transcription on captured audio
+        #[arg(long)]
+        transcribe: bool,
+        /// Optional output path to save captured audio as RIFF/WAV
+        #[arg(long)]
+        save_wav: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CameraAction {
+    /// Inject an image frame into Flutter `ext.papz.camera.inject` (or print emulator v4l2 hint)
+    Inject {
+        /// Path to a local PNG, JPEG, or WebP frame
+        image_path: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SimulateAction {
+    /// Touch or lift a simulated biometric fingerprint (`finger touch <id>` / `finger remove`)
+    Fingerprint {
+        /// Numeric fingerprint ID (default 1)
+        id: i32,
+        /// Lift finger instead of touching
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Set a 3-axis Android Emulator hardware sensor (`sensor set <name> x:y:z`)
+    Sensor {
+        /// Sensor name (acceleration, gyroscope, magnetic-field, light, proximity, pressure, humidity, temperature, hinge-angle0)
+        name: String,
+        #[arg(allow_hyphen_values = true)]
+        x: f32,
+        #[arg(allow_hyphen_values = true)]
+        y: f32,
+        #[arg(allow_hyphen_values = true)]
+        z: f32,
+    },
+    /// Execute a deterministic 7-sample accelerometer shake gesture macro
+    Shake,
+    /// Set foldable device hinge posture angle in degrees (`0..=360`)
+    Posture {
+        #[arg(allow_hyphen_values = true)]
+        deg: f32,
+    },
+    /// Set simulated battery percentage (`0..=100`) and optional AC charging state
+    Battery {
+        /// Battery percentage (`0..=100`)
+        pct: u8,
+        /// Mark AC charger connected
+        #[arg(long)]
+        charging: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum A11yAction {
+    /// Collect TalkBack `TYPE_ANNOUNCEMENT` events and optionally capture/transcribe accessibility audio
+    Talkback {
+        /// Sweep duration in milliseconds (default 2000)
+        #[arg(long, default_value_t = 2_000)]
+        duration_ms: u64,
+        /// Also capture `AudioUsage::Accessibility` playback audio during the sweep
+        #[arg(long)]
+        capture_audio: bool,
+        /// Run best-effort local STT transcription on captured TalkBack audio
+        #[arg(long)]
+        transcribe: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -937,6 +1123,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             | Commands::Leases { .. }
             | Commands::PairHost { .. }
             | Commands::Vdisplay { .. }
+            | Commands::Voice {
+                action: VoiceAction::Providers
+            }
     );
     let ephemeral_vd = if !skip_ephemeral_vd {
         if let Some(spec_str) = cli.virtual_display.as_deref() {
@@ -1598,15 +1787,432 @@ async fn run_cli_command(
                 }
             }
         }
-        Commands::Location { lat, lon } => {
-            sess.set_mock_location(None, lat, lon).await?;
-            print_simple(
-                mode,
-                "location",
-                &format!("mock GPS set to {lat:.6},{lon:.6}"),
-                json!({ "lat": lat, "lon": lon }),
-            )?;
+        Commands::Location { action, lat, lon } => match action {
+            Some(LocationAction::PlayGpx {
+                path,
+                speed_mps,
+                step_ms,
+                max_points,
+            }) => {
+                let rep = sess
+                    .location_play_gpx(None, &path, speed_mps, step_ms, max_points)
+                    .await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&rep)?),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=location-play-gpx backend={} waypoints={} interpolated={} played={} capped={} elapsed_ms={} path={}",
+                        sanitize_field(&rep.backend),
+                        rep.waypoints_parsed,
+                        rep.fixes_interpolated,
+                        rep.fixes_played,
+                        rep.capped,
+                        rep.elapsed_ms,
+                        sanitize_field(&rep.path.display().to_string())
+                    ),
+                    OutputMode::Human => {
+                        println!(
+                            "Played {}/{} GPX fixes via {} in {} ms (waypoints={}, capped={})",
+                            rep.fixes_played,
+                            rep.fixes_interpolated,
+                            rep.backend,
+                            rep.elapsed_ms,
+                            rep.waypoints_parsed,
+                            rep.capped
+                        );
+                        if let Some(last) = &rep.last_fix {
+                            println!(
+                                "  final fix: lat={:.6}, lon={:.6}, alt={:.1}m, speed={:.2}m/s",
+                                last.lat, last.lon, last.altitude_m, last.speed_mps
+                            );
+                        }
+                    }
+                }
+            }
+            None => {
+                let (Some(lat_v), Some(lon_v)) = (lat, lon) else {
+                    bail!(
+                        "location requires either `<lat> <lon>` or `play-gpx <path>` (try `papz-mobile location --help`)"
+                    );
+                };
+                sess.set_mock_location(None, lat_v, lon_v).await?;
+                print_simple(
+                    mode,
+                    "location",
+                    &format!("mock GPS set to {lat_v:.6},{lon_v:.6}"),
+                    json!({ "lat": lat_v, "lon": lon_v }),
+                )?;
+            }
+        },
+        Commands::Voice { action } => match action {
+            VoiceAction::Providers => {
+                let providers = MobileSession::voice_providers();
+                let available = providers.iter().filter(|p| p.available).count();
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&providers)?),
+                    OutputMode::Ai => {
+                        println!(
+                            "@papz-mobile cmd=voice-providers total={} available={}",
+                            providers.len(),
+                            available
+                        );
+                        println!(
+                            "#providers[{}/{}]\tname\tkind\tavailable\tlicense\tpath",
+                            providers.len(),
+                            providers.len()
+                        );
+                        for p in &providers {
+                            println!(
+                                "{}\t{}\t{}\t{}\t{}",
+                                sanitize_field(&p.name),
+                                sanitize_field(&p.kind),
+                                p.available,
+                                sanitize_field(&p.license),
+                                sanitize_field(p.binary_path.as_deref().unwrap_or("-"))
+                            );
+                        }
+                    }
+                    OutputMode::Human => {
+                        println!(
+                            "Voice providers ({available}/{} available):",
+                            providers.len()
+                        );
+                        for p in &providers {
+                            let mark = if p.available { "OK  " } else { "MISS" };
+                            let path_str = p.binary_path.as_deref().unwrap_or("built-in/none");
+                            println!(
+                                "  [{mark}] {:<24} {:<4} {:<20} {}",
+                                p.name, p.kind, p.license, path_str
+                            );
+                        }
+                    }
+                }
+            }
+            VoiceAction::Speak(args) => {
+                let VoiceSpeakArgs {
+                    text,
+                    wav,
+                    tone_hz,
+                    duration_ms,
+                    provider,
+                    voice,
+                    package,
+                    pad_ms,
+                    snr_db,
+                    route,
+                    listen_reply,
+                    reply_ms,
+                    verify_tone_hz,
+                    transcribe,
+                    save_wav,
+                } = *args;
+                let parsed_route = AudioRouteKind::from_str(&route)?;
+                let req = VoiceSpeakRequest {
+                    text,
+                    wav_path: wav,
+                    tone_hz,
+                    duration_ms,
+                    provider,
+                    voice,
+                    package,
+                    pad_ms,
+                    snr_db,
+                    route: parsed_route,
+                    listen_reply,
+                    reply_ms,
+                    verify_tone_hz,
+                    transcribe,
+                    stt_provider: None,
+                    save_wav,
+                };
+                let rep = sess.voice_speak(None, req).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&rep)?),
+                    OutputMode::Ai => {
+                        let rms = rep
+                            .reply_report
+                            .as_ref()
+                            .map(|r| format!("{:.1}", r.rms_dbfs))
+                            .unwrap_or_else(|| "-".to_string());
+                        let speech = rep
+                            .reply_report
+                            .as_ref()
+                            .map(|r| r.has_speech.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        let transcript = rep
+                            .transcript
+                            .as_ref()
+                            .map(|t| sanitize_field(&t.text))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "@papz-mobile cmd=voice-speak route={} source={} injected_ms={} samples={} sr={} reply_rms={} reply_speech={} transcript={} detail={}",
+                            rep.route_used,
+                            sanitize_field(&rep.source),
+                            rep.injected_duration_ms,
+                            rep.injected_samples,
+                            rep.sample_rate,
+                            rms,
+                            speech,
+                            transcript,
+                            sanitize_field(&rep.detail)
+                        );
+                    }
+                    OutputMode::Human => {
+                        println!(
+                            "Voice speak [{}] source={} injected={}ms ({} samples @ {}Hz)",
+                            rep.route_used,
+                            rep.source,
+                            rep.injected_duration_ms,
+                            rep.injected_samples,
+                            rep.sample_rate
+                        );
+                        println!("  detail: {}", rep.detail);
+                        if let Some(rr) = &rep.reply_report {
+                            println!(
+                                "  reply:  {}ms rms={:.1}dBFS peak={:.1}dBFS speech={} ({}ms)",
+                                rr.duration_ms,
+                                rr.rms_dbfs,
+                                rr.peak_dbfs,
+                                rr.has_speech,
+                                rr.speech_duration_ms
+                            );
+                            if let (Some(hz), Some(db)) = (rr.target_tone_hz, rr.target_tone_db) {
+                                println!("  tone:   {hz:.1}Hz = {db:.1}dBFS");
+                            }
+                        }
+                        if let Some(wp) = &rep.reply_wav_path {
+                            println!("  wav:    {}", wp.display());
+                        }
+                        if let Some(tr) = &rep.transcript {
+                            println!("  stt:    [{}] {:?}", tr.provider, tr.text);
+                        } else if let Some(err) = &rep.transcript_error {
+                            println!("  stt:    unavailable ({err})");
+                        }
+                    }
+                }
+            }
+            VoiceAction::Capture {
+                usage,
+                duration_ms,
+                package,
+                verify_tone_hz,
+                transcribe,
+                save_wav,
+            } => {
+                let parsed_usage = AudioUsage::from_str(&usage)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let req = AudioCaptureRequest {
+                    usage: parsed_usage,
+                    duration_ms,
+                    sample_rate: 16_000,
+                    package,
+                    verify_tone_hz,
+                    transcribe,
+                    stt_provider: None,
+                    save_wav,
+                };
+                let cap = sess.audio_capture(None, req).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&cap)?),
+                    OutputMode::Ai => {
+                        let tone_db = cap
+                            .report
+                            .target_tone_db
+                            .map(|d| format!("{d:.1}"))
+                            .unwrap_or_else(|| "-".to_string());
+                        let transcript = cap
+                            .transcript
+                            .as_ref()
+                            .map(|t| sanitize_field(&t.text))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "@papz-mobile cmd=voice-capture usage={} dur_ms={} sr={} rms_dbfs={:.1} peak_dbfs={:.1} clip={:.4} speech={} speech_ms={} tone_db={} wav={} transcript={}",
+                            cap.usage,
+                            cap.report.duration_ms,
+                            cap.report.sample_rate,
+                            cap.report.rms_dbfs,
+                            cap.report.peak_dbfs,
+                            cap.report.clipping_ratio,
+                            cap.report.has_speech,
+                            cap.report.speech_duration_ms,
+                            tone_db,
+                            cap.wav_path
+                                .as_ref()
+                                .map(|p| sanitize_field(&p.display().to_string()))
+                                .unwrap_or_else(|| "-".to_string()),
+                            transcript
+                        );
+                    }
+                    OutputMode::Human => {
+                        println!(
+                            "Captured {}ms ({}Hz, usage={}, uid={:?}): rms={:.1}dBFS peak={:.1}dBFS clip={:.3}% speech={} ({}ms)",
+                            cap.report.duration_ms,
+                            cap.report.sample_rate,
+                            cap.usage,
+                            cap.uid,
+                            cap.report.rms_dbfs,
+                            cap.report.peak_dbfs,
+                            cap.report.clipping_ratio * 100.0,
+                            cap.report.has_speech,
+                            cap.report.speech_duration_ms
+                        );
+                        if let (Some(hz), Some(db)) =
+                            (cap.report.target_tone_hz, cap.report.target_tone_db)
+                        {
+                            println!("  tone:   {hz:.1}Hz = {db:.1}dBFS");
+                        }
+                        if let Some(wp) = &cap.wav_path {
+                            println!("  wav:    {}", wp.display());
+                        }
+                        if let Some(tr) = &cap.transcript {
+                            println!("  stt:    [{}] {:?}", tr.provider, tr.text);
+                        } else if let Some(err) = &cap.transcript_error {
+                            println!("  stt:    unavailable ({err})");
+                        }
+                    }
+                }
+            }
+        },
+        Commands::Camera { action } => match action {
+            CameraAction::Inject { image_path } => {
+                let rep = sess.camera_inject(None, &image_path).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&rep)?),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=camera-inject injected={} route={} mime={} bytes={} detail={} hint={}",
+                        rep.injected,
+                        sanitize_field(&rep.route),
+                        sanitize_field(&rep.mime_type),
+                        rep.bytes,
+                        sanitize_field(&rep.detail),
+                        sanitize_field(rep.hint.as_deref().unwrap_or("-"))
+                    ),
+                    OutputMode::Human => {
+                        println!(
+                            "Camera inject [{}] injected={} ({}, {} bytes): {}",
+                            rep.route, rep.injected, rep.mime_type, rep.bytes, rep.detail
+                        );
+                        if let Some(hint) = &rep.hint {
+                            println!("  hint: {hint}");
+                        }
+                    }
+                }
+            }
+        },
+        Commands::Simulate { action } => {
+            let sim_action = match action {
+                SimulateAction::Fingerprint { id, remove } => {
+                    DeviceSimulateAction::Fingerprint {
+                        finger_id: id,
+                        remove,
+                    }
+                }
+                SimulateAction::Sensor { name, x, y, z } => {
+                    let sensor =
+                        EmulatorSensor::from_str(&name).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    DeviceSimulateAction::Sensor {
+                        sensor,
+                        values: [x, y, z],
+                    }
+                }
+                SimulateAction::Shake => DeviceSimulateAction::Shake,
+                SimulateAction::Posture { deg } => {
+                    DeviceSimulateAction::Posture { hinge_angle_deg: deg }
+                }
+                SimulateAction::Battery { pct, charging } => DeviceSimulateAction::Battery {
+                    level_pct: pct,
+                    charging,
+                },
+            };
+            let rep = sess.device_simulate(None, sim_action).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&rep)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=simulate serial={} backend={} action={} detail={}",
+                    sanitize_field(&rep.serial),
+                    sanitize_field(&rep.backend),
+                    sanitize_field(&rep.action),
+                    sanitize_field(&rep.detail)
+                ),
+                OutputMode::Human => println!(
+                    "Simulated {} on {} [{}]: {}",
+                    rep.action, rep.serial, rep.backend, rep.detail
+                ),
+            }
         }
+        Commands::A11y { action } => match action {
+            A11yAction::Talkback {
+                duration_ms,
+                capture_audio,
+                transcribe,
+            } => {
+                let rep = sess
+                    .a11y_talkback_sweep(None, duration_ms, capture_audio, transcribe)
+                    .await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&rep)?),
+                    OutputMode::Ai => {
+                        let rms = rep
+                            .audio_report
+                            .as_ref()
+                            .map(|r| format!("{:.1}", r.rms_dbfs))
+                            .unwrap_or_else(|| "-".to_string());
+                        let speech = rep
+                            .audio_report
+                            .as_ref()
+                            .map(|r| r.has_speech.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        let transcript = rep
+                            .transcript
+                            .as_ref()
+                            .map(|t| sanitize_field(&t.text))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "@papz-mobile cmd=a11y-talkback dur_ms={} announcements={} audio_rms={} audio_speech={} transcript={}",
+                            rep.duration_ms,
+                            rep.announcements.len(),
+                            rms,
+                            speech,
+                            transcript
+                        );
+                        println!(
+                            "#announcements[{}/{}]\tseq\tts_ms\tpackage\ttext",
+                            rep.announcements.len(),
+                            rep.announcements.len()
+                        );
+                        for ev in &rep.announcements {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                ev.seq,
+                                ev.timestamp_ms,
+                                sanitize_field(&ev.package),
+                                sanitize_field(&ev.text)
+                            );
+                        }
+                    }
+                    OutputMode::Human => {
+                        println!(
+                            "TalkBack sweep ({}ms): {} announcement(s)",
+                            rep.duration_ms,
+                            rep.announcements.len()
+                        );
+                        for ev in &rep.announcements {
+                            println!("  [#{} {}] {}", ev.seq, ev.package, ev.text);
+                        }
+                        if let Some(ar) = &rep.audio_report {
+                            println!(
+                                "  audio:  {}ms rms={:.1}dBFS speech={} ({}ms)",
+                                ar.duration_ms, ar.rms_dbfs, ar.has_speech, ar.speech_duration_ms
+                            );
+                        }
+                        if let Some(tr) = &rep.transcript {
+                            println!("  stt:    [{}] {:?}", tr.provider, tr.text);
+                        } else if let Some(err) = &rep.transcript_error {
+                            println!("  stt:    unavailable ({err})");
+                        }
+                    }
+                }
+            }
+        },
         Commands::Locale { package, tag } => {
             sess.set_app_locale(None, &package, &tag).await?;
             print_simple(
@@ -3587,4 +4193,190 @@ fn sanitize_field(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_cli_on_large_stack(args: &'static [&'static str]) -> Commands {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || Cli::try_parse_from(args).expect("parse cli").command)
+            .expect("spawn test parser thread")
+            .join()
+            .expect("join test parser thread")
+    }
+
+    #[test]
+    fn cli_parses_sprint_c_voice_camera_simulate_gpx_and_talkback_commands() {
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "voice", "providers", "--ai"]),
+            Commands::Voice {
+                action: VoiceAction::Providers
+            }
+        ));
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "voice",
+            "speak",
+            "--text",
+            "Hey app",
+            "--provider",
+            "espeak-ng",
+            "--route",
+            "android-policy",
+            "--pad-ms",
+            "150",
+            "--snr-db",
+            "-3.5",
+            "--listen-reply",
+            "--reply-ms",
+            "4000",
+            "--verify-tone-hz",
+            "440",
+            "--transcribe",
+            "--save-wav",
+            "reply.wav",
+        ]) {
+            Commands::Voice {
+                action: VoiceAction::Speak(args),
+            } => {
+                assert_eq!(args.text.as_deref(), Some("Hey app"));
+                assert_eq!(args.snr_db, Some(-3.5));
+                assert!(args.listen_reply);
+                assert_eq!(args.reply_ms, 4000);
+                assert!(args.transcribe);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&[
+                "papz-mobile",
+                "voice",
+                "capture",
+                "--usage",
+                "a11y",
+                "--duration-ms",
+                "2500",
+                "--transcribe",
+            ]),
+            Commands::Voice {
+                action: VoiceAction::Capture {
+                    duration_ms: 2500,
+                    transcribe: true,
+                    ..
+                }
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "camera", "inject", "qr.png"]),
+            Commands::Camera {
+                action: CameraAction::Inject { .. }
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&[
+                "papz-mobile",
+                "simulate",
+                "sensor",
+                "acceleration",
+                "-9.81",
+                "0.5",
+                "-1.2",
+            ]),
+            Commands::Simulate {
+                action: SimulateAction::Sensor { .. }
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "simulate", "fingerprint", "1", "--remove"]),
+            Commands::Simulate {
+                action: SimulateAction::Fingerprint {
+                    id: 1,
+                    remove: true
+                }
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "simulate", "shake"]),
+            Commands::Simulate {
+                action: SimulateAction::Shake
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "simulate", "posture", "90"]),
+            Commands::Simulate {
+                action: SimulateAction::Posture { .. }
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "simulate", "battery", "15", "--charging"]),
+            Commands::Simulate {
+                action: SimulateAction::Battery {
+                    pct: 15,
+                    charging: true
+                }
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&[
+                "papz-mobile",
+                "location",
+                "play-gpx",
+                "route.gpx",
+                "--speed-mps",
+                "12.0",
+                "--step-ms",
+                "250",
+                "--max-points",
+                "25",
+            ]),
+            Commands::Location {
+                action: Some(LocationAction::PlayGpx {
+                    step_ms: 250,
+                    max_points: 25,
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "location", "-33.8688", "151.2093"]),
+            Commands::Location {
+                action: None,
+                lat: Some(_),
+                lon: Some(_)
+            }
+        ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&[
+                "papz-mobile",
+                "a11y",
+                "talkback",
+                "--duration-ms",
+                "3000",
+                "--capture-audio",
+                "--transcribe",
+            ]),
+            Commands::A11y {
+                action: A11yAction::Talkback {
+                    duration_ms: 3000,
+                    capture_audio: true,
+                    transcribe: true
+                }
+            }
+        ));
+    }
 }

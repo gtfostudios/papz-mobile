@@ -1,0 +1,12 @@
+[package]
+name = "papz-mobile-emu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Clean-room Android Emulator pid_*.ini discovery, minimal protobuf/gRPC framing, and Emulator Console TCP controller"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

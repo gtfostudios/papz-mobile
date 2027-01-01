@@ -63,11 +63,11 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class Main {
     private static final String SOCKET_NAME = "papz_mobile_helper";
     private static final String DEX_PATH = "/data/local/tmp/papz-helper.dex";
-    private static final String VERSION = "0.3.0";
+    private static final String VERSION = "0.4.0";
     private static final String PROTOCOL_BANNER = "PONG papz-helper v" + VERSION;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
     private static final int WORKER_THREADS = 4;
-    private static final int EVENT_RING_CAPACITY = 32;
+    private static final int EVENT_RING_CAPACITY = 64;
     private static final int MAX_XML_DEPTH = 64;
 
     private static final Object INPUT_LOCK = new Object();
@@ -115,6 +115,7 @@ public final class Main {
                 Looper.prepareMainLooper();
             }
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                AudioBridge.shutdown();
                 VideoStreamer.shutdown();
                 VirtualDisplayManager.releaseAll();
             }, "papz-cleanup-hook"));
@@ -178,6 +179,7 @@ public final class Main {
 
     private static void shutdownResources() {
         running = false;
+        AudioBridge.shutdown();
         VideoStreamer.shutdown();
         VirtualDisplayManager.releaseAll();
         if (serverSocket != null) {
@@ -300,11 +302,13 @@ public final class Main {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private static void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
         int type = event.getEventType();
         if (type != AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
-            && type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            && type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            && type != AccessibilityEvent.TYPE_ANNOUNCEMENT) {
             return;
         }
         String pkg = event.getPackageName() != null ? event.getPackageName().toString() : "";
@@ -312,6 +316,8 @@ public final class Main {
         String eventType;
         if (type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
             eventType = (event.getParcelableData() instanceof Notification) ? "notification" : "toast";
+        } else if (type == AccessibilityEvent.TYPE_ANNOUNCEMENT) {
+            eventType = "announcement";
         } else {
             eventType = "window_state_changed";
         }
@@ -371,7 +377,7 @@ public final class Main {
         String line = readLine(rawIn);
         if (line == null || line.trim().isEmpty()) return;
         // Preserve empty middle tokens (e.g. "TYPE  1" for clear-only) while trimming outer whitespace.
-        String[] parts = line.trim().split(" ", 8);
+        String[] parts = line.trim().split(" ", 16);
         String cmd = parts[0].toUpperCase();
 
         try {
@@ -388,9 +394,34 @@ public final class Main {
                         + ",\"events\":" + eventListenerRegistered
                         + ",\"vdisplays\":" + VirtualDisplayManager.activeCount()
                         + ",\"video_streaming\":" + VideoStreamer.isRunning()
+                        + ",\"audio_active\":\"" + escapeJson(AudioBridge.activeMode()) + "\""
                         + ",\"dex_hash\":\"" + escapeJson(dexHash) + "\""
                         + ",\"uiauto_err\":\"" + escapeJson(uiAutomationErr) + "\"}";
                     writeResponse(out, true, json.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "AUDIO_CAPTURE_START": {
+                    AudioBridge.startCapture(shellContext, parts);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "AUDIO_INJECT_START": {
+                    AudioBridge.startInject(shellContext, parts);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "AUDIO_DUPLEX_START": {
+                    AudioBridge.startDuplex(shellContext, parts);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "AUDIO_STOP": {
+                    AudioBridge.stop();
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "AUDIO_STATUS": {
+                    writeResponse(out, true, AudioBridge.statusLine().getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "DISPLAY_CREATE": {

@@ -15,16 +15,19 @@ use crate::wire::{AdbError, MAX_BINARY_PAYLOAD_BYTES, MAX_TEXT_PAYLOAD_BYTES};
 use base64::Engine;
 use papz_mobile_core::{MobileKey, VideoStreamConfig, VirtualDisplaySpec};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const HELPER_SOCKET_NAME: &str = "papz_mobile_helper";
 pub const VIDEO_SOCKET_NAME: &str = "papz_mobile_video";
+pub const AUDIO_SOCKET_NAME: &str = "papz_mobile_audio";
 pub const HELPER_REMOTE_PATH: &str = "/data/local/tmp/papz-helper.dex";
-pub const HELPER_EXPECTED_VERSION: &str = "0.3.0";
+pub const HELPER_EXPECTED_VERSION: &str = "0.4.0";
 pub const HELPER_VERSION: &str = HELPER_EXPECTED_VERSION;
-pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.3.0";
+pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.4.0";
 
 const HELPER_DEX_BYTES: &[u8] = include_bytes!("../assets/papz-helper.dex");
 
@@ -69,6 +72,124 @@ pub struct HelperStatus {
     pub vdisplays: usize,
     #[serde(default)]
     pub video_streaming: bool,
+    #[serde(default)]
+    pub audio_active: String,
+}
+
+/// Android `AudioPolicy` playback capture usage selector (`MIX_ROLE_PLAYERS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioUsage {
+    Media,
+    Accessibility,
+    Voice,
+    #[default]
+    All,
+}
+
+impl AudioUsage {
+    /// Returns the exact `usage=<val>` argument accepted by `papz-helper.dex` `AudioBridge`.
+    #[must_use]
+    pub const fn as_helper_arg(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Accessibility => "a11y",
+            Self::Voice => "voice",
+            Self::All => "all",
+        }
+    }
+}
+
+impl fmt::Display for AudioUsage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_helper_arg())
+    }
+}
+
+impl FromStr for AudioUsage {
+    type Err = AdbError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "media" => Ok(Self::Media),
+            "a11y" | "accessibility" | "talkback" => Ok(Self::Accessibility),
+            "voice" | "voice_comm" | "voice_communication" => Ok(Self::Voice),
+            "all" => Ok(Self::All),
+            other => Err(AdbError::ProtocolFail(format!(
+                "invalid audio usage {other:?}; expected media, a11y, voice, or all"
+            ))),
+        }
+    }
+}
+
+/// Android `AudioPolicy` microphone injection capture preset selector (`MIX_ROLE_INJECTOR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCapturePreset {
+    Mic,
+    VoiceRecognition,
+    VoiceCommunication,
+    #[default]
+    All,
+}
+
+impl AudioCapturePreset {
+    /// Returns the exact `preset=<val>` argument accepted by `papz-helper.dex` `AudioBridge`.
+    #[must_use]
+    pub const fn as_helper_arg(self) -> &'static str {
+        match self {
+            Self::Mic => "mic",
+            Self::VoiceRecognition => "voice_rec",
+            Self::VoiceCommunication => "voice_comm",
+            Self::All => "all",
+        }
+    }
+}
+
+impl fmt::Display for AudioCapturePreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_helper_arg())
+    }
+}
+
+impl FromStr for AudioCapturePreset {
+    type Err = AdbError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mic" => Ok(Self::Mic),
+            "voice_rec" | "voice_recognition" => Ok(Self::VoiceRecognition),
+            "voice_comm" | "voice_communication" => Ok(Self::VoiceCommunication),
+            "all" => Ok(Self::All),
+            other => Err(AdbError::ProtocolFail(format!(
+                "invalid audio capture preset {other:?}; expected mic, voice_rec, voice_comm, or all"
+            ))),
+        }
+    }
+}
+
+/// Configuration for `papz-helper.dex` v0.4.0 `AudioPolicy` capture, injection, or duplex sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPolicyConfig {
+    pub usage: AudioUsage,
+    pub preset: AudioCapturePreset,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub uid: Option<u32>,
+    pub max_secs: u32,
+}
+
+impl Default for AudioPolicyConfig {
+    fn default() -> Self {
+        Self {
+            usage: AudioUsage::All,
+            preset: AudioCapturePreset::All,
+            sample_rate: 16_000,
+            channels: 1,
+            uid: None,
+            max_secs: 30,
+        }
+    }
 }
 
 /// Active helper-managed focus-isolated virtual display reported by `DISPLAY_LIST`.
@@ -308,6 +429,61 @@ impl HelperClient {
 
     pub async fn connect_video_stream(&self) -> Result<TcpStream, AdbError> {
         self.device.connect_video_stream().await
+    }
+
+    pub async fn start_audio_capture(
+        &self,
+        usage: AudioUsage,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        self.device
+            .start_audio_capture(usage, sample_rate, channels, uid, max_secs)
+            .await
+    }
+
+    pub async fn start_audio_inject(
+        &self,
+        preset: AudioCapturePreset,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        self.device
+            .start_audio_inject(preset, sample_rate, channels, uid, max_secs)
+            .await
+    }
+
+    pub async fn start_audio_duplex(
+        &self,
+        usage: AudioUsage,
+        preset: AudioCapturePreset,
+        sample_rate: u32,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        self.device
+            .start_audio_duplex(usage, preset, sample_rate, uid, max_secs)
+            .await
+    }
+
+    pub async fn stop_audio(&self) -> Result<(), AdbError> {
+        self.device.stop_audio().await
+    }
+
+    pub async fn audio_status(&self) -> Result<String, AdbError> {
+        self.device.audio_status().await
+    }
+
+    pub async fn connect_audio_stream(&self) -> Result<TcpStream, AdbError> {
+        self.device.connect_audio_stream().await
+    }
+
+    pub async fn resolve_package_uid(&self, package: &str) -> Result<Option<u32>, AdbError> {
+        self.device.resolve_package_uid(package).await
     }
 }
 
@@ -960,13 +1136,93 @@ impl AndroidDevice {
     /// Opens a persistent raw ADB smart-socket stream to `localabstract:papz_mobile_video`
     /// emitting `PMV1` framed H.264 Annex-B packets.
     pub async fn helper_connect_video_stream(&self) -> Result<TcpStream, AdbError> {
+        self.helper_connect_abstract_stream(VIDEO_SOCKET_NAME).await
+    }
+
+    pub async fn helper_audio_capture_start(
+        &self,
+        usage: AudioUsage,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        let sr = sample_rate.clamp(8_000, 48_000);
+        let ch = channels.clamp(1, 2);
+        let uid_val = uid.unwrap_or(0);
+        let ttl = max_secs.clamp(1, 60);
+        let req = format!(
+            "AUDIO_CAPTURE_START usage={} sample_rate={sr} channels={ch} uid={uid_val} max_secs={ttl}\n",
+            usage.as_helper_arg()
+        );
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_audio_inject_start(
+        &self,
+        preset: AudioCapturePreset,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        let sr = sample_rate.clamp(8_000, 48_000);
+        let ch = channels.clamp(1, 2);
+        let uid_val = uid.unwrap_or(0);
+        let ttl = max_secs.clamp(1, 60);
+        let req = format!(
+            "AUDIO_INJECT_START preset={} sample_rate={sr} channels={ch} uid={uid_val} max_secs={ttl}\n",
+            preset.as_helper_arg()
+        );
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_audio_duplex_start(
+        &self,
+        usage: AudioUsage,
+        preset: AudioCapturePreset,
+        sample_rate: u32,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        let sr = sample_rate.clamp(8_000, 48_000);
+        let uid_val = uid.unwrap_or(0);
+        let ttl = max_secs.clamp(1, 60);
+        let req = format!(
+            "AUDIO_DUPLEX_START usage={} preset={} sample_rate={sr} uid={uid_val} max_secs={ttl}\n",
+            usage.as_helper_arg(),
+            preset.as_helper_arg()
+        );
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_audio_stop(&self) -> Result<(), AdbError> {
+        self.helper_simple_cmd("AUDIO_STOP\n").await?;
+        Ok(())
+    }
+
+    pub async fn helper_audio_status(&self) -> Result<String, AdbError> {
+        let body = self.helper_simple_cmd("AUDIO_STATUS\n").await?;
+        Ok(String::from_utf8_lossy(&body).trim().to_string())
+    }
+
+    /// Opens a persistent raw ADB smart-socket stream to `localabstract:papz_mobile_audio`
+    /// speaking the 16-byte `PMA1` header + raw signed 16-bit LE PCM wire protocol.
+    pub async fn helper_connect_audio_stream(&self) -> Result<TcpStream, AdbError> {
+        self.helper_connect_abstract_stream(AUDIO_SOCKET_NAME).await
+    }
+
+    async fn helper_connect_abstract_stream(&self, socket_name: &str) -> Result<TcpStream, AdbError> {
         let mut stream = self.wire().connect_stream().await?;
         let timeout_dur = self.wire().command_timeout;
         let serial = self.serial();
         tokio::time::timeout(timeout_dur, async {
             send_adb_frame(&mut stream, &format!("host:transport:{serial}")).await?;
             read_adb_status(&mut stream).await?;
-            send_adb_frame(&mut stream, &format!("localabstract:{VIDEO_SOCKET_NAME}")).await?;
+            send_adb_frame(&mut stream, &format!("localabstract:{socket_name}")).await?;
             read_adb_status(&mut stream).await?;
             Ok::<(), AdbError>(())
         })
@@ -1034,15 +1290,59 @@ mod tests {
     }
 
     #[test]
-    fn helper_version_is_0_3_0() {
-        assert_eq!(HELPER_VERSION, "0.3.0");
-        assert_eq!(HELPER_EXPECTED_VERSION, "0.3.0");
-        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.3.0");
+    fn helper_version_is_0_4_0() {
+        assert_eq!(HELPER_VERSION, "0.4.0");
+        assert_eq!(HELPER_EXPECTED_VERSION, "0.4.0");
+        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.4.0");
         assert_eq!(VIDEO_SOCKET_NAME, "papz_mobile_video");
+        assert_eq!(AUDIO_SOCKET_NAME, "papz_mobile_audio");
     }
 
     #[test]
-    fn helper_status_deserializes_v01_v02_and_v03_payloads() {
+    fn audio_usage_and_preset_formatting_and_parsing() {
+        assert_eq!(AudioUsage::Media.as_helper_arg(), "media");
+        assert_eq!(AudioUsage::Accessibility.as_helper_arg(), "a11y");
+        assert_eq!(AudioUsage::Voice.as_helper_arg(), "voice");
+        assert_eq!(AudioUsage::All.as_helper_arg(), "all");
+        assert_eq!(AudioUsage::Accessibility.to_string(), "a11y");
+        assert_eq!("media".parse::<AudioUsage>().unwrap(), AudioUsage::Media);
+        assert_eq!(
+            "accessibility".parse::<AudioUsage>().unwrap(),
+            AudioUsage::Accessibility
+        );
+        assert_eq!("a11y".parse::<AudioUsage>().unwrap(), AudioUsage::Accessibility);
+        assert_eq!("voice".parse::<AudioUsage>().unwrap(), AudioUsage::Voice);
+        assert_eq!("all".parse::<AudioUsage>().unwrap(), AudioUsage::All);
+        assert!("bogus".parse::<AudioUsage>().is_err());
+
+        assert_eq!(AudioCapturePreset::Mic.as_helper_arg(), "mic");
+        assert_eq!(AudioCapturePreset::VoiceRecognition.as_helper_arg(), "voice_rec");
+        assert_eq!(AudioCapturePreset::VoiceCommunication.as_helper_arg(), "voice_comm");
+        assert_eq!(AudioCapturePreset::All.as_helper_arg(), "all");
+        assert_eq!(AudioCapturePreset::VoiceRecognition.to_string(), "voice_rec");
+        assert_eq!("mic".parse::<AudioCapturePreset>().unwrap(), AudioCapturePreset::Mic);
+        assert_eq!(
+            "voice_rec".parse::<AudioCapturePreset>().unwrap(),
+            AudioCapturePreset::VoiceRecognition
+        );
+        assert_eq!(
+            "voice_communication".parse::<AudioCapturePreset>().unwrap(),
+            AudioCapturePreset::VoiceCommunication
+        );
+        assert_eq!("all".parse::<AudioCapturePreset>().unwrap(), AudioCapturePreset::All);
+        assert!("nope".parse::<AudioCapturePreset>().is_err());
+
+        let cfg = AudioPolicyConfig::default();
+        assert_eq!(cfg.usage, AudioUsage::All);
+        assert_eq!(cfg.preset, AudioCapturePreset::All);
+        assert_eq!(cfg.sample_rate, 16_000);
+        assert_eq!(cfg.channels, 1);
+        assert_eq!(cfg.uid, None);
+        assert_eq!(cfg.max_secs, 30);
+    }
+
+    #[test]
+    fn helper_status_deserializes_v01_v03_and_v04_payloads() {
         let v01 = r#"{"ok":true,"version":"0.1.7","api":34,"input":true,"uiauto":true,"uiauto_err":""}"#;
         let st1: HelperStatus = serde_json::from_str(v01).expect("parse v0.1");
         assert_eq!(st1.version, "0.1.7");
@@ -1050,15 +1350,17 @@ mod tests {
         assert!(st1.dex_hash.is_empty());
         assert_eq!(st1.vdisplays, 0);
         assert!(!st1.video_streaming);
+        assert!(st1.audio_active.is_empty());
 
-        let v03 = r#"{"ok":true,"banner":"PONG papz-helper v0.3.0","version":"0.3.0","api":37,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"dex_hash":"0123456789abcdef","uiauto_err":""}"#;
-        let st3: HelperStatus = serde_json::from_str(v03).expect("parse v0.3");
-        assert_eq!(st3.version, HELPER_EXPECTED_VERSION);
-        assert_eq!(st3.banner, HELPER_PROTOCOL_BANNER);
-        assert!(st3.shell_ctx && st3.clipboard && st3.events);
-        assert_eq!(st3.vdisplays, 2);
-        assert!(st3.video_streaming);
-        assert_eq!(st3.dex_hash, "0123456789abcdef");
+        let v04 = r#"{"ok":true,"banner":"PONG papz-helper v0.4.0","version":"0.4.0","api":37,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","dex_hash":"0123456789abcdef","uiauto_err":""}"#;
+        let st4: HelperStatus = serde_json::from_str(v04).expect("parse v0.4");
+        assert_eq!(st4.version, HELPER_EXPECTED_VERSION);
+        assert_eq!(st4.banner, HELPER_PROTOCOL_BANNER);
+        assert!(st4.shell_ctx && st4.clipboard && st4.events);
+        assert_eq!(st4.vdisplays, 2);
+        assert!(st4.video_streaming);
+        assert_eq!(st4.audio_active, "duplex");
+        assert_eq!(st4.dex_hash, "0123456789abcdef");
     }
 
     #[test]
@@ -1133,13 +1435,14 @@ mod tests {
     fn parse_helper_events_decodes_seq_and_json_array() {
         let json = r#"[
             {"seq":4,"timestamp_ms":1710000001000,"event_type":"toast","package":"com.example.app","text":"Saved ✓"},
-            {"seq":5,"timestamp_ms":1710000002500,"event_type":"window_state_changed","package":"com.google.android.permissioncontroller","text":"GrantPermissionsActivity"}
+            {"seq":5,"timestamp_ms":1710000002500,"event_type":"window_state_changed","package":"com.google.android.permissioncontroller","text":"GrantPermissionsActivity"},
+            {"seq":6,"timestamp_ms":1710000003000,"event_type":"announcement","package":"com.example.app","text":"Item added to cart"}
         ]"#;
         let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
         let (latest, events) =
-            parse_helper_events_response(&format!("OK 5 {b64}")).expect("decode events");
-        assert_eq!(latest, 5);
-        assert_eq!(events.len(), 2);
+            parse_helper_events_response(&format!("OK 6 {b64}")).expect("decode events");
+        assert_eq!(latest, 6);
+        assert_eq!(events.len(), 3);
         assert_eq!(events[0].seq, 4);
         assert_eq!(events[0].event_type, "toast");
         assert_eq!(events[0].text, "Saved ✓");
@@ -1149,6 +1452,9 @@ mod tests {
             events[1].package,
             "com.google.android.permissioncontroller"
         );
+        assert_eq!(events[2].seq, 6);
+        assert_eq!(events[2].event_type, "announcement");
+        assert_eq!(events[2].text, "Item added to cart");
 
         let empty_b64 = base64::engine::general_purpose::STANDARD.encode(b"[]");
         let (latest_empty, empty_events) =
@@ -1226,6 +1532,70 @@ mod tests {
         assert_eq!(buf[5], 0x01);
         assert_eq!(u16::from_be_bytes([buf[20], buf[21]]), 720);
         assert_eq!(u16::from_be_bytes([buf[22], buf[23]]), 1280);
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn connect_audio_stream_opens_localabstract_audio_socket() {
+        use crate::client::AdbClient;
+        use crate::wire::AdbWire;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            // 1. Expect host:transport:test-serial
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await.expect("len1");
+            let len1 = usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+            let mut cmd1 = vec![0u8; len1];
+            sock.read_exact(&mut cmd1).await.expect("cmd1");
+            assert_eq!(std::str::from_utf8(&cmd1).unwrap(), "host:transport:test-serial");
+            sock.write_all(b"OKAY").await.unwrap();
+
+            // 2. Expect localabstract:papz_mobile_audio
+            sock.read_exact(&mut len_buf).await.expect("len2");
+            let len2 = usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+            let mut cmd2 = vec![0u8; len2];
+            sock.read_exact(&mut cmd2).await.expect("cmd2");
+            assert_eq!(
+                std::str::from_utf8(&cmd2).unwrap(),
+                "localabstract:papz_mobile_audio"
+            );
+            sock.write_all(b"OKAY").await.unwrap();
+
+            // 3. Emit exact 16-byte PMA1 header (16000 Hz, 1 ch, 16-bit, reserved=0) + 4 PCM bytes.
+            let mut hdr = Vec::with_capacity(20);
+            hdr.extend_from_slice(b"PMA1");
+            hdr.extend_from_slice(&16_000u32.to_be_bytes());
+            hdr.extend_from_slice(&1u16.to_be_bytes());
+            hdr.extend_from_slice(&16u16.to_be_bytes());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+            hdr.extend_from_slice(&1024i16.to_le_bytes());
+            hdr.extend_from_slice(&(-1024i16).to_le_bytes());
+            sock.write_all(&hdr).await.unwrap();
+        });
+
+        let client = AdbClient::with_wire(AdbWire::new(
+            "127.0.0.1",
+            port,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            false,
+        ));
+        let dev = client.device("test-serial");
+        let mut stream = dev.connect_audio_stream().await.expect("connect audio");
+        let mut buf = [0u8; 20];
+        stream.read_exact(&mut buf).await.expect("read PMA1");
+        assert_eq!(&buf[0..4], b"PMA1");
+        assert_eq!(u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]), 16_000);
+        assert_eq!(u16::from_be_bytes([buf[8], buf[9]]), 1);
+        assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), 16);
+        assert_eq!(u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]), 0);
+        assert_eq!(i16::from_le_bytes([buf[16], buf[17]]), 1024);
+        assert_eq!(i16::from_le_bytes([buf[18], buf[19]]), -1024);
         server.await.expect("server join");
     }
 }

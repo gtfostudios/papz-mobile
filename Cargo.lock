@@ -1047,6 +1047,7 @@ dependencies = [
  "clap",
  "papz-mobile-adb",
  "papz-mobile-core",
+ "papz-mobile-emu",
  "papz-mobile-flutter",
  "papz-mobile-media",
  "papz-mobile-proto",
@@ -1081,6 +1082,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "papz-mobile-emu"
+version = "0.1.8"
+dependencies = [
+ "serde",
+ "thiserror 2.0.28",
+ "tokio",
+]
+
+[[package]]
 name = "papz-mobile-flutter"
 version = "0.1.8"
 dependencies = [
@@ -1104,6 +1114,7 @@ dependencies = [
  "papz-mobile-adb",
  "papz-mobile-core",
  "papz-mobile-ui",
+ "roxmltree",
  "serde",
  "serde_json",
  "sqwsh",

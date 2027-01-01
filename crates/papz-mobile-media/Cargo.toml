@@ -13,6 +13,7 @@ futures-util.workspace = true
 papz-mobile-adb.workspace = true
 papz-mobile-core.workspace = true
 papz-mobile-ui.workspace = true
+roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqwsh.workspace = true

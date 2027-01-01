@@ -2,15 +2,19 @@
 //!
 //! Invariant: `stdout` is strictly reserved for MCP JSON-RPC frames; all diagnostics go to `stderr`.
 //! Supports modular `--caps` profiles (`core` = 20 tools by default, plus opt-in `device`,
-//! `flutter`, `webview`, `media`, `perf`, or `all` = 37 tools) and `--mode code` (2-tool batch profile).
+//! `flutter`, `webview`, `media`, `perf`, or `all` = 41 tools) and `--mode code` (2-tool batch profile).
 
-use crate::session::MobileSession;
+use crate::session::{
+    AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, MobileSession, VoiceSpeakRequest,
+};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
+use papz_mobile_adb::AudioUsage;
 use papz_mobile_core::{
     default_lease_store_path, parse_duration_secs, CidrSet, CropRegion, LeaseScope,
     SessionLeaseStore, SwipeDirection, VirtualDisplaySpec,
 };
+use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status, request_and_wait_lease,
     request_companion_lease, DiscoverOptions, LeaseRequestParams, PairedDeviceRecord,
@@ -19,7 +23,8 @@ use papz_mobile_proto::{
 use papz_mobile_ui::{CompactDelta, UiSelector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -769,6 +774,41 @@ fn device_tool_defs() -> Vec<Value> {
                 }
             }),
         ),
+        tool_def(
+            "mobile_device_simulate",
+            "Simulate emulator/device hardware events: fingerprint touch/remove, 3-axis sensors, shake gesture, foldable hinge posture, battery level/charging, or GPX/KML route playback.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["fingerprint", "sensor", "shake", "posture", "battery", "gpx_play"]
+                    },
+                    "finger_id": { "type": "integer", "default": 1, "description": "Biometric finger ID (action=fingerprint)" },
+                    "remove": { "type": "boolean", "default": false, "description": "Lift finger instead of touching (action=fingerprint)" },
+                    "sensor": { "type": "string", "description": "Sensor name: acceleration, gyroscope, magnetic-field, light, proximity, pressure, humidity, temperature, hinge-angle0" },
+                    "values": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "3-axis [x, y, z] sensor values (action=sensor)"
+                    },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "z": { "type": "number" },
+                    "hinge_angle_deg": { "type": "number", "minimum": 0, "maximum": 360, "description": "Foldable hinge angle in degrees (action=posture)" },
+                    "level_pct": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Battery percentage (action=battery)" },
+                    "charging": { "type": "boolean", "default": false, "description": "AC charging state (action=battery)" },
+                    "path": { "type": "string", "description": "GPX 1.1 or KML route file path (action=gpx_play)" },
+                    "speed_mps": { "type": "number", "default": 10.0, "description": "Interpolation speed in m/s (action=gpx_play)" },
+                    "step_ms": { "type": "integer", "default": 500, "description": "Fix interval in ms (action=gpx_play)" },
+                    "max_points": { "type": "integer", "default": 50, "minimum": 1, "maximum": 5000, "description": "Maximum GPS fixes to play (action=gpx_play)" }
+                }
+            }),
+        ),
     ]
 }
 
@@ -888,6 +928,63 @@ fn media_tool_defs() -> Vec<Value> {
                     "max_width": { "type": "integer", "default": 720, "minimum": 240, "maximum": 1920 },
                     "fps": { "type": "integer", "default": 30, "minimum": 5, "maximum": 60 },
                     "format": { "type": "string", "enum": ["mp4", "papztrace"], "default": "mp4" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_voice_speak",
+            "Inject synthesized speech (TTS), a local WAV file, or a calibration sine tone via the 4-tier audio route resolver (AppBridge -> AndroidPolicy -> EmuGrpc -> HostAudio) with optional full-duplex reply capture, Goertzel tone check, and STT transcription.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "text": { "type": "string", "description": "Text to synthesize via local TTS provider" },
+                    "wav_path": { "type": "string", "description": "Local RIFF/WAV file path to inject" },
+                    "tone_hz": { "type": "number", "description": "Deterministic sine wave frequency in Hz" },
+                    "duration_ms": { "type": "integer", "default": 1000, "description": "Sine tone duration in ms" },
+                    "provider": { "type": "string", "description": "Optional explicit TTS provider (espeak-ng, piper, papz-voice-sidecar, tone, etc.)" },
+                    "voice": { "type": "string", "description": "Optional TTS voice name/model" },
+                    "package": { "type": "string", "description": "Optional Android package name for UID-scoped AudioPolicy routing" },
+                    "pad_ms": { "type": "integer", "description": "Optional leading & trailing digital silence padding in ms" },
+                    "snr_db": { "type": "number", "description": "Optional white-noise SNR mixing in dB" },
+                    "route": {
+                        "type": "string",
+                        "enum": ["auto", "emu-grpc", "app-bridge", "android-policy", "host-audio"],
+                        "default": "auto"
+                    },
+                    "listen_reply": { "type": "boolean", "default": false, "description": "Use full-duplex AudioPolicy to capture device reply audio concurrently" },
+                    "reply_ms": { "type": "integer", "default": 3000, "description": "Duration in ms to keep capturing reply audio after injection" },
+                    "verify_tone_hz": { "type": "number", "description": "Optional target Hz for Goertzel spectral tone check on captured reply" },
+                    "transcribe": { "type": "boolean", "default": false, "description": "Run best-effort local STT CLI transcription on captured reply" },
+                    "save_wav": { "type": "string", "description": "Optional output path to save captured reply as RIFF/WAV" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_audio_capture",
+            "Capture Android playback audio (media, a11y/TalkBack, voice, or all) via papz-helper.dex AudioPolicy and return acoustic RMS/peak/VAD/tone verification + optional WAV export and best-effort STT transcript.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "usage": { "type": "string", "enum": ["media", "a11y", "voice", "all"], "default": "all" },
+                    "duration_ms": { "type": "integer", "default": 3000, "minimum": 100, "maximum": 60000 },
+                    "package": { "type": "string", "description": "Optional Android package name for UID-scoped capture" },
+                    "verify_tone_hz": { "type": "number", "description": "Optional target Hz for Goertzel tone verification" },
+                    "transcribe": { "type": "boolean", "default": false, "description": "Run best-effort local STT transcription" },
+                    "save_wav": { "type": "string", "description": "Optional output path to save captured audio as RIFF/WAV" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_camera_inject",
+            "Inject a local image frame into a running first-party Flutter app exposing ext.papz.camera.inject, or return an Android Emulator v4l2loopback setup hint.",
+            json!({
+                "type": "object",
+                "required": ["image_path"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "image_path": { "type": "string", "description": "Path to PNG, JPEG, or WebP frame to inject" }
                 }
             }),
         ),
@@ -1093,6 +1190,12 @@ async fn dispatch_tool(
         "mobile_files" => return Box::pin(dispatch_files(args, serial, session)).await,
         "mobile_virtual_display" => {
             return Box::pin(dispatch_virtual_display(args, serial, session)).await;
+        }
+        "mobile_device_simulate" => {
+            return Box::pin(dispatch_device_simulate(args, serial, session)).await;
+        }
+        "mobile_voice_speak" | "mobile_audio_capture" | "mobile_camera_inject" => {
+            return Box::pin(dispatch_voice_media(name, args, serial, session)).await;
         }
         "mobile_companion" | "mobile_paired_devices" => {
             return Box::pin(dispatch_companion(name, args, session)).await;
@@ -2372,6 +2475,233 @@ async fn dispatch_perf_tool(
     }
 }
 
+async fn dispatch_device_simulate(
+    args: &Value,
+    serial: Option<&str>,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let mut sess = session.lock().await;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'action'"))?
+        .trim()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "fingerprint" => {
+            let finger_id = args.get("finger_id").and_then(Value::as_i64).unwrap_or(1) as i32;
+            let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            let rep = sess
+                .device_simulate(serial, DeviceSimulateAction::Fingerprint { finger_id, remove })
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        "sensor" => {
+            let sensor_name = args
+                .get("sensor")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("action=sensor requires 'sensor' name"))?;
+            let sensor = EmulatorSensor::from_str(sensor_name).map_err(|e| anyhow!("{e}"))?;
+            let values = if let Some(arr) = args.get("values").and_then(Value::as_array) {
+                if arr.len() != 3 {
+                    bail!("action=sensor 'values' must have exactly 3 numbers [x, y, z]");
+                }
+                [
+                    arr[0].as_f64().ok_or_else(|| anyhow!("values[0] must be numeric"))? as f32,
+                    arr[1].as_f64().ok_or_else(|| anyhow!("values[1] must be numeric"))? as f32,
+                    arr[2].as_f64().ok_or_else(|| anyhow!("values[2] must be numeric"))? as f32,
+                ]
+            } else {
+                let x = args
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("action=sensor requires 'values' or 'x','y','z'"))?
+                    as f32;
+                let y = args
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("action=sensor requires 'values' or 'x','y','z'"))?
+                    as f32;
+                let z = args
+                    .get("z")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("action=sensor requires 'values' or 'x','y','z'"))?
+                    as f32;
+                [x, y, z]
+            };
+            let rep = sess
+                .device_simulate(serial, DeviceSimulateAction::Sensor { sensor, values })
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        "shake" => {
+            let rep = sess
+                .device_simulate(serial, DeviceSimulateAction::Shake)
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        "posture" => {
+            let deg = args
+                .get("hinge_angle_deg")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| anyhow!("action=posture requires numeric 'hinge_angle_deg'"))?
+                as f32;
+            let rep = sess
+                .device_simulate(serial, DeviceSimulateAction::Posture { hinge_angle_deg: deg })
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        "battery" => {
+            let pct = args
+                .get("level_pct")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("action=battery requires integer 'level_pct' (0..=100)"))?;
+            let level_pct = u8::try_from(pct)
+                .map_err(|_| anyhow!("level_pct must be in 0..=100 (got {pct})"))?;
+            let charging = args
+                .get("charging")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rep = sess
+                .device_simulate(
+                    serial,
+                    DeviceSimulateAction::Battery {
+                        level_pct,
+                        charging,
+                    },
+                )
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        "gpx_play" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("action=gpx_play requires 'path'"))?;
+            let speed_mps = args
+                .get("speed_mps")
+                .and_then(Value::as_f64)
+                .unwrap_or(10.0);
+            let step_ms = args.get("step_ms").and_then(Value::as_u64).unwrap_or(500);
+            let max_points = args
+                .get("max_points")
+                .and_then(Value::as_u64)
+                .unwrap_or(50) as usize;
+            let rep = sess
+                .location_play_gpx(serial, Path::new(path), speed_mps, step_ms, max_points)
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        other => Err(anyhow!(
+            "unknown mobile_device_simulate action '{other}' (expected fingerprint, sensor, shake, posture, battery, or gpx_play)"
+        )),
+    }
+}
+
+async fn dispatch_voice_media(
+    name: &str,
+    args: &Value,
+    serial: Option<&str>,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let mut sess = session.lock().await;
+    match name {
+        "mobile_voice_speak" => {
+            let route = match args.get("route").and_then(Value::as_str) {
+                Some(r) => AudioRouteKind::from_str(r)?,
+                None => AudioRouteKind::Auto,
+            };
+            let req = VoiceSpeakRequest {
+                text: args.get("text").and_then(Value::as_str).map(String::from),
+                wav_path: args
+                    .get("wav_path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
+                tone_hz: args.get("tone_hz").and_then(Value::as_f64),
+                duration_ms: args
+                    .get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                provider: args
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                voice: args.get("voice").and_then(Value::as_str).map(String::from),
+                package: args
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                pad_ms: args.get("pad_ms").and_then(Value::as_u64).map(|v| v as u32),
+                snr_db: args
+                    .get("snr_db")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                route,
+                listen_reply: args
+                    .get("listen_reply")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                reply_ms: args
+                    .get("reply_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3_000) as u32,
+                verify_tone_hz: args.get("verify_tone_hz").and_then(Value::as_f64),
+                transcribe: args
+                    .get("transcribe")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                stt_provider: None,
+                save_wav: args
+                    .get("save_wav")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
+            };
+            let rep = sess.voice_speak(serial, req).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        "mobile_audio_capture" => {
+            let usage = match args.get("usage").and_then(Value::as_str) {
+                Some(u) => AudioUsage::from_str(u).map_err(|e| anyhow!("{e}"))?,
+                None => AudioUsage::All,
+            };
+            let req = AudioCaptureRequest {
+                usage,
+                duration_ms: args
+                    .get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3_000) as u32,
+                sample_rate: 16_000,
+                package: args
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                verify_tone_hz: args.get("verify_tone_hz").and_then(Value::as_f64),
+                transcribe: args
+                    .get("transcribe")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                stt_provider: None,
+                save_wav: args
+                    .get("save_wav")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
+            };
+            let rep = sess.audio_capture(serial, req).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        "mobile_camera_inject" => {
+            let image_path = args
+                .get("image_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required argument 'image_path'"))?;
+            let rep = sess.camera_inject(serial, Path::new(image_path)).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&rep)?)])
+        }
+        other => Err(anyhow!("unknown voice/media MCP tool: {other}")),
+    }
+}
+
 fn text_block(text: impl Into<String>) -> Value {
     json!({ "type": "text", "text": text.into() })
 }
@@ -2426,7 +2756,7 @@ mod tests {
         );
         assert_eq!(core_tools.len(), 20);
 
-        // `all` profile includes every group (20 core + 4 device + 2 flutter + 1 webview + 4 media + 6 perf = 37).
+        // `all` profile includes every group (20 core + 5 device + 2 flutter + 1 webview + 7 media + 6 perf = 41).
         let all_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
             &sess,
@@ -2439,7 +2769,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(all_tools.len(), 37);
+        assert_eq!(all_tools.len(), 41);
         let all_names: Vec<&str> = all_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -2453,6 +2783,7 @@ mod tests {
             "mobile_files",
             "mobile_install",
             "mobile_virtual_display",
+            "mobile_device_simulate",
             "mobile_flutter_tree",
             "mobile_flutter_reload",
             "mobile_webview_forward",
@@ -2460,6 +2791,9 @@ mod tests {
             "mobile_record_video",
             "mobile_display",
             "mobile_replay_save",
+            "mobile_voice_speak",
+            "mobile_audio_capture",
+            "mobile_camera_inject",
             "mobile_perf_jank",
             "mobile_perf_startup",
             "mobile_perf_meminfo",
@@ -2514,21 +2848,33 @@ mod tests {
         assert!(
             combo.core && combo.device && combo.flutter && !combo.webview && !combo.media && !combo.perf
         );
-        assert_eq!(tool_defs_for_caps(combo).len(), 26);
+        assert_eq!(tool_defs_for_caps(combo).len(), 27);
 
         let device_only = McpCapabilities::parse("device").unwrap();
         let device_tools = tool_defs_for_caps(device_only);
-        assert_eq!(device_tools.len(), 4);
+        assert_eq!(device_tools.len(), 5);
         assert!(device_tools
             .iter()
             .any(|t| t["name"] == "mobile_virtual_display"));
+        assert!(device_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_device_simulate"));
 
         let media_only = McpCapabilities::parse("media").unwrap();
         let media_tools = tool_defs_for_caps(media_only);
-        assert_eq!(media_tools.len(), 4);
+        assert_eq!(media_tools.len(), 7);
         assert!(media_tools
             .iter()
             .any(|t| t["name"] == "mobile_replay_save"));
+        assert!(media_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_voice_speak"));
+        assert!(media_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_audio_capture"));
+        assert!(media_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_camera_inject"));
 
         let perf_combo = McpCapabilities::parse("core,perf").unwrap();
         assert!(perf_combo.core && perf_combo.perf && !perf_combo.device);
@@ -2540,7 +2886,7 @@ mod tests {
 
         let all = McpCapabilities::parse("all").unwrap();
         assert_eq!(all, McpCapabilities::all());
-        assert_eq!(tool_defs_for_caps(all).len(), 37);
+        assert_eq!(tool_defs_for_caps(all).len(), 41);
 
         assert!(McpCapabilities::parse("core,bogus").is_err());
     }

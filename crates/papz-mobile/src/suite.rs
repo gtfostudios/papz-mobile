@@ -7,10 +7,14 @@
 //! `deadline_ms` with 3s transport headroom, performance/visual/takeover assertions, and
 //! automatic crash-log attachment on failure.
 
-use crate::session::{resolve_confined_output_path, MobileSession};
+use crate::session::{
+    resolve_confined_output_path, AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction,
+    MobileSession, VoiceSpeakRequest,
+};
 use anyhow::{anyhow, bail, Context, Result};
-use papz_mobile_adb::AndroidDevice;
+use papz_mobile_adb::{AndroidDevice, AudioUsage};
 use papz_mobile_core::{CrashEntry, CropRegion, SwipeDirection, UiSnapshot, VideoStreamConfig};
+use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_media::{
     mux_h264_mp4, write_papztrace, GopRingBuffer, GopSnapshot, PapzTraceBundle, Pmv1Packet,
 };
@@ -18,6 +22,7 @@ use papz_mobile_ui::{find_by_selector, UiSelector};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex};
@@ -173,6 +178,61 @@ pub struct BatchStep {
     pub ms: Option<u64>,
     #[serde(default)]
     pub all: bool,
+    // Sprint C: voice_speak, audio_capture, gpx_play, simulate, camera_inject
+    #[serde(default)]
+    pub wav_path: Option<PathBuf>,
+    #[serde(default)]
+    pub tone_hz: Option<f64>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub pad_ms: Option<u32>,
+    #[serde(default)]
+    pub snr_db: Option<f32>,
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub listen_reply: bool,
+    #[serde(default)]
+    pub reply_ms: Option<u32>,
+    #[serde(default)]
+    pub verify_tone_hz: Option<f64>,
+    #[serde(default)]
+    pub transcribe: bool,
+    #[serde(default)]
+    pub save_wav: Option<PathBuf>,
+    #[serde(default)]
+    pub usage: Option<String>,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub gpx_path: Option<PathBuf>,
+    #[serde(default)]
+    pub speed_mps: Option<f64>,
+    #[serde(default)]
+    pub step_ms: Option<u64>,
+    #[serde(default)]
+    pub max_points: Option<usize>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub finger_id: Option<i32>,
+    #[serde(default)]
+    pub remove: bool,
+    #[serde(default)]
+    pub sensor: Option<String>,
+    #[serde(default)]
+    pub values: Option<[f32; 3]>,
+    #[serde(default)]
+    pub hinge_angle_deg: Option<f32>,
+    #[serde(default)]
+    pub level_pct: Option<u8>,
+    #[serde(default)]
+    pub charging: bool,
+    #[serde(default)]
+    pub image_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1447,6 +1507,153 @@ async fn execute_step_inner(
                 outcome.elapsed_ms, outcome.reason
             ))
         }
+        "voice_speak" | "voice-speak" => {
+            let route = match step.route.as_deref() {
+                Some(r) => AudioRouteKind::from_str(r)?,
+                None => AudioRouteKind::Auto,
+            };
+            let wav_path = step
+                .wav_path
+                .as_deref()
+                .map(|p| resolve_suite_relative_path(p, base_dir));
+            let save_wav = step
+                .save_wav
+                .as_deref()
+                .map(|p| resolve_suite_relative_path(p, base_dir));
+            let req = VoiceSpeakRequest {
+                text: step.text.clone(),
+                wav_path,
+                tone_hz: step.tone_hz,
+                duration_ms: step.duration_ms,
+                provider: step.provider.clone(),
+                voice: step.voice.clone(),
+                package: step.package.clone().or_else(|| suite_package.map(ToString::to_string)),
+                pad_ms: step.pad_ms,
+                snr_db: step.snr_db,
+                route,
+                listen_reply: step.listen_reply,
+                reply_ms: step.reply_ms.unwrap_or(3_000),
+                verify_tone_hz: step.verify_tone_hz,
+                transcribe: step.transcribe,
+                stt_provider: None,
+                save_wav,
+            };
+            let rep = sess.voice_speak(None, req).await?;
+            let reply_info = rep
+                .reply_report
+                .as_ref()
+                .map(|r| format!(" reply_rms={:.1}dBFS speech={}", r.rms_dbfs, r.has_speech))
+                .unwrap_or_default();
+            Ok(format!(
+                "voice_speak route={} source={} injected={}ms{}",
+                rep.route_used, rep.source, rep.injected_duration_ms, reply_info
+            ))
+        }
+        "audio_capture" | "audio-capture" => {
+            let usage = match step.usage.as_deref() {
+                Some(u) => AudioUsage::from_str(u).map_err(|e| anyhow!("{e}"))?,
+                None => AudioUsage::All,
+            };
+            let save_wav = step
+                .save_wav
+                .as_deref()
+                .map(|p| resolve_suite_relative_path(p, base_dir));
+            let req = AudioCaptureRequest {
+                usage,
+                duration_ms: step.duration_ms.unwrap_or(3_000),
+                sample_rate: 16_000,
+                package: step.package.clone().or_else(|| suite_package.map(ToString::to_string)),
+                verify_tone_hz: step.verify_tone_hz,
+                transcribe: step.transcribe,
+                stt_provider: None,
+                save_wav,
+            };
+            let cap = sess.audio_capture(None, req).await?;
+            Ok(format!(
+                "audio_capture usage={} dur={}ms rms={:.1}dBFS speech={}",
+                cap.usage, cap.report.duration_ms, cap.report.rms_dbfs, cap.report.has_speech
+            ))
+        }
+        "gpx_play" | "gpx-play" | "play_gpx" | "play-gpx" => {
+            let raw_path = step
+                .gpx_path
+                .as_deref()
+                .or(step.path.as_deref())
+                .ok_or_else(|| anyhow!("gpx_play step requires `gpx_path` or `path`"))?;
+            let resolved = resolve_suite_relative_path(raw_path, base_dir);
+            let speed_mps = step.speed_mps.unwrap_or(10.0);
+            let step_ms = step.step_ms.unwrap_or(500);
+            let max_points = step.max_points.unwrap_or(50);
+            let rep = sess
+                .location_play_gpx(None, &resolved, speed_mps, step_ms, max_points)
+                .await?;
+            Ok(format!(
+                "gpx_play backend={} played={}/{} fixes in {}ms",
+                rep.backend, rep.fixes_played, rep.fixes_interpolated, rep.elapsed_ms
+            ))
+        }
+        "simulate" | "device_simulate" | "device-simulate" => {
+            let kind = step
+                .kind
+                .as_deref()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "simulate step requires `kind` (fingerprint|sensor|shake|posture|battery)"
+                    )
+                })?
+                .trim()
+                .to_ascii_lowercase();
+            let sim_action = match kind.as_str() {
+                "fingerprint" => DeviceSimulateAction::Fingerprint {
+                    finger_id: step.finger_id.unwrap_or(1),
+                    remove: step.remove,
+                },
+                "sensor" => {
+                    let s_name = step
+                        .sensor
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("simulate sensor requires `sensor` name"))?;
+                    let sensor = EmulatorSensor::from_str(s_name).map_err(|e| anyhow!("{e}"))?;
+                    let values = step
+                        .values
+                        .ok_or_else(|| anyhow!("simulate sensor requires `values = [x, y, z]`"))?;
+                    DeviceSimulateAction::Sensor { sensor, values }
+                }
+                "shake" => DeviceSimulateAction::Shake,
+                "posture" => DeviceSimulateAction::Posture {
+                    hinge_angle_deg: step.hinge_angle_deg.ok_or_else(|| {
+                        anyhow!("simulate posture requires `hinge_angle_deg`")
+                    })?,
+                },
+                "battery" => DeviceSimulateAction::Battery {
+                    level_pct: step
+                        .level_pct
+                        .ok_or_else(|| anyhow!("simulate battery requires `level_pct`"))?,
+                    charging: step.charging,
+                },
+                other => bail!(
+                    "unsupported simulate kind {other:?} (expected fingerprint|sensor|shake|posture|battery)"
+                ),
+            };
+            let rep = sess.device_simulate(None, sim_action).await?;
+            Ok(format!(
+                "simulate {} ({}): {}",
+                rep.action, rep.backend, rep.detail
+            ))
+        }
+        "camera_inject" | "camera-inject" => {
+            let raw_path = step
+                .image_path
+                .as_deref()
+                .or(step.path.as_deref())
+                .ok_or_else(|| anyhow!("camera_inject step requires `image_path` or `path`"))?;
+            let resolved = resolve_suite_relative_path(raw_path, base_dir);
+            let rep = sess.camera_inject(None, &resolved).await?;
+            Ok(format!(
+                "camera_inject route={} injected={} bytes={} ({})",
+                rep.route, rep.injected, rep.bytes, rep.detail
+            ))
+        }
         "sleep" | "wait" => {
             let ms = step.ms.or(step.duration_ms.map(u64::from)).unwrap_or(500);
             tokio::time::sleep(Duration::from_millis(ms.min(30_000))).await;
@@ -1813,5 +2020,95 @@ action = "snap"
             json_some["trace_path"].as_str(),
             Some("/tmp/out/checkout-trace.papztrace")
         );
+    }
+
+    #[test]
+    fn parses_v2_toml_suite_with_voice_speak_gpx_play_simulate_and_camera_inject() {
+        let toml_src = r#"
+[suite]
+name = "voice-and-sensors-e2e"
+package = "com.example.assistant"
+
+[[step]]
+name = "ask-weather"
+action = "voice_speak"
+text = "What is the weather in Sydney?"
+provider = "espeak-ng"
+route = "android-policy"
+pad_ms = 150
+snr_db = 20.0
+listen_reply = true
+reply_ms = 3500
+verify_tone_hz = 440.0
+transcribe = true
+save_wav = "out/reply.wav"
+
+[[step]]
+name = "capture-talkback"
+action = "audio_capture"
+usage = "a11y"
+duration_ms = 2500
+transcribe = true
+
+[[step]]
+name = "drive-route"
+action = "gpx_play"
+gpx_path = "routes/sydney.gpx"
+speed_mps = 12.5
+step_ms = 400
+max_points = 30
+
+[[step]]
+name = "fold-half"
+action = "simulate"
+kind = "posture"
+hinge_angle_deg = 90.0
+
+[[step]]
+name = "scan-qr"
+action = "camera_inject"
+image_path = "fixtures/qr.png"
+"#;
+        let parsed: TestSuiteFile = toml::from_str(toml_src).expect("parse sprint c suite");
+        assert_eq!(parsed.suite.name, "voice-and-sensors-e2e");
+        assert_eq!(parsed.step.len(), 5);
+
+        let s0 = &parsed.step[0];
+        assert_eq!(s0.action, "voice_speak");
+        assert_eq!(s0.text.as_deref(), Some("What is the weather in Sydney?"));
+        assert_eq!(s0.route.as_deref(), Some("android-policy"));
+        assert_eq!(s0.pad_ms, Some(150));
+        assert_eq!(s0.snr_db, Some(20.0));
+        assert!(s0.listen_reply);
+        assert_eq!(s0.reply_ms, Some(3500));
+        assert_eq!(s0.verify_tone_hz, Some(440.0));
+        assert!(s0.transcribe);
+        assert_eq!(s0.save_wav.as_deref(), Some(Path::new("out/reply.wav")));
+
+        let s1 = &parsed.step[1];
+        assert_eq!(s1.action, "audio_capture");
+        assert_eq!(s1.usage.as_deref(), Some("a11y"));
+        assert_eq!(s1.duration_ms, Some(2500));
+        assert!(s1.transcribe);
+
+        let s2 = &parsed.step[2];
+        assert_eq!(s2.action, "gpx_play");
+        assert_eq!(s2.gpx_path.as_deref(), Some(Path::new("routes/sydney.gpx")));
+        assert_eq!(s2.speed_mps, Some(12.5));
+        assert_eq!(s2.step_ms, Some(400));
+        assert_eq!(s2.max_points, Some(30));
+
+        let s3 = &parsed.step[3];
+        assert_eq!(s3.action, "simulate");
+        assert_eq!(s3.kind.as_deref(), Some("posture"));
+        assert_eq!(s3.hinge_angle_deg, Some(90.0));
+
+        let s4 = &parsed.step[4];
+        assert_eq!(s4.action, "camera_inject");
+        assert_eq!(s4.image_path.as_deref(), Some(Path::new("fixtures/qr.png")));
+
+        for st in &parsed.step {
+            validate_step(st).expect("step valid");
+        }
     }
 }

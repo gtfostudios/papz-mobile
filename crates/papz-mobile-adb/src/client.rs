@@ -1,6 +1,8 @@
 //! High-level Android device operations built on `AdbWire` (USB + Wireless ADB + Emulators).
 
-use crate::helper::{HelperEvent, SmartFrame, VirtualDisplayInfo};
+use crate::helper::{
+    AudioCapturePreset, AudioUsage, HelperEvent, SmartFrame, VirtualDisplayInfo,
+};
 use crate::wire::{resolve_adb_binary, AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES};
 use papz_mobile_core::{
     AdbConfig, CrashEntry, DeviceDetails, DeviceDriver, DeviceInfo, DeviceState,
@@ -927,7 +929,9 @@ impl AndroidDevice {
         }
         let out = self
             .exec_text(&format!(
-                "cmd location providers add-test-provider gps 2>/dev/null || true; \
+                "appops set com.android.shell android:mock_location allow 2>/dev/null || true; \
+                 appops set --uid 2000 android:mock_location allow 2>/dev/null || true; \
+                 cmd location providers add-test-provider gps 2>/dev/null || true; \
                  cmd location providers set-test-provider-enabled gps true 2>&1 && \
                  cmd location providers set-test-provider-location gps --location {lat:.6},{lon:.6} 2>&1"
             ))
@@ -1273,6 +1277,76 @@ impl AndroidDevice {
     pub async fn connect_video_stream(&self) -> Result<TcpStream, AdbError> {
         self.helper_connect_video_stream().await
     }
+
+    // -------------------------------------------------------------------------
+    // Sprint C: Full-Duplex AudioPolicy Capture/Injection & Package UID Lookup
+    // -------------------------------------------------------------------------
+
+    /// Starts `AudioPolicy` playback capture (`MIX_ROLE_PLAYERS`) on `localabstract:papz_mobile_audio`.
+    pub async fn start_audio_capture(
+        &self,
+        usage: AudioUsage,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_audio_capture_start(usage, sample_rate, channels, uid, max_secs)
+            .await
+    }
+
+    /// Starts `AudioPolicy` software mic injection (`MIX_ROLE_INJECTOR`) on `localabstract:papz_mobile_audio`.
+    pub async fn start_audio_inject(
+        &self,
+        preset: AudioCapturePreset,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_audio_inject_start(preset, sample_rate, channels, uid, max_secs)
+            .await
+    }
+
+    /// Starts unified full-duplex `AudioPolicy` (`MIX_ROLE_PLAYERS` + `MIX_ROLE_INJECTOR`) on
+    /// `localabstract:papz_mobile_audio`.
+    pub async fn start_audio_duplex(
+        &self,
+        usage: AudioUsage,
+        preset: AudioCapturePreset,
+        sample_rate: u32,
+        uid: Option<u32>,
+        max_secs: u32,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_audio_duplex_start(usage, preset, sample_rate, uid, max_secs)
+            .await
+    }
+
+    /// Immediately stops any active `AudioPolicy` session and restores mic/speaker routing.
+    pub async fn stop_audio(&self) -> Result<(), AdbError> {
+        self.helper_audio_stop().await
+    }
+
+    /// Queries the active `AudioBridge` status line (`OK active=<mode> sample_rate=<r> channels=<c>`).
+    pub async fn audio_status(&self) -> Result<String, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_audio_status().await
+    }
+
+    /// Opens a persistent raw ADB smart-socket stream to `localabstract:papz_mobile_audio`.
+    pub async fn connect_audio_stream(&self) -> Result<TcpStream, AdbError> {
+        self.helper_connect_audio_stream().await
+    }
+
+    /// Resolves the numeric Android UID for `package` via `dumpsys package <pkg>` (`appId=` / `userId=`).
+    pub async fn resolve_package_uid(&self, package: &str) -> Result<Option<u32>, AdbError> {
+        validate_android_ident(package)?;
+        let out = self.exec_text(&format!("dumpsys package {package}")).await?;
+        Ok(parse_package_uid(&out))
+    }
 }
 
 impl DeviceDriver for AndroidDevice {
@@ -1290,8 +1364,8 @@ impl DeviceDriver for AndroidDevice {
         DriverCapabilities {
             virtual_displays: true,
             video_stream: true,
-            audio_inject: false,
-            audio_capture: false,
+            audio_inject: true,
+            audio_capture: true,
             clipboard: true,
             file_transfer: true,
             telemetry: true,
@@ -1587,6 +1661,34 @@ fn validate_locale_tag(tag: &str) -> Result<(), AdbError> {
         )));
     }
     Ok(())
+}
+
+/// Parses `userId=<uid>` or `appId=<uid>` from `dumpsys package <pkg>` output.
+#[must_use]
+pub fn parse_package_uid(raw: &str) -> Option<u32> {
+    let mut fallback_user_id = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Unable to find package") {
+            return None;
+        }
+        for tok in trimmed.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix("appId=") {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if let Ok(uid) = digits.parse::<u32>() {
+                    return Some(uid);
+                }
+            } else if fallback_user_id.is_none() {
+                if let Some(rest) = tok.strip_prefix("userId=") {
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    if let Ok(uid) = digits.parse::<u32>() {
+                        fallback_user_id = Some(uid);
+                    }
+                }
+            }
+        }
+    }
+    fallback_user_id
 }
 
 /// Parses `pm list packages` output lines (`package:com.example.app`) into sorted unique package names.
@@ -1980,5 +2082,38 @@ Janky frames: 12 (2.80%)
         assert_eq!(s.window, 0.0);
         assert_eq!(s.transition, 1.0);
         assert_eq!(s.animator, 1.5);
+    }
+
+    #[test]
+    fn parse_package_uid_handles_appid_userid_and_missing() {
+        let android_17 = "\
+Packages:
+  Package [com.example.voice] (a1b2c3):
+    appId=10342
+    pkg=Package{12345 com.example.voice}
+    userId=10342
+    gids=[3003]
+";
+        assert_eq!(parse_package_uid(android_17), Some(10342));
+
+        let android_11 = "\
+Packages:
+  Package [com.example.legacy] (d4e5f6):
+    userId=10189 gids=[3003]
+";
+        assert_eq!(parse_package_uid(android_11), Some(10189));
+
+        let shell_pkg = "\
+Packages:
+  Package [com.android.shell] (00ff):
+    appId=2000
+";
+        assert_eq!(parse_package_uid(shell_pkg), Some(2000));
+
+        assert_eq!(
+            parse_package_uid("Unable to find package: com.does.not.exist\n"),
+            None
+        );
+        assert_eq!(parse_package_uid("Packages:\n"), None);
     }
 }

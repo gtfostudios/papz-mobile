@@ -4,8 +4,10 @@
 //! `UiSnapshot` state (for `diff: true` and `tap(ref_id)`), and `dHash` settle waits.
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
 use papz_mobile_adb::{
-    AdbClient, AndroidDevice, DeviceNotification, HelperEvent, VirtualDisplayInfo,
+    AdbClient, AndroidDevice, AudioCapturePreset, AudioUsage, DeviceNotification, HelperEvent,
+    VirtualDisplayInfo,
 };
 use papz_mobile_core::{
     atomic_write_file, default_lease_store_path, default_local_approver_key_path,
@@ -15,6 +17,7 @@ use papz_mobile_core::{
     SessionLeaseStore, StartupMetrics, SwipeDirection, SystemHealth, TrustedApprover, UiNode,
     UiSnapshot, VideoStreamConfig, VirtualDisplaySpec,
 };
+use papz_mobile_emu::{v4l2_camera_hint, EmulatorClient, EmulatorSensor};
 use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
 };
@@ -23,8 +26,18 @@ use papz_mobile_media::watch::{
     TakeoverState,
 };
 use papz_mobile_media::{
-    mux_h264_mp4, mux_h264_mp4_to_file, write_papztrace, GopRingBuffer, PapzTraceBundle, Pmv1Packet,
+    analyze_audio, decode_wav, discover_voice_providers, encode_wav, generate_sine_tone,
+    interpolate_route, le_bytes_to_pcm_i16, mix_white_noise_snr_db, mux_h264_mp4,
+    mux_h264_mp4_to_file, pad_silence, parse_route_file, pcm_i16_to_le_bytes, resample_mono,
+    synthesize_speech, to_mono, transcribe_audio, write_papztrace, AudioVerificationReport,
+    GeoFix, GopRingBuffer, PapzTraceBundle, Pcm16Buffer, Pma1Header, Pmv1Packet, VoiceProviderInfo,
+    VoiceTranscript,
 };
+use std::fmt;
+use std::str::FromStr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use papz_mobile_proto::{
     default_paired_store_path, fetch_companion_status, PairedDeviceStore,
 };
@@ -2450,6 +2463,1155 @@ impl MobileSession {
         });
         Ok(())
     }
+
+    // -------------------------------------------------------------------------
+    // Sprint C: 4-Tier Voice/AudioPolicy, Camera Injection, Emulation, GPX & TalkBack
+    // -------------------------------------------------------------------------
+
+    /// Lists locally discovered TTS and STT providers without requiring a connected device.
+    #[must_use]
+    pub fn voice_providers() -> Vec<VoiceProviderInfo> {
+        discover_voice_providers()
+    }
+
+    /// Speaks/injects 16 kHz mono PCM16 audio via the 4-tier route resolver
+    /// (`AppBridge` -> `AndroidPolicy` -> `EmuGrpc` -> `HostAudio`) with optional duplex reply
+    /// capture, acoustic verification, WAV export, and best-effort STT transcription.
+    pub async fn voice_speak(
+        &mut self,
+        serial_override: Option<&str>,
+        req: VoiceSpeakRequest,
+    ) -> Result<VoiceSpeakReport> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("voice_speak", &dev).await?;
+        if let Some(pkg) = req.package.as_deref() {
+            self.policy
+                .check_scoped_action("voice_speak", LeaseScope::Control, Some(pkg))
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        let serial = dev.serial().to_string();
+
+        // 1. Prepare and normalize input audio to 16 kHz mono PCM16.
+        let (pcm, source_label) = prepare_voice_input(&req).await?;
+        let injected_duration_ms = pcm.duration_ms();
+        let injected_samples = pcm.samples.len();
+        let reply_ms = req.reply_ms.clamp(250, 45_000);
+
+        let mut tier_notes: Vec<String> = Vec::new();
+
+        // 2. Tier 1: First-party Flutter VM Service `ext.papz.audio.inject` (and optional capture).
+        if matches!(req.route, AudioRouteKind::Auto | AudioRouteKind::AppBridge) {
+            match self
+                .try_voice_speak_app_bridge(&serial, &pcm, &req, reply_ms)
+                .await
+            {
+                Ok(Some((detail, reply_pcm))) => {
+                    let (reply_report, reply_wav_path, transcript, transcript_error) =
+                        if let Some(cap) = reply_pcm {
+                            finalize_captured_audio(
+                                &cap,
+                                req.verify_tone_hz,
+                                req.save_wav.as_deref(),
+                                req.transcribe,
+                                req.stt_provider.as_deref(),
+                            )
+                            .await?
+                        } else {
+                            (None, None, None, None)
+                        };
+                    return Ok(VoiceSpeakReport {
+                        route_used: AudioRouteKind::AppBridge,
+                        source: source_label,
+                        injected_duration_ms,
+                        injected_samples,
+                        sample_rate: pcm.sample_rate,
+                        detail,
+                        emu_packets: None,
+                        emu_grpc_endpoint: None,
+                        reply_report,
+                        reply_wav_path,
+                        transcript,
+                        transcript_error,
+                    });
+                }
+                Ok(None) => {
+                    let msg = "Flutter ext.papz.audio.inject extension not registered on active device";
+                    if req.route == AudioRouteKind::AppBridge {
+                        bail!("{msg}");
+                    }
+                    tier_notes.push(format!("app-bridge: {msg}"));
+                }
+                Err(e) => {
+                    if req.route == AudioRouteKind::AppBridge {
+                        return Err(e);
+                    }
+                    tier_notes.push(format!("app-bridge: {e}"));
+                }
+            }
+        }
+
+        // 3. Tier 2: Android AudioPolicy full-duplex / injector via `papz-helper.dex` v0.4.0.
+        if matches!(
+            req.route,
+            AudioRouteKind::Auto | AudioRouteKind::AndroidPolicy
+        ) {
+            match run_android_policy_speak(&dev, &pcm, &req, reply_ms).await {
+                Ok((detail, reply_pcm)) => {
+                    let (reply_report, reply_wav_path, transcript, transcript_error) =
+                        if let Some(cap) = reply_pcm {
+                            finalize_captured_audio(
+                                &cap,
+                                req.verify_tone_hz,
+                                req.save_wav.as_deref(),
+                                req.transcribe,
+                                req.stt_provider.as_deref(),
+                            )
+                            .await?
+                        } else {
+                            (None, None, None, None)
+                        };
+                    return Ok(VoiceSpeakReport {
+                        route_used: AudioRouteKind::AndroidPolicy,
+                        source: source_label,
+                        injected_duration_ms,
+                        injected_samples,
+                        sample_rate: pcm.sample_rate,
+                        detail,
+                        emu_packets: None,
+                        emu_grpc_endpoint: None,
+                        reply_report,
+                        reply_wav_path,
+                        transcript,
+                        transcript_error,
+                    });
+                }
+                Err(e) => {
+                    if req.route == AudioRouteKind::AndroidPolicy {
+                        return Err(e);
+                    }
+                    tier_notes.push(format!("android-policy: {e}"));
+                }
+            }
+        }
+
+        // 4. Tier 3: Android Emulator gRPC audio packet staging (`EmulatorClient::for_serial`).
+        if matches!(req.route, AudioRouteKind::Auto | AudioRouteKind::EmuGrpc) {
+            match EmulatorClient::for_serial(&serial) {
+                Ok(emu) => {
+                    let packets = EmulatorClient::build_inject_audio_packets(&pcm.samples, 30);
+                    let endpoint = emu.grpc_endpoint();
+                    let detail = match endpoint.as_deref() {
+                        Some(ep) => format!(
+                            "staged {} 30ms AudioPacket protobuf frames for emulator '{}' gRPC endpoint {} (has_grpc={}, auth_token={})",
+                            packets.len(),
+                            serial,
+                            ep,
+                            emu.has_grpc(),
+                            emu.grpc_token().is_some()
+                        ),
+                        None => format!(
+                            "staged {} 30ms AudioPacket protobuf frames for emulator '{}' (emulator started without -grpc port; relaunch with -grpc to stream directly)",
+                            packets.len(),
+                            serial
+                        ),
+                    };
+                    return Ok(VoiceSpeakReport {
+                        route_used: AudioRouteKind::EmuGrpc,
+                        source: source_label,
+                        injected_duration_ms,
+                        injected_samples,
+                        sample_rate: pcm.sample_rate,
+                        detail,
+                        emu_packets: Some(packets.len()),
+                        emu_grpc_endpoint: endpoint,
+                        reply_report: None,
+                        reply_wav_path: None,
+                        transcript: None,
+                        transcript_error: None,
+                    });
+                }
+                Err(e) => {
+                    if req.route == AudioRouteKind::EmuGrpc {
+                        return Err(anyhow!(e));
+                    }
+                    tier_notes.push(format!("emu-grpc: {e}"));
+                }
+            }
+        }
+
+        // 5. Tier 4: HostAudio USB-C UAC2 hardware loopback guidance.
+        let hint = build_host_audio_hint(&serial, &tier_notes);
+        Ok(VoiceSpeakReport {
+            route_used: AudioRouteKind::HostAudio,
+            source: source_label,
+            injected_duration_ms,
+            injected_samples,
+            sample_rate: pcm.sample_rate,
+            detail: hint,
+            emu_packets: None,
+            emu_grpc_endpoint: None,
+            reply_report: None,
+            reply_wav_path: None,
+            transcript: None,
+            transcript_error: None,
+        })
+    }
+
+    async fn try_voice_speak_app_bridge(
+        &self,
+        serial: &str,
+        pcm: &Pcm16Buffer,
+        req: &VoiceSpeakRequest,
+        reply_ms: u32,
+    ) -> Result<Option<(String, Option<Pcm16Buffer>)>> {
+        let Ok((mut vm, forwarded_port)) = connect_via_adb(&self.adb, serial, None).await else {
+            return Ok(None);
+        };
+        let res: Result<Option<(String, Option<Pcm16Buffer>)>> = async {
+            let exts = vm.detect_papz_extensions().await?;
+            if !exts.audio_inject {
+                return Ok(None);
+            }
+            let raw_bytes = pcm_i16_to_le_bytes(&pcm.samples);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+            let inject_reply = vm
+                .inject_audio_pcm_base64(&b64, pcm.sample_rate, pcm.channels)
+                .await?;
+            let mut detail = format!("injected via ext.papz.audio.inject ({inject_reply})");
+            let mut captured = None;
+            if req.listen_reply && exts.audio_capture {
+                let cap_val = vm.capture_audio_base64(reply_ms, pcm.sample_rate).await?;
+                if let Some(cap_b64) = extract_base64_field(&cap_val) {
+                    if let Ok(decoded_bytes) =
+                        base64::engine::general_purpose::STANDARD.decode(cap_b64)
+                    {
+                        captured = Some(Pcm16Buffer {
+                            sample_rate: pcm.sample_rate,
+                            channels: 1,
+                            samples: le_bytes_to_pcm_i16(&decoded_bytes),
+                        });
+                        detail.push_str("; captured reply via ext.papz.audio.capture");
+                    }
+                }
+            }
+            Ok(Some((detail, captured)))
+        }
+        .await;
+        if let Some(port) = forwarded_port {
+            let _ = self.adb.remove_forward(serial, port).await;
+        }
+        res
+    }
+
+    /// Captures device playback audio (`Media`, `Accessibility`, `Voice`, or `All`) via
+    /// `papz-helper.dex` `AudioPolicy`, ALWAYS stopping the audio policy on every exit path,
+    /// and returns acoustic metrics + optional WAV file + best-effort STT transcript.
+    pub async fn audio_capture(
+        &mut self,
+        serial_override: Option<&str>,
+        req: AudioCaptureRequest,
+    ) -> Result<AudioCaptureReport> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("audio_capture", &dev).await?;
+        if let Some(pkg) = req.package.as_deref() {
+            self.policy
+                .check_scoped_action("audio_capture", LeaseScope::ReadOnly, Some(pkg))
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+
+        let duration_ms = req.duration_ms.clamp(100, 60_000);
+        let sample_rate = req.sample_rate.clamp(8_000, 48_000);
+        let uid = match req.package.as_deref() {
+            Some(pkg) => dev.resolve_package_uid(pkg).await?,
+            None => None,
+        };
+        let max_secs = ((u64::from(duration_ms) / 1000) + 10).clamp(5, 60) as u32;
+
+        // 1. Start AudioPolicy capture and guarantee `stop_audio()` on every exit path.
+        dev.start_audio_capture(req.usage, sample_rate, 1, uid, max_secs)
+            .await
+            .context("failed to start Android AudioPolicy capture")?;
+
+        let stream_res: Result<Pcm16Buffer> = async {
+            let mut stream = dev
+                .connect_audio_stream()
+                .await
+                .context("failed to connect to localabstract:papz_mobile_audio")?;
+            let hdr = tokio::time::timeout(
+                Duration::from_secs(5),
+                Pma1Header::read_async(&mut stream),
+            )
+            .await
+            .map_err(|_| anyhow!("timed out waiting for PMA1 header from audio bridge"))??;
+
+            let raw_bytes =
+                read_pcm_for_duration(&mut stream, Duration::from_millis(u64::from(duration_ms)))
+                    .await?;
+            Ok(Pcm16Buffer {
+                sample_rate: hdr.sample_rate,
+                channels: hdr.channels,
+                samples: le_bytes_to_pcm_i16(&raw_bytes),
+            })
+        }
+        .await;
+
+        let _ = dev.stop_audio().await;
+        let pcm = stream_res?;
+
+        // 2. Analyze captured PCM, optionally export `.wav`, and optionally run best-effort STT.
+        let (report_opt, wav_path, transcript, transcript_error) = finalize_captured_audio(
+            &pcm,
+            req.verify_tone_hz,
+            req.save_wav.as_deref(),
+            req.transcribe,
+            req.stt_provider.as_deref(),
+        )
+        .await?;
+        let report = report_opt.expect("finalize_captured_audio always produces a report");
+
+        Ok(AudioCaptureReport {
+            usage: req.usage,
+            package: req.package,
+            uid,
+            report,
+            wav_path,
+            transcript,
+            transcript_error,
+        })
+    }
+
+    /// Reads a local image, base64-encodes it, and injects it into a running first-party Flutter
+    /// app exposing `ext.papz.camera.inject`, or returns an emulator `v4l2loopback` hint /
+    /// actionable error when unavailable.
+    pub async fn camera_inject(
+        &mut self,
+        serial_override: Option<&str>,
+        image_path: &Path,
+    ) -> Result<CameraInjectReport> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("camera_inject", &dev).await?;
+        let serial = dev.serial().to_string();
+
+        let bytes = tokio::fs::read(image_path)
+            .await
+            .with_context(|| format!("failed to read camera image {}", image_path.display()))?;
+        if bytes.is_empty() {
+            bail!("camera image {} is empty", image_path.display());
+        }
+        if bytes.len() > 16 * 1024 * 1024 {
+            bail!(
+                "camera image {} exceeds 16 MiB limit ({} bytes)",
+                image_path.display(),
+                bytes.len()
+            );
+        }
+        let mime_type = detect_image_mime(image_path, &bytes);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+
+        // 1. Try first-party Flutter Dart VM Service `ext.papz.camera.inject`.
+        if let Ok((mut vm, forwarded_port)) = connect_via_adb(&self.adb, &serial, None).await {
+            let ext_res: Result<Option<serde_json::Value>> = async {
+                let exts = vm.detect_papz_extensions().await?;
+                if exts.camera_inject {
+                    let reply = vm.inject_camera_frame_base64(&b64, mime_type).await?;
+                    Ok(Some(reply))
+                } else {
+                    Ok(None)
+                }
+            }
+            .await;
+            if let Some(port) = forwarded_port {
+                let _ = self.adb.remove_forward(&serial, port).await;
+            }
+            if let Ok(Some(reply)) = ext_res {
+                return Ok(CameraInjectReport {
+                    injected: true,
+                    route: "app-bridge".to_string(),
+                    mime_type: mime_type.to_string(),
+                    bytes: bytes.len(),
+                    detail: format!("injected frame via ext.papz.camera.inject ({reply})"),
+                    hint: None,
+                });
+            }
+        }
+
+        // 2. Fallback: return emulator v4l2loopback hint or actionable error.
+        let hint = v4l2_camera_hint(image_path);
+        if EmulatorClient::for_serial(&serial).is_ok() {
+            return Ok(CameraInjectReport {
+                injected: false,
+                route: "emulator-v4l2-hint".to_string(),
+                mime_type: mime_type.to_string(),
+                bytes: bytes.len(),
+                detail: format!(
+                    "Flutter ext.papz.camera.inject not active on emulator '{serial}'; use v4l2loopback webcam injection"
+                ),
+                hint: Some(hint),
+            });
+        }
+
+        bail!(
+            "camera_inject unavailable on '{serial}': no Flutter app with ext.papz.camera.inject is active and device is not an Android Emulator. Register ext.papz.camera.inject in debug builds, or on an emulator: {hint}"
+        )
+    }
+
+    /// Simulates device hardware events (`fingerprint`, `sensor`, `shake`, `posture`, `battery`)
+    /// via `EmulatorClient::for_serial` on Android Emulators (and supports `battery` on physical
+    /// Android devices via `dumpsys battery`).
+    pub async fn device_simulate(
+        &mut self,
+        serial_override: Option<&str>,
+        action: DeviceSimulateAction,
+    ) -> Result<DeviceSimulateReport> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("device_simulate", &dev)
+            .await?;
+        let serial = dev.serial().to_string();
+
+        if let Ok(emu) = EmulatorClient::for_serial(&serial) {
+            let (action_name, detail) = match action {
+                DeviceSimulateAction::Fingerprint { finger_id, remove } => {
+                    emu.send_fingerprint(finger_id, !remove).await?;
+                    if remove {
+                        ("fingerprint", "removed simulated fingerprint".to_string())
+                    } else {
+                        ("fingerprint", format!("touched fingerprint id={finger_id}"))
+                    }
+                }
+                DeviceSimulateAction::Sensor { sensor, values } => {
+                    emu.set_sensor(sensor, values).await?;
+                    (
+                        "sensor",
+                        format!(
+                            "set {} = [{:.4}, {:.4}, {:.4}]",
+                            sensor.console_name(),
+                            values[0],
+                            values[1],
+                            values[2]
+                        ),
+                    )
+                }
+                DeviceSimulateAction::Shake => {
+                    emu.shake_device().await?;
+                    (
+                        "shake",
+                        "executed 7-sample accelerometer shake gesture".to_string(),
+                    )
+                }
+                DeviceSimulateAction::Posture { hinge_angle_deg } => {
+                    emu.set_foldable_posture(hinge_angle_deg).await?;
+                    (
+                        "posture",
+                        format!("set foldable hinge-angle0 = {hinge_angle_deg:.1} deg"),
+                    )
+                }
+                DeviceSimulateAction::Battery {
+                    level_pct,
+                    charging,
+                } => {
+                    emu.set_battery(level_pct, charging).await?;
+                    (
+                        "battery",
+                        format!("set battery level={level_pct}% charging={charging}"),
+                    )
+                }
+            };
+            return Ok(DeviceSimulateReport {
+                serial,
+                backend: "emulator-console".to_string(),
+                action: action_name.to_string(),
+                detail,
+            });
+        }
+
+        // Physical Android fallback: `battery` is supported via `dumpsys battery`; hardware sensors require an emulator.
+        match action {
+            DeviceSimulateAction::Battery {
+                level_pct,
+                charging,
+            } => {
+                if level_pct > 100 {
+                    bail!("battery level_pct must be in 0..=100 (got {level_pct})");
+                }
+                dev.exec_text(&format!("dumpsys battery set level {level_pct}"))
+                    .await?;
+                let ac = if charging { 1 } else { 0 };
+                dev.exec_text(&format!("dumpsys battery set ac {ac}"))
+                    .await?;
+                dev.exec_text("dumpsys battery set usb 0").await?;
+                Ok(DeviceSimulateReport {
+                    serial,
+                    backend: "android-dumpsys".to_string(),
+                    action: "battery".to_string(),
+                    detail: format!(
+                        "simulated physical battery level={level_pct}% charging={charging} (run `adb shell dumpsys battery reset` to restore)"
+                    ),
+                })
+            }
+            DeviceSimulateAction::Fingerprint { .. }
+            | DeviceSimulateAction::Sensor { .. }
+            | DeviceSimulateAction::Shake
+            | DeviceSimulateAction::Posture { .. } => {
+                bail!(
+                    "device simulation for this hardware sensor requires an Android Emulator (serial '{serial}' is not a discovered emulator); on physical devices only `battery` simulation is supported"
+                )
+            }
+        }
+    }
+
+    /// Parses a GPX 1.1 or KML route file, interpolates great-circle fixes at `speed_mps`/`step_ms`,
+    /// caps at `max_points` (default 50), and plays them to `EmulatorClient::set_gps` or
+    /// `AndroidDevice::set_mock_location`.
+    pub async fn location_play_gpx(
+        &mut self,
+        serial_override: Option<&str>,
+        path: &Path,
+        speed_mps: f64,
+        step_ms: u64,
+        max_points: usize,
+    ) -> Result<GpxPlayReport> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("location_play_gpx", &dev)
+            .await?;
+        let serial = dev.serial().to_string();
+
+        let waypoints = parse_route_file(path)
+            .with_context(|| format!("failed to parse route file {}", path.display()))?;
+        let eff_step_ms = step_ms.clamp(50, 10_000);
+        let eff_max_points = max_points.clamp(1, 5_000);
+        let fixes = interpolate_route(&waypoints, speed_mps, eff_step_ms);
+        let total_interpolated = fixes.len();
+        let capped = total_interpolated > eff_max_points;
+
+        let emu = EmulatorClient::for_serial(&serial).ok();
+        let backend = if emu.is_some() {
+            "emulator-console"
+        } else {
+            "android-mock-location"
+        };
+
+        let t0 = Instant::now();
+        let mut played = 0usize;
+        let mut first_fix: Option<GeoFix> = None;
+        let mut last_fix: Option<GeoFix> = None;
+        let mut prev_offset_ms = 0u64;
+
+        for fix in fixes.into_iter().take(eff_max_points) {
+            if played > 0 {
+                let delta_ms = fix.offset_ms.saturating_sub(prev_offset_ms).min(5_000);
+                if delta_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delta_ms)).await;
+                }
+            }
+            if let Some(client) = &emu {
+                client
+                    .set_gps(fix.lat, fix.lon, fix.altitude_m, fix.speed_mps)
+                    .await?;
+            } else {
+                dev.set_mock_location(fix.lat, fix.lon).await?;
+            }
+            prev_offset_ms = fix.offset_ms;
+            if first_fix.is_none() {
+                first_fix = Some(fix.clone());
+            }
+            last_fix = Some(fix);
+            played += 1;
+        }
+
+        Ok(GpxPlayReport {
+            path: path.to_path_buf(),
+            serial,
+            backend: backend.to_string(),
+            waypoints_parsed: waypoints.len(),
+            fixes_interpolated: total_interpolated,
+            fixes_played: played,
+            capped,
+            first_fix,
+            last_fix,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Collects TalkBack `AccessibilityEvent.TYPE_ANNOUNCEMENT` events (`event_type == "announcement"`)
+    /// over `duration_ms`, optionally capturing `AudioUsage::Accessibility` audio and transcribing it.
+    pub async fn a11y_talkback_sweep(
+        &mut self,
+        serial_override: Option<&str>,
+        duration_ms: u64,
+        capture_audio: bool,
+        transcribe: bool,
+    ) -> Result<TalkBackSweepReport> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("a11y_talkback_sweep", &dev)
+            .await?;
+
+        let dur = duration_ms.clamp(200, 30_000);
+        let start_cursor = self.last_event_seq;
+        let mut announcements: Vec<HelperEvent> = Vec::new();
+        let mut seen_seqs: std::collections::HashSet<u64> = std::collections::HashSet::new();
+
+        // 1. Drain any announcements already buffered since the session's last event cursor.
+        if let Ok((_, initial_events)) = self.recent_events(serial_override, Some(start_cursor)).await {
+            for ev in initial_events {
+                if ev.event_type == "announcement" && seen_seqs.insert(ev.seq) {
+                    announcements.push(ev);
+                }
+            }
+        }
+
+        // 2. Span `dur` ms while optionally capturing Accessibility audio (+ optional STT).
+        let (audio_report, transcript, transcript_error) = if capture_audio {
+            let cap = self
+                .audio_capture(
+                    serial_override,
+                    AudioCaptureRequest {
+                        usage: AudioUsage::Accessibility,
+                        duration_ms: dur as u32,
+                        sample_rate: 16_000,
+                        package: None,
+                        verify_tone_hz: None,
+                        transcribe,
+                        stt_provider: None,
+                        save_wav: None,
+                    },
+                )
+                .await?;
+            (Some(cap.report), cap.transcript, cap.transcript_error)
+        } else {
+            tokio::time::sleep(Duration::from_millis(dur)).await;
+            (None, None, None)
+        };
+
+        // 3. Collect all announcements emitted during the sweep window.
+        if let Ok((_, window_events)) = self.recent_events(serial_override, None).await {
+            for ev in window_events {
+                if ev.event_type == "announcement" && seen_seqs.insert(ev.seq) {
+                    announcements.push(ev);
+                }
+            }
+        }
+
+        Ok(TalkBackSweepReport {
+            duration_ms: dur,
+            announcements,
+            audio_report,
+            transcript,
+            transcript_error,
+        })
+    }
+}
+
+/// 4-tier audio injection route selector for `voice_speak`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AudioRouteKind {
+    #[default]
+    Auto,
+    EmuGrpc,
+    AppBridge,
+    AndroidPolicy,
+    HostAudio,
+}
+
+impl AudioRouteKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::EmuGrpc => "emu-grpc",
+            Self::AppBridge => "app-bridge",
+            Self::AndroidPolicy => "android-policy",
+            Self::HostAudio => "host-audio",
+        }
+    }
+}
+
+impl fmt::Display for AudioRouteKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AudioRouteKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "auto" => Ok(Self::Auto),
+            "emu-grpc" | "emu" | "emulator" => Ok(Self::EmuGrpc),
+            "app-bridge" | "flutter" => Ok(Self::AppBridge),
+            "android-policy" | "policy" | "audio-policy" => Ok(Self::AndroidPolicy),
+            "host-audio" | "host" | "uac2" => Ok(Self::HostAudio),
+            other => bail!(
+                "invalid audio route '{other}' (expected auto, emu-grpc, app-bridge, android-policy, or host-audio)"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VoiceSpeakRequest {
+    pub text: Option<String>,
+    pub wav_path: Option<PathBuf>,
+    pub tone_hz: Option<f64>,
+    pub duration_ms: Option<u32>,
+    pub provider: Option<String>,
+    pub voice: Option<String>,
+    pub package: Option<String>,
+    pub pad_ms: Option<u32>,
+    pub snr_db: Option<f32>,
+    pub route: AudioRouteKind,
+    pub listen_reply: bool,
+    pub reply_ms: u32,
+    pub verify_tone_hz: Option<f64>,
+    pub transcribe: bool,
+    pub stt_provider: Option<String>,
+    pub save_wav: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VoiceSpeakReport {
+    pub route_used: AudioRouteKind,
+    pub source: String,
+    pub injected_duration_ms: u64,
+    pub injected_samples: usize,
+    pub sample_rate: u32,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emu_packets: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emu_grpc_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_report: Option<AudioVerificationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_wav_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<VoiceTranscript>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioCaptureRequest {
+    pub usage: AudioUsage,
+    pub duration_ms: u32,
+    pub sample_rate: u32,
+    pub package: Option<String>,
+    pub verify_tone_hz: Option<f64>,
+    pub transcribe: bool,
+    pub stt_provider: Option<String>,
+    pub save_wav: Option<PathBuf>,
+}
+
+impl Default for AudioCaptureRequest {
+    fn default() -> Self {
+        Self {
+            usage: AudioUsage::All,
+            duration_ms: 3_000,
+            sample_rate: 16_000,
+            package: None,
+            verify_tone_hz: None,
+            transcribe: false,
+            stt_provider: None,
+            save_wav: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AudioCaptureReport {
+    pub usage: AudioUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    pub report: AudioVerificationReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wav_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<VoiceTranscript>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CameraInjectReport {
+    pub injected: bool,
+    pub route: String,
+    pub mime_type: String,
+    pub bytes: usize,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum DeviceSimulateAction {
+    Fingerprint { finger_id: i32, remove: bool },
+    Sensor { sensor: EmulatorSensor, values: [f32; 3] },
+    Shake,
+    Posture { hinge_angle_deg: f32 },
+    Battery { level_pct: u8, charging: bool },
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeviceSimulateReport {
+    pub serial: String,
+    pub backend: String,
+    pub action: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GpxPlayReport {
+    pub path: PathBuf,
+    pub serial: String,
+    pub backend: String,
+    pub waypoints_parsed: usize,
+    pub fixes_interpolated: usize,
+    pub fixes_played: usize,
+    pub capped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_fix: Option<GeoFix>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fix: Option<GeoFix>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TalkBackSweepReport {
+    pub duration_ms: u64,
+    pub announcements: Vec<HelperEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_report: Option<AudioVerificationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<VoiceTranscript>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_error: Option<String>,
+}
+
+async fn prepare_voice_input(req: &VoiceSpeakRequest) -> Result<(Pcm16Buffer, String)> {
+    const TARGET_RATE: u32 = 16_000;
+    let sources_set = usize::from(req.text.is_some())
+        + usize::from(req.wav_path.is_some())
+        + usize::from(req.tone_hz.is_some());
+    if sources_set == 0 {
+        bail!("voice_speak requires one of text, wav_path, or tone_hz");
+    }
+    if sources_set > 1 {
+        bail!("voice_speak accepts only one input source at a time (text, wav_path, or tone_hz)");
+    }
+
+    let (raw, label) = if let Some(text) = req.text.clone() {
+        let provider = req.provider.clone();
+        let voice = req.voice.clone();
+        let synth = tokio::task::spawn_blocking(move || {
+            synthesize_speech(&text, provider.as_deref(), voice.as_deref(), TARGET_RATE)
+        })
+        .await
+        .map_err(|e| anyhow!("TTS task panicked: {e}"))??;
+        (synth.audio, format!("tts:{}", synth.provider))
+    } else if let Some(path) = req.wav_path.as_deref() {
+        let wav_bytes = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("failed to read WAV file {}", path.display()))?;
+        let decoded = decode_wav(&wav_bytes)?;
+        (decoded, format!("wav:{}", path.display()))
+    } else {
+        let hz = req.tone_hz.expect("checked sources_set == 1");
+        let dur_ms = req.duration_ms.unwrap_or(1_000).clamp(50, 30_000);
+        let tone = generate_sine_tone(hz, dur_ms, TARGET_RATE, 0.5);
+        (tone, format!("tone:{hz:.1}Hz/{dur_ms}ms"))
+    };
+
+    let mono = to_mono(&raw);
+    let mut normalized = resample_mono(&mono, TARGET_RATE);
+    if let Some(pad) = req.pad_ms.filter(|&ms| ms > 0) {
+        normalized = pad_silence(&normalized, pad, pad);
+    }
+    if let Some(snr_db) = req.snr_db {
+        normalized = mix_white_noise_snr_db(&normalized, snr_db, 0x5041_505A_0001);
+    }
+    if normalized.is_empty() {
+        bail!("prepared audio input is empty");
+    }
+    Ok((normalized, label))
+}
+
+async fn run_android_policy_speak(
+    dev: &AndroidDevice,
+    pcm: &Pcm16Buffer,
+    req: &VoiceSpeakRequest,
+    reply_ms: u32,
+) -> Result<(String, Option<Pcm16Buffer>)> {
+    let uid = match req.package.as_deref() {
+        Some(pkg) => dev.resolve_package_uid(pkg).await?,
+        None => None,
+    };
+    let inject_dur_ms = pcm.duration_ms();
+    let total_expected_ms = inject_dur_ms
+        .saturating_add(if req.listen_reply {
+            u64::from(reply_ms)
+        } else {
+            0
+        })
+        .saturating_add(10_000);
+    let max_secs = (total_expected_ms / 1000).clamp(10, 60) as u32;
+
+    if req.listen_reply {
+        dev.start_audio_duplex(
+            AudioUsage::All,
+            AudioCapturePreset::All,
+            pcm.sample_rate,
+            uid,
+            max_secs,
+        )
+        .await
+        .context("failed to start Android AudioPolicy duplex session")?;
+    } else {
+        dev.start_audio_inject(
+            AudioCapturePreset::All,
+            pcm.sample_rate,
+            pcm.channels,
+            uid,
+            max_secs,
+        )
+        .await
+        .context("failed to start Android AudioPolicy inject session")?;
+    }
+
+    // ALWAYS call `dev.stop_audio()` on every exit path (success or error) so mic/speaker routing restores.
+    let stream_res: Result<(String, Option<Pcm16Buffer>)> = async {
+        let stream = dev
+            .connect_audio_stream()
+            .await
+            .context("failed to connect to localabstract:papz_mobile_audio")?;
+        // Append 60ms trailing silence so on-device AudioTrack drains cleanly before teardown.
+        // Do NOT call TCP `shutdown()` on ADB `localabstract:` streams: ADB's A_CLSE tears down
+        // both directions immediately instead of supporting TCP half-close.
+        let mut pcm_bytes = pcm_i16_to_le_bytes(&pcm.samples);
+        let trailing_silence_bytes =
+            (u64::from(pcm.sample_rate) * u64::from(pcm.channels) * 60 / 1000 * 2) as usize;
+        pcm_bytes.resize(pcm_bytes.len() + trailing_silence_bytes, 0u8);
+        let hdr = Pma1Header::new(pcm.sample_rate, pcm.channels);
+
+        if req.listen_reply {
+            let (mut read_half, mut write_half) = stream.into_split();
+            let write_done = Arc::new(Notify::new());
+            let write_done_rx = Arc::clone(&write_done);
+
+            let writer = async move {
+                hdr.write_async(&mut write_half).await?;
+                write_half.write_all(&pcm_bytes).await?;
+                write_half.flush().await?;
+                // Wait for paced on-device playback + trailing silence before starting reply window,
+                // and keep `write_half` open until `reader` completes.
+                let play_wait =
+                    Duration::from_millis(inject_dur_ms.saturating_add(60).min(60_000));
+                tokio::time::sleep(play_wait).await;
+                write_done.notify_one();
+                Ok::<tokio::net::tcp::OwnedWriteHalf, anyhow::Error>(write_half)
+            };
+
+            let max_total_ms = inject_dur_ms
+                .saturating_add(u64::from(reply_ms))
+                .saturating_add(3_000);
+            let reader = async move {
+                let server_hdr = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Pma1Header::read_async(&mut read_half),
+                )
+                .await
+                .map_err(|_| anyhow!("timed out waiting for duplex server PMA1 header"))??;
+
+                let mut captured = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let hard_deadline = Instant::now() + Duration::from_millis(max_total_ms);
+                let mut reply_deadline: Option<Instant> = None;
+                let mut notified = std::pin::pin!(write_done_rx.notified());
+
+                loop {
+                    let active_deadline = match reply_deadline {
+                        Some(d) => d.min(hard_deadline),
+                        None => hard_deadline,
+                    };
+                    let remaining = active_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    if reply_deadline.is_none() {
+                        tokio::select! {
+                            _ = &mut notified => {
+                                reply_deadline = Some(Instant::now() + Duration::from_millis(u64::from(reply_ms)));
+                            }
+                            res = tokio::time::timeout(remaining, read_half.read(&mut chunk)) => {
+                                match res {
+                                    Ok(Ok(0)) | Err(_) => break,
+                                    Ok(Ok(n)) => captured.extend_from_slice(&chunk[..n]),
+                                    Ok(Err(e)) => return Err(anyhow!(e)),
+                                }
+                            }
+                        }
+                    } else {
+                        match tokio::time::timeout(remaining, read_half.read(&mut chunk)).await {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => captured.extend_from_slice(&chunk[..n]),
+                            Ok(Err(e)) => return Err(anyhow!(e)),
+                        }
+                    }
+                }
+
+                Ok::<Pcm16Buffer, anyhow::Error>(Pcm16Buffer {
+                    sample_rate: server_hdr.sample_rate,
+                    channels: server_hdr.channels,
+                    samples: le_bytes_to_pcm_i16(&captured),
+                })
+            };
+
+            let (write_res, read_res) = tokio::join!(writer, reader);
+            let _keep_write_open = write_res?;
+            let reply_pcm = read_res?;
+            let detail = format!(
+                "duplex injected {}ms ({} samples) and captured {}ms reply via Android AudioPolicy",
+                inject_dur_ms,
+                pcm.samples.len(),
+                reply_pcm.duration_ms()
+            );
+            Ok((detail, Some(reply_pcm)))
+        } else {
+            let mut stream = stream;
+            hdr.write_async(&mut stream).await?;
+            stream.write_all(&pcm_bytes).await?;
+            stream.flush().await?;
+            // Keep tunnel open while paced AudioBridge playback + trailing silence completes.
+            let play_wait = Duration::from_millis(inject_dur_ms.saturating_add(120).min(60_000));
+            tokio::time::sleep(play_wait).await;
+            drop(stream);
+            let detail = format!(
+                "injected {}ms ({} samples) via Android AudioPolicy",
+                inject_dur_ms,
+                pcm.samples.len()
+            );
+            Ok((detail, None))
+        }
+    }
+    .await;
+
+    let _ = dev.stop_audio().await;
+    stream_res
+}
+
+async fn read_pcm_for_duration<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    duration: Duration,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + duration;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, reader.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => out.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => return Err(anyhow!(e)),
+        }
+    }
+    Ok(out)
+}
+
+async fn finalize_captured_audio(
+    pcm: &Pcm16Buffer,
+    verify_tone_hz: Option<f64>,
+    save_wav: Option<&Path>,
+    transcribe: bool,
+    stt_provider: Option<&str>,
+) -> Result<(
+    Option<AudioVerificationReport>,
+    Option<PathBuf>,
+    Option<VoiceTranscript>,
+    Option<String>,
+)> {
+    let report = analyze_audio(pcm, verify_tone_hz);
+    let wav_path = if let Some(path) = save_wav {
+        let wav_bytes = encode_wav(pcm);
+        save_output_bytes(path, &wav_bytes)?;
+        Some(path.to_path_buf())
+    } else {
+        None
+    };
+
+    let (transcript, transcript_error) = if transcribe {
+        let buf_clone = pcm.clone();
+        let prov = stt_provider.map(ToString::to_string);
+        match tokio::task::spawn_blocking(move || transcribe_audio(&buf_clone, prov.as_deref()))
+            .await
+        {
+            Ok(Ok(t)) => (Some(t), None),
+            Ok(Err(e)) => (None, Some(e.to_string())),
+            Err(e) => (None, Some(format!("STT task panicked: {e}"))),
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok((Some(report), wav_path, transcript, transcript_error))
+}
+
+fn extract_base64_field(val: &serde_json::Value) -> Option<&str> {
+    for key in ["pcm_base64", "audio_base64", "data", "pcm"] {
+        if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    if let Some(res) = val.get("result") {
+        for key in ["pcm_base64", "audio_base64", "data", "pcm"] {
+            if let Some(s) = res.get(key).and_then(serde_json::Value::as_str) {
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_image_mime(path: &Path, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn build_host_audio_hint(serial: &str, tier_notes: &[String]) -> String {
+    let notes = if tier_notes.is_empty() {
+        String::new()
+    } else {
+        format!(" Prior tiers: [{}].", tier_notes.join("; "))
+    };
+    format!(
+        "HostAudio fallback for '{serial}': attach a USB-C UAC2 audio dongle/loopback cable (or Linux/macOS PipeWire/BlackHole bridge to an Android USB-C mic adapter) and route 16 kHz mono WAV output to the device microphone input.{notes}"
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
