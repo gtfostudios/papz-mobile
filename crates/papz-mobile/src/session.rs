@@ -36,8 +36,8 @@ use papz_mobile_ios::{
     parse_mobileprovision_expiry, parse_mobileprovision_expiry_at, product_type_default_scale,
     scale_rect_pt_to_px, simctl as ios_simctl, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain,
     IosCapabilities, IosDevice, IosDeviceDetails, IosDisplayBackend, IosInputBackend, IosSimulator,
-    IosTarget, IosVoiceSttBackend, LockdownClient, PapzIosRunnerClient, PrivacyAction,
-    RunnerHealth, SimAppearance, UsbmuxEndpoint, DDI_TRAIN_IOS17_18_BUILD,
+    IosTarget, IosVoiceSttBackend, LockdownClient, NativeUiStyle, PapzIosRunnerClient,
+    PrivacyAction, RunnerHealth, SimAppearance, UsbmuxEndpoint, DDI_TRAIN_IOS17_18_BUILD,
     DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT, LOCKDOWN_PORT, PAPZ_IOS_DDI_DIR_ENV,
     USBMUXD_ADDR_ENV,
 };
@@ -4052,9 +4052,12 @@ impl MobileSession {
     }
 
     /// Runs an automated mobile QA sweep across (light/dark) × font_scales (and optional isolated
-    /// virtual displays), disabling global animations during the sweep, emitting a `piccy` contact
-    /// sheet PNG + standalone zero-CDN HTML5 QA report, and always restoring display + animation
-    /// scales and tearing down every created virtual display afterward.
+    /// virtual displays on Android), emitting a `piccy` contact sheet PNG + standalone zero-CDN
+    /// HTML5 QA report. On Android, disables global animations during the sweep and always restores
+    /// display + animation scales and tears down virtual displays afterward. On iOS, attempts native
+    /// appearance toggling (`simctl` / iOS 26+ CoreDevice) with non-fatal notes on unsupported
+    /// physical targets, deduplicates unsupported font scales, captures settled Retina screenshots,
+    /// and runs Apple HIG 44pt / VoiceOver audits without touching ADB.
     #[allow(clippy::too_many_arguments)]
     pub async fn qa_matrix(
         &mut self,
@@ -4066,95 +4069,266 @@ impl MobileSession {
         strict_density: bool,
         virtual_displays: &[VirtualDisplaySpec],
     ) -> Result<QaMatrixReport> {
-        let dev = self.active_device(serial_override).await?;
-        self.enforce_mutation_policy("qa_matrix", &dev).await?;
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_mutation_policy_driver("qa_matrix", &driver)
+            .await?;
         std::fs::create_dir_all(out_dir)?;
 
-        // 1. Save current animation scales, active display, and foreground app before sweeping.
-        let saved_scales = dev.get_animation_scales().await.ok();
-        let prev_display_id = self.active_display_id();
-        let fg_before = dev
-            .foreground_app()
-            .await
-            .ok()
-            .flatten()
-            .map(|(pkg, _)| pkg);
-        let _ = dev.set_animations_enabled(false).await;
+        match driver {
+            ActiveDriver::Ios(ios) => {
+                self.qa_matrix_ios(
+                    &ios,
+                    out_dir,
+                    font_scales,
+                    html_out,
+                    include_wcag,
+                    strict_density,
+                    virtual_displays,
+                )
+                .await
+            }
+            ActiveDriver::Android(dev) => {
+                // 1. Save current animation scales, active display, and foreground app before sweeping.
+                let saved_scales = dev.get_animation_scales().await.ok();
+                let prev_display_id = self.active_display_id();
+                let fg_before = dev
+                    .foreground_app()
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(pkg, _)| pkg);
+                let _ = dev.set_animations_enabled(false).await;
 
-        // 2. Sweep across either isolated virtual displays or the current active display.
-        let sweep_res: Result<(Vec<QaMatrixEntry>, Vec<ContactTile>, Vec<QaCaseReport>)> = async {
-            let mut entries = Vec::new();
-            let mut tiles = Vec::new();
-            let mut cases = Vec::new();
+                // 2. Sweep across either isolated virtual displays or the current active display.
+                let sweep_res: Result<(Vec<QaMatrixEntry>, Vec<ContactTile>, Vec<QaCaseReport>)> =
+                    async {
+                        let mut entries = Vec::new();
+                        let mut tiles = Vec::new();
+                        let mut cases = Vec::new();
 
-            if virtual_displays.is_empty() {
-                for &dark in &[false, true] {
-                    let _ = dev.set_dark_mode(dark).await;
-                    for &scale in font_scales {
-                        self.run_qa_matrix_cell(
-                            &dev,
-                            out_dir,
-                            dark,
-                            scale,
-                            include_wcag,
-                            strict_density,
-                            None,
-                            &mut entries,
-                            &mut tiles,
-                            &mut cases,
-                        )
-                        .await?;
-                    }
-                }
-            } else {
-                for spec in virtual_displays {
-                    let vp_label = format!("{}x{}@{}", spec.width, spec.height, spec.density_dpi);
-                    let vd_id = self.create_virtual_display(None, spec, true).await?;
-                    let vd_res: Result<()> = async {
-                        if let Some(pkg) = fg_before.as_deref() {
-                            let _ = dev.launch_on_display(pkg, None, vd_id).await;
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                        for &dark in &[false, true] {
-                            let _ = dev.set_dark_mode(dark).await;
-                            for &scale in font_scales {
-                                self.run_qa_matrix_cell(
-                                    &dev,
-                                    out_dir,
-                                    dark,
-                                    scale,
-                                    include_wcag,
-                                    strict_density,
-                                    Some(vp_label.as_str()),
-                                    &mut entries,
-                                    &mut tiles,
-                                    &mut cases,
-                                )
-                                .await?;
+                        if virtual_displays.is_empty() {
+                            for &dark in &[false, true] {
+                                let _ = dev.set_dark_mode(dark).await;
+                                for &scale in font_scales {
+                                    self.run_qa_matrix_cell(
+                                        &dev,
+                                        out_dir,
+                                        dark,
+                                        scale,
+                                        include_wcag,
+                                        strict_density,
+                                        None,
+                                        &mut entries,
+                                        &mut tiles,
+                                        &mut cases,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        } else {
+                            for spec in virtual_displays {
+                                let vp_label =
+                                    format!("{}x{}@{}", spec.width, spec.height, spec.density_dpi);
+                                let vd_id =
+                                    self.create_virtual_display(None, spec, true).await?;
+                                let vd_res: Result<()> = async {
+                                    if let Some(pkg) = fg_before.as_deref() {
+                                        let _ = dev.launch_on_display(pkg, None, vd_id).await;
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                    }
+                                    for &dark in &[false, true] {
+                                        let _ = dev.set_dark_mode(dark).await;
+                                        for &scale in font_scales {
+                                            self.run_qa_matrix_cell(
+                                                &dev,
+                                                out_dir,
+                                                dark,
+                                                scale,
+                                                include_wcag,
+                                                strict_density,
+                                                Some(vp_label.as_str()),
+                                                &mut entries,
+                                                &mut tiles,
+                                                &mut cases,
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                                .await;
+                                // Guarantee virtual display teardown on both success and error paths.
+                                let _ = self.destroy_virtual_display(None, vd_id).await;
+                                vd_res?;
                             }
                         }
-                        Ok(())
+                        Ok((entries, tiles, cases))
                     }
                     .await;
-                    // Guarantee virtual display teardown on both success and error paths.
-                    let _ = self.destroy_virtual_display(None, vd_id).await;
-                    vd_res?;
+
+                // 3. Always restore active display binding, display defaults, and saved animation scales.
+                self.set_active_display(prev_display_id);
+                let _ = dev.set_font_scale(1.0).await;
+                let _ = dev.set_dark_mode(false).await;
+                if let Some(scales) = saved_scales {
+                    let _ = dev.set_animation_scales(scales).await;
                 }
+                let (entries, tiles, cases) = sweep_res?;
+
+                // 4. Emit piccy contact sheet PNG and standalone zero-CDN HTML5 report.
+                let mut contact_sheet_bytes = None;
+                let mut contact_sheet_path = None;
+                if !tiles.is_empty() {
+                    if let Ok(sheet_png) = build_contact_sheet(&tiles, 2, 540) {
+                        let sheet_path = out_dir.join("contact_sheet.png");
+                        save_output_bytes(&sheet_path, &sheet_png)?;
+                        contact_sheet_bytes = Some(sheet_png);
+                        contact_sheet_path = Some(sheet_path);
+                    }
+                }
+
+                let health = dev.collect_system_health().await.ok();
+                let telemetry = health.map(|h| QaTelemetryMetrics {
+                    battery_percent: h.battery_level_pct,
+                    ..QaTelemetryMetrics::default()
+                });
+                let fg_pkg = self
+                    .last_snapshot()
+                    .and_then(|s| s.package.clone())
+                    .or(fg_before);
+                let target_html_path = html_out
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| out_dir.join("qa_report.html"));
+                let html_data = QaHtmlReportData {
+                    title: "papz-mobile QA Matrix Report".to_string(),
+                    generated_at: Some(format!("unix:{}", now_unix_secs())),
+                    device_serial: Some(dev.serial().to_string()),
+                    device_model: None,
+                    app_package: fg_pkg,
+                    os_version: None,
+                    contact_sheet_bytes,
+                    telemetry,
+                    cases,
+                };
+                let html = render_qa_html_report(&html_data);
+                save_output_bytes(&target_html_path, html.as_bytes())?;
+
+                Ok(QaMatrixReport {
+                    entries,
+                    contact_sheet_path,
+                    html_report_path: Some(target_html_path),
+                    notes: Vec::new(),
+                })
             }
-            Ok((entries, tiles, cases))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn qa_matrix_ios(
+        &mut self,
+        ios: &IosDevice,
+        out_dir: &Path,
+        font_scales: &[f32],
+        html_out: Option<&Path>,
+        include_wcag: bool,
+        strict_density: bool,
+        virtual_displays: &[VirtualDisplaySpec],
+    ) -> Result<QaMatrixReport> {
+        let mut report_notes: Vec<String> = Vec::new();
+
+        // 1. Record non-fatal notes for Android-only options (virtual displays, font_scale).
+        if !virtual_displays.is_empty() {
+            report_notes.push(
+                "iOS does not support Android virtual displays; running QA matrix against active iOS display."
+                    .to_string(),
+            );
+        }
+
+        let has_non_default_scale = font_scales.iter().any(|s| (*s - 1.0).abs() > 0.01);
+        let font_scale_note = if has_non_default_scale || font_scales.len() > 1 {
+            let requested: Vec<String> = font_scales.iter().map(|s| format!("{s:.2}x")).collect();
+            let note = format!(
+                "iOS Dynamic Type font scaling cannot be toggled programmatically (requested: {}); deduplicated to 1.00x.",
+                requested.join(", ")
+            );
+            report_notes.push(note.clone());
+            Some(note)
+        } else {
+            None
+        };
+
+        // 2. Capture initial UI appearance (best-effort; only available on iOS 26/27+ CoreDevice).
+        let saved_style = ios.get_ui_style().await.ok();
+        let mut any_style_toggled = false;
+        let mut style_unsupported_recorded = false;
+
+        let mut entries = Vec::new();
+        let mut tiles = Vec::new();
+        let mut cases = Vec::new();
+
+        // 3. Sweep light/dark appearance cells at deduplicated 1.00x scale.
+        let sweep_res: Result<()> = async {
+            for &dark in &[false, true] {
+                let style = if dark {
+                    NativeUiStyle::Dark
+                } else {
+                    NativeUiStyle::Light
+                };
+                let mut cell_notes: Vec<String> = Vec::new();
+                match ios.set_ui_style(style).await {
+                    Ok(()) => {
+                        any_style_toggled = true;
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    Err(err) => {
+                        let note = format!(
+                            "system appearance toggle to {} unsupported on this iOS target ({err}); captured current appearance",
+                            if dark { "dark" } else { "light" }
+                        );
+                        cell_notes.push(note);
+                        if !style_unsupported_recorded {
+                            style_unsupported_recorded = true;
+                            report_notes.push(format!(
+                                "iOS system light/dark theme toggle unsupported on this target ({err}); cells captured with current system appearance."
+                            ));
+                        }
+                    }
+                }
+                if let Some(fs_note) = font_scale_note.as_deref() {
+                    cell_notes.push(fs_note.to_string());
+                }
+
+                let cell_note = if cell_notes.is_empty() {
+                    None
+                } else {
+                    Some(cell_notes.join("; "))
+                };
+
+                self.run_qa_matrix_cell_ios(
+                    out_dir,
+                    dark,
+                    1.0,
+                    include_wcag,
+                    strict_density,
+                    cell_note,
+                    &mut entries,
+                    &mut tiles,
+                    &mut cases,
+                )
+                .await?;
+            }
+            Ok(())
         }
         .await;
 
-        // 3. Always restore active display binding, display defaults, and saved animation scales.
-        self.set_active_display(prev_display_id);
-        let _ = dev.set_font_scale(1.0).await;
-        let _ = dev.set_dark_mode(false).await;
-        if let Some(scales) = saved_scales {
-            let _ = dev.set_animation_scales(scales).await;
+        // 4. Restore prior iOS appearance only if we successfully toggled it during the sweep.
+        if any_style_toggled {
+            let restore = saved_style.unwrap_or(NativeUiStyle::Light);
+            let _ = ios.set_ui_style(restore).await;
         }
-        let (entries, tiles, cases) = sweep_res?;
+        sweep_res?;
 
-        // 4. Emit piccy contact sheet PNG and standalone zero-CDN HTML5 report.
+        // 5. Emit piccy contact sheet PNG and standalone zero-CDN HTML5 report without touching ADB.
         let mut contact_sheet_bytes = None;
         let mut contact_sheet_path = None;
         if !tiles.is_empty() {
@@ -4166,25 +4340,35 @@ impl MobileSession {
             }
         }
 
-        let health = dev.collect_system_health().await.ok();
-        let telemetry = health.map(|h| QaTelemetryMetrics {
-            battery_percent: h.battery_level_pct,
-            ..QaTelemetryMetrics::default()
-        });
+        let runner_health = ios
+            .runner_client()
+            .with_timeout(Duration::from_secs(2))
+            .health()
+            .await
+            .ok();
         let fg_pkg = self
             .last_snapshot()
             .and_then(|s| s.package.clone())
-            .or(fg_before);
+            .or_else(|| runner_health.as_ref().and_then(|h| h.bundle_id.clone()));
+        let telemetry = TelemetryExt::collect_telemetry(ios, fg_pkg.as_deref())
+            .await
+            .ok()
+            .map(|t| QaTelemetryMetrics {
+                memory_used_mb: t.total_pss_kb.map(|kb| kb / 1024),
+                frame_jank_percent: t.janky_frame_pct.map(f64::from),
+                ..QaTelemetryMetrics::default()
+            });
+
         let target_html_path = html_out
             .map(Path::to_path_buf)
             .unwrap_or_else(|| out_dir.join("qa_report.html"));
         let html_data = QaHtmlReportData {
-            title: "papz-mobile QA Matrix Report".to_string(),
+            title: "papz-mobile QA Matrix Report (iOS)".to_string(),
             generated_at: Some(format!("unix:{}", now_unix_secs())),
-            device_serial: Some(dev.serial().to_string()),
-            device_model: None,
+            device_serial: Some(ios.serial().to_string()),
+            device_model: runner_health.as_ref().and_then(|h| h.device_model.clone()),
             app_package: fg_pkg,
-            os_version: None,
+            os_version: runner_health.as_ref().and_then(|h| h.os_version.clone()),
             contact_sheet_bytes,
             telemetry,
             cases,
@@ -4196,7 +4380,89 @@ impl MobileSession {
             entries,
             contact_sheet_path,
             html_report_path: Some(target_html_path),
+            notes: report_notes,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_qa_matrix_cell_ios(
+        &mut self,
+        out_dir: &Path,
+        dark: bool,
+        scale: f32,
+        include_wcag: bool,
+        strict_density: bool,
+        cell_note: Option<String>,
+        entries: &mut Vec<QaMatrixEntry>,
+        tiles: &mut Vec<ContactTile>,
+        cases: &mut Vec<QaCaseReport>,
+    ) -> Result<()> {
+        let case_t0 = Instant::now();
+        let theme = if dark { "dark" } else { "light" };
+        let scale_slug = format!("{scale:.2}").replace('.', "_");
+        let file_name = format!("{theme}_scale_{scale_slug}.webp");
+        let case_id = format!("ios-{theme}-{scale_slug}");
+        let case_title = format!("iOS {theme} theme @ {scale:.2}x");
+
+        let shot_path = out_dir.join(file_name);
+        // Uses `capture_raw_png(_, true)` -> `DeviceDriver::capture_screenshot_png(ios, None)` with dHash settling.
+        let img = self
+            .screenshot(None, Some("webp"), None, None, true, Some(&shot_path))
+            .await?;
+        let report = self
+            .audit_with_options(
+                None,
+                AuditOptions {
+                    include_wcag,
+                    strict_density,
+                },
+            )
+            .await?;
+        let status = if report.errors > 0 {
+            QaCaseStatus::Fail
+        } else if report.warnings > 0 {
+            QaCaseStatus::Warn
+        } else {
+            QaCaseStatus::Pass
+        };
+        let tile_label = format!(
+            "iOS {theme} {scale:.2}x ({}E/{}W)",
+            report.errors, report.warnings
+        );
+        tiles.push(ContactTile::new(tile_label, img.bytes.clone()));
+        cases.push(QaCaseReport {
+            id: case_id,
+            title: case_title,
+            status,
+            summary: Some(format!(
+                "{}x{}, {} errors, {} warnings, {} WCAG checks",
+                img.width,
+                img.height,
+                report.errors,
+                report.warnings,
+                report.wcag_checks.len()
+            )),
+            duration_ms: Some(case_t0.elapsed().as_millis() as u64),
+            ssim: None,
+            screenshot_bytes: Some(img.bytes.clone()),
+            screenshot_mime: Some(img.mime_type.to_string()),
+            diff_strip_bytes: None,
+            findings: report.findings,
+            wcag_checks: report.wcag_checks,
+            notes: cell_note.clone(),
+        });
+        entries.push(QaMatrixEntry {
+            theme: theme.to_string(),
+            font_scale: scale,
+            viewport: None,
+            screenshot_path: shot_path,
+            width: img.width,
+            height: img.height,
+            errors: report.errors,
+            warnings: report.warnings,
+            note: cell_note,
+        });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4292,6 +4558,7 @@ impl MobileSession {
             height: img.height,
             errors: report.errors,
             warnings: report.warnings,
+            note: None,
         });
         Ok(())
     }
@@ -5905,6 +6172,8 @@ pub struct QaMatrixReport {
     pub contact_sheet_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub html_report_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -5945,6 +6214,8 @@ pub struct QaMatrixEntry {
     pub height: u32,
     pub errors: usize,
     pub warnings: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -9223,5 +9494,224 @@ mod tests {
             .contains("missing"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qa_matrix_runs_cleanly_on_mock_ios_without_touching_adb() {
+        use std::io::Cursor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. Mock ADB listener that MUST receive zero connections during the entire iOS QA matrix.
+        let adb_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock adb");
+        let adb_addr = adb_listener.local_addr().expect("adb addr");
+        let adb_hits = Arc::new(AtomicUsize::new(0));
+        let adb_hits_srv = Arc::clone(&adb_hits);
+        let mock_adb = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = adb_listener.accept().await {
+                adb_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 64];
+                let _ = sock.read(&mut buf).await;
+            }
+        });
+
+        // 2. Synthesize a 384x512 px Retina PNG (192x256 pt @ 2.0x scale).
+        let img = image::RgbaImage::from_pixel(384, 512, image::Rgba([24, 24, 27, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode mock iOS PNG");
+        let png_bytes = Arc::new(png_bytes);
+
+        let ios_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ios runner");
+        let ios_addr = ios_listener.local_addr().expect("ios addr");
+        let ios_hits = Arc::new(AtomicUsize::new(0));
+        let ios_hits_srv = Arc::clone(&ios_hits);
+        let png_srv = Arc::clone(&png_bytes);
+
+        let mock_ios = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = ios_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&ios_hits_srv);
+                let png = Arc::clone(&png_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let target = parts.next().unwrap_or("/");
+                    let path = target.split('?').next().unwrap_or(target);
+                    hits.fetch_add(1, Ordering::SeqCst);
+
+                    let (content_type, resp_body): (&str, Vec<u8>) = match (method, path) {
+                        ("GET", "/health") => (
+                            "application/json",
+                            serde_json::json!({
+                                "ok": true,
+                                "service": "papz-ios-runner",
+                                "version": "0.2.0",
+                                "bundle_id": "com.example.iosapp",
+                                "os_version": "17.7.11",
+                                "device_model": "iPad7,5",
+                                "orientation": "portrait",
+                                "screen_width": 192,
+                                "screen_height": 256,
+                                "scale_factor": 2.0
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        ("GET", "/snapshot") => (
+                            "application/json",
+                            serde_json::json!({
+                                "bundle_id": "com.example.iosapp",
+                                "screen_width": 192,
+                                "screen_height": 256,
+                                "scale_factor": 2.0,
+                                "root": {
+                                    "element_type": "XCUIElementTypeApplication",
+                                    "frame": { "x": 0, "y": 0, "width": 192, "height": 256 },
+                                    "children": [
+                                        {
+                                            "element_type": "XCUIElementTypeButton",
+                                            "identifier": "tiny_btn",
+                                            "label": "Tiny",
+                                            "enabled": true,
+                                            "hittable": true,
+                                            "frame": { "x": 20, "y": 40, "width": 80, "height": 28 },
+                                            "children": []
+                                        }
+                                    ]
+                                }
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        ("GET", "/screenshot") => ("image/png", (*png).clone()),
+                        ("GET", "/telemetry") => (
+                            "application/json",
+                            serde_json::json!({
+                                "package": "com.example.iosapp",
+                                "janky_frame_pct": 1.2,
+                                "total_pss_kb": 65536,
+                                "recent_crashes": 0
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ),
+                        _ => ("application/json", b"{\"ok\":true}".to_vec()),
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "papz-ios-qa-matrix-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let mut cfg = MobileConfig::default();
+        cfg.adb.host = adb_addr.ip().to_string();
+        cfg.adb.port = adb_addr.port();
+        cfg.ios.runner_addr = Some(ios_addr.to_string());
+        cfg.capture.settle_quiet_ms = 20;
+        cfg.capture.settle_timeout_ms = 100;
+
+        let mut sess = MobileSession::new(cfg, None).expect("new session");
+        sess.set_broker_managed(true);
+
+        // 3. Read-only policy must block qa_matrix cleanly on iOS without calling ADB.
+        sess.policy.read_only = true;
+        assert!(sess
+            .qa_matrix(None, &out_dir, &[1.0, 1.3], None, false, false, &[])
+            .await
+            .is_err());
+        sess.policy.read_only = false;
+
+        // 4. Full iOS qa_matrix run with non-1.0 font scales (must deduplicate to 1.00x with notes).
+        let report = sess
+            .qa_matrix(None, &out_dir, &[1.0, 1.3], None, false, false, &[])
+            .await
+            .expect("iOS qa_matrix must succeed cleanly");
+
+        // Light + Dark cells captured at deduplicated 1.00x font scale.
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].theme, "light");
+        assert_eq!(report.entries[1].theme, "dark");
+        for entry in &report.entries {
+            assert!((entry.font_scale - 1.0).abs() < 0.01);
+            assert!(entry.screenshot_path.exists());
+            // 80x28pt button violates Apple HIG minimum target size -> audit flags error.
+            assert!(
+                entry.errors >= 1,
+                "expected Apple HIG tap-target audit error on 80x28pt button, got {entry:?}"
+            );
+            let cell_note = entry
+                .note
+                .as_deref()
+                .expect("expected non-fatal note on DirectRunner cell");
+            assert!(cell_note.contains("unsupported"));
+            assert!(cell_note.contains("Dynamic Type"));
+        }
+
+        // Report-level non-fatal notes explain both theme toggle and font-scale deduplication.
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("Dynamic Type") && n.contains("1.30x")),
+            "expected Dynamic Type note in {:?}",
+            report.notes
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("light/dark theme toggle unsupported")),
+            "expected theme toggle note in {:?}",
+            report.notes
+        );
+
+        let sheet_path = report
+            .contact_sheet_path
+            .as_deref()
+            .expect("contact sheet PNG must be generated");
+        assert!(sheet_path.exists());
+
+        let html_path = report
+            .html_report_path
+            .as_deref()
+            .expect("HTML QA report must be generated");
+        assert!(html_path.exists());
+        let html = std::fs::read_to_string(html_path).expect("read qa_report.html");
+        assert!(html.contains("iPad7,5"));
+        assert!(html.contains("17.7.11"));
+        assert!(html.contains("com.example.iosapp"));
+
+        assert!(ios_hits.load(Ordering::SeqCst) >= 4);
+        assert_eq!(
+            adb_hits.load(Ordering::SeqCst),
+            0,
+            "iOS qa_matrix must never touch ADB"
+        );
+
+        mock_adb.abort();
+        mock_ios.abort();
+        let _ = std::fs::remove_dir_all(&out_dir);
     }
 }
