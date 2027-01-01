@@ -8,10 +8,46 @@ SERIAL="${ANDROID_SERIAL:-}"
 COMPANION_PKG="com.gtfostudios.papzmobile.beta"
 SCREEN_TIMEOUT_MS=120000
 BRIGHTNESS_LEVEL=55
+DEBLOAT_LAB=false
+RESTORE_LAB=false
+
+# Tier 2 device-local lab debloat lists (zero Google Account cloud mutations).
+# NEVER add com.google.android.gms, com.android.vending, or any com.gtfostudios.* package here.
+LAB_DISABLE_PKGS=(
+    com.google.android.apps.magazines
+    com.google.android.googlequicksearchbox
+    com.google.android.gm
+    com.google.android.apps.youtube.music
+    com.google.android.apps.photos
+    com.google.android.calendar
+    com.google.android.keep
+    com.google.android.apps.weather
+    com.google.android.apps.tips
+    com.google.android.apps.wellbeing
+    com.google.android.apps.walletnfcrel
+    com.google.android.apps.chromecast.app
+    com.google.android.apps.docs
+    com.google.android.apps.docs.editors.docs
+    com.google.android.apps.pixel.relationships
+    com.google.android.apps.pixel.creativeassistant
+    com.google.android.apps.pixel.familyspace
+)
+
+# Kept enabled for intent/WebView/device testing, but silenced locally via appops + permission revoke.
+LAB_SILENCE_PKGS=(
+    com.google.android.apps.maps
+    com.google.android.youtube
+    com.android.chrome
+    com.google.android.apps.messaging
+    com.google.android.pixel.setupwizard
+    com.google.android.setupwizard
+    com.google.android.settings.intelligence
+    com.google.android.apps.dreamliner
+)
 
 usage() {
     cat <<'EOF'
-Usage: provision-android-dev.sh [-s <serial>] [--companion-pkg <pkg>]
+Usage: provision-android-dev.sh [-s <serial>] [--companion-pkg <pkg>] [--debloat-lab | --restore-lab]
 
 Idempotently configures a dedicated Android dev device for touchless papz-mobile
 automation, OLED burn-in protection, quiet desk operation, and background stability.
@@ -21,6 +57,11 @@ Options:
                                 $ANDROID_SERIAL or the sole connected ADB device.
   --companion-pkg <pkg>         Companion package to Doze-whitelist
                                 (default: com.gtfostudios.papzmobile.beta).
+  --debloat-lab                 Also apply Tier 2 device-local consumer debloat (pm disable-user)
+                                and local notification silencing (keeps gms, vending, maps,
+                                youtube, chrome, and com.gtfostudios.* enabled).
+  --restore-lab                 Re-enable Tier 2 debloated packages and reset POST_NOTIFICATION
+                                appops back to default, then exit.
   -h, --help                    Show this help message.
 EOF
 }
@@ -43,6 +84,14 @@ while [[ $# -gt 0 ]]; do
             COMPANION_PKG="$2"
             shift 2
             ;;
+        --debloat-lab)
+            DEBLOAT_LAB=true
+            shift
+            ;;
+        --restore-lab)
+            RESTORE_LAB=true
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -54,6 +103,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${DEBLOAT_LAB}" == "true" && "${RESTORE_LAB}" == "true" ]]; then
+    echo "ERROR: --debloat-lab and --restore-lab are mutually exclusive." >&2
+    exit 2
+fi
 
 PAPZ_BIN=""
 if command -v papz-mobile >/dev/null 2>&1; then
@@ -91,6 +145,88 @@ adb_sh() {
 if [[ "$(adb -s "${SERIAL}" get-state 2>/dev/null || true)" != "device" ]]; then
     echo "ERROR: ADB device '${SERIAL}' is not in 'device' state." >&2
     exit 1
+fi
+
+is_pkg_installed() {
+    adb_sh pm path "$1" >/dev/null 2>&1
+}
+
+silence_pkg_notifications() {
+    local pkg="$1"
+    adb_sh appops set "${pkg}" POST_NOTIFICATION ignore >/dev/null 2>&1 || true
+    adb_sh pm revoke "${pkg}" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+}
+
+restore_lab_packages() {
+    local restored=0
+    local reset_notif=0
+    local pkg
+    echo "==> Restoring Tier 2 lab-debloated packages on ${SERIAL}..."
+    for pkg in "${LAB_DISABLE_PKGS[@]}"; do
+        if is_pkg_installed "${pkg}"; then
+            adb_sh pm enable "${pkg}" >/dev/null 2>&1 || true
+            adb_sh appops set "${pkg}" POST_NOTIFICATION default >/dev/null 2>&1 || true
+            restored=$((restored + 1))
+        fi
+    done
+    for pkg in "${LAB_SILENCE_PKGS[@]}"; do
+        if is_pkg_installed "${pkg}"; then
+            adb_sh appops set "${pkg}" POST_NOTIFICATION default >/dev/null 2>&1 || true
+            reset_notif=$((reset_notif + 1))
+        fi
+    done
+    echo "==> Restore complete: re-enabled=${restored} notification_defaults_reset=$((restored + reset_notif))"
+}
+
+apply_lab_debloat() {
+    local disabled=0
+    local silenced=0
+    local skipped=0
+    local gqsb_fallback="no"
+    local pkg
+    echo "==> Applying Tier 2 device-local lab debloat on ${SERIAL}..."
+
+    for pkg in "${LAB_DISABLE_PKGS[@]}"; do
+        if ! is_pkg_installed "${pkg}"; then
+            skipped=$((skipped + 1))
+            continue
+        fi
+        silence_pkg_notifications "${pkg}"
+        if [[ "${pkg}" == "com.google.android.googlequicksearchbox" ]]; then
+            # Guard Pixel Launcher against crashes when Google App is disabled per-user.
+            adb_sh logcat -c >/dev/null 2>&1 || true
+            adb_sh pm disable-user --user 0 "${pkg}" >/dev/null
+            "${PAPZ_BIN}" -s "${SERIAL}" key home --ai >/dev/null 2>&1 || true
+            sleep 1.2
+            if adb_sh logcat -d -b crash | grep -q "com.google.android.apps.nexuslauncher" \
+                || ! "${PAPZ_BIN}" -s "${SERIAL}" --display-id 0 snap --ai >/dev/null 2>&1; then
+                echo "WARN: Pixel Launcher glitched after disabling ${pkg}; re-enabling and keeping notifications silenced." >&2
+                adb_sh pm enable "${pkg}" >/dev/null 2>&1 || true
+                silence_pkg_notifications "${pkg}"
+                gqsb_fallback="yes"
+                silenced=$((silenced + 1))
+            else
+                disabled=$((disabled + 1))
+            fi
+        else
+            adb_sh pm disable-user --user 0 "${pkg}" >/dev/null
+            disabled=$((disabled + 1))
+        fi
+    done
+
+    for pkg in "${LAB_SILENCE_PKGS[@]}"; do
+        if is_pkg_installed "${pkg}"; then
+            silence_pkg_notifications "${pkg}"
+            silenced=$((silenced + 1))
+        fi
+    done
+
+    echo "  lab_debloat: disabled=${disabled} silenced_only=${silenced} not_installed=${skipped} gqsb_fallback=${gqsb_fallback}"
+}
+
+if [[ "${RESTORE_LAB}" == "true" ]]; then
+    restore_lab_packages
+    exit 0
 fi
 
 echo "==> Provisioning Android dev target: ${SERIAL}"
@@ -138,6 +274,10 @@ adb_sh device_config set_sync_disabled_for_tests persistent
 adb_sh device_config override activity_manager max_phantom_processes 2147483647 >/dev/null 2>&1 || true
 adb_sh settings put global adb_allowed_connection_time 0
 adb_sh settings put global wifi_sleep_policy 2
+# Prevent Wi-Fi APF/DTIM suspend and Adaptive Connectivity from dropping LAN ARP/TCP
+# while the OLED screen sleeps; paired with Companion's PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY.
+adb_sh settings put global wifi_suspend_optimizations_enabled 0
+adb_sh settings put secure adaptive_connectivity_enabled 0
 # Keep global Doze enabled for battery longevity; whitelist only the Companion app.
 if adb_sh pm path "${COMPANION_PKG}" >/dev/null 2>&1; then
     adb_sh dumpsys deviceidle whitelist "+${COMPANION_PKG}" >/dev/null
@@ -165,7 +305,12 @@ adb_sh settings put system pointer_location 0
 adb_sh settings put secure anr_show_background 0
 adb_sh settings put global always_finish_activities 0
 
-# 9. Print concise verification summary.
+# 9. Optional Tier 2 device-local lab debloat + notification silencing.
+if [[ "${DEBLOAT_LAB}" == "true" ]]; then
+    apply_lab_debloat
+fi
+
+# 10. Print concise verification summary.
 echo "==> Verification summary (${SERIAL}):"
 adb_sh "
 printf '  stay_on_while_plugged_in=%s screen_off_timeout=%s ui_night_mode=%s doze_always_on=%s\n' \
@@ -209,8 +354,10 @@ printf '  resizable=%s freeform=%s non_resiz_mw=%s art_verify_dbg=%s ota_disable
   \"\$(settings get global enable_non_resizable_multi_window)\" \
   \"\$(settings get global art_verifier_verify_debuggable)\" \
   \"\$(settings get global ota_disable_automatic_update)\"
-printf '  wifi_scan_throttle=%s mobile_data_always=%s mock_loc=%s\n' \
+printf '  wifi_scan_throttle=%s wifi_suspend_opt=%s adaptive_conn=%s mobile_data_always=%s mock_loc=%s\n' \
   \"\$(settings get global wifi_scan_throttle_enabled)\" \
+  \"\$(settings get global wifi_suspend_optimizations_enabled)\" \
+  \"\$(settings get secure adaptive_connectivity_enabled)\" \
   \"\$(settings get global mobile_data_always_active)\" \
   \"\$(appops get '${COMPANION_PKG}' android:mock_location 2>/dev/null | awk '{print \$NF}' || echo n/a)\"
 printf '  doze_deep=%s companion_whitelisted=%s\n' \

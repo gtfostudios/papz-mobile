@@ -8,8 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.gtfostudios.papzmobile.MainActivity
 import com.gtfostudios.papzmobile.R
@@ -33,15 +35,21 @@ import kotlinx.coroutines.launch
  */
 class CompanionService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lockGuard = Any()
     private var server: CompanionServer? = null
     private var nsdBeacon: NsdBeacon? = null
     private var localTestTimerJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
         CompanionState.init(this)
         createNotificationChannels()
-        CompanionState.setNotificationRefreshHook { updateNotification() }
+        CompanionState.setNotificationRefreshHook {
+            syncPowerLocks()
+            updateNotification()
+        }
         CompanionState.setLeaseRequestAlertHook { req -> postLeaseAlertNotification(req) }
     }
 
@@ -50,6 +58,7 @@ class CompanionService : Service() {
             ACTION_TOGGLE_PAUSE -> {
                 val cur = CompanionState.snapshot()
                 CompanionState.setPaused(!cur.paused)
+                syncPowerLocks()
                 updateNotification()
                 return START_STICKY
             }
@@ -100,7 +109,10 @@ class CompanionService : Service() {
                 it.start("papz-${Build.MODEL.replace(" ", "-")}", CompanionServer.DEFAULT_PORT)
             }
             CompanionState.setRunning(true)
+            syncPowerLocks()
             updateNotification()
+        } else {
+            syncPowerLocks()
         }
 
         // Enforce auto-expiry timer whenever running as an opt-in Controller Local Test session.
@@ -137,6 +149,7 @@ class CompanionService : Service() {
         localTestTimerJob = null
         CompanionState.setNotificationRefreshHook(null)
         CompanionState.setLeaseRequestAlertHook(null)
+        releasePowerLocks()
         nsdBeacon?.stop()
         nsdBeacon = null
         server?.stop()
@@ -151,6 +164,7 @@ class CompanionService : Service() {
     private fun stopCompanionAndSelf() {
         localTestTimerJob?.cancel()
         localTestTimerJob = null
+        releasePowerLocks()
         nsdBeacon?.stop()
         nsdBeacon = null
         server?.stop()
@@ -158,6 +172,68 @@ class CompanionService : Service() {
         CompanionState.setRunning(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    /**
+     * Holds PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY strictly while Dev Target Mode's
+     * :8466 listener is active and unpaused so screen-off OLED sleep never drops LAN ARP/TCP.
+     * Released immediately on Pause (Kill Switch), Controller Mode, or service stop.
+     */
+    @Suppress("DEPRECATION")
+    private fun syncPowerLocks() {
+        synchronized(lockGuard) {
+            val st = CompanionState.snapshot()
+            val shouldHold = server != null && st.appMode == AppMode.DEV_TARGET && !st.paused
+            if (!shouldHold) {
+                releasePowerLocksLocked()
+                return
+            }
+
+            if (wakeLock == null) {
+                val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "papz-mobile:companion-listener",
+                )?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                runCatching { wakeLock?.acquire() }
+            }
+
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "papz-mobile:companion-wifi")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                runCatching { wifiLock?.acquire() }
+            }
+        }
+    }
+
+    private fun releasePowerLocks() {
+        synchronized(lockGuard) {
+            releasePowerLocksLocked()
+        }
+    }
+
+    private fun releasePowerLocksLocked() {
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
     }
 
     private fun updateNotification() {
