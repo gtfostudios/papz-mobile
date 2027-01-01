@@ -25,6 +25,7 @@
 //!    timeout ([`PASTEBOARD_READ_TIMEOUT`]).
 
 use crate::error::IosError;
+use papz_mobile_core::DeviceOrientation;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -221,6 +222,33 @@ pub struct NativeOrientationState {
     pub locked: bool,
 }
 
+/// Parses a `devicecontrol` orientation state label (wire camelCase or Rust Debug PascalCase)
+/// into [`DeviceOrientation`], returning `None` for flat (`FaceUp`/`FaceDown`) or unknown labels.
+#[must_use]
+pub fn parse_native_orientation(raw: &str) -> Option<DeviceOrientation> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "portrait" => Some(DeviceOrientation::Portrait),
+        "portraitupsidedown" | "portrait_upside_down" => {
+            Some(DeviceOrientation::PortraitUpsideDown)
+        }
+        "landscapeleft" | "landscape_left" => Some(DeviceOrientation::LandscapeLeft),
+        "landscaperight" | "landscape_right" => Some(DeviceOrientation::LandscapeRight),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `state` matches `target`, checking `orientation` first and falling back
+/// to `non_flat_orientation` when the device is resting flat (`FaceUp`/`FaceDown`).
+#[must_use]
+pub fn orientation_state_matches(
+    state: &NativeOrientationState,
+    target: DeviceOrientation,
+) -> bool {
+    parse_native_orientation(&state.orientation)
+        .or_else(|| parse_native_orientation(&state.non_flat_orientation))
+        == Some(target)
+}
+
 /// Active `displayservice` stream ports and session metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeDisplayStreamInfo {
@@ -242,6 +270,34 @@ pub struct NativeHidSurface {
 // Live `idevice-host` CoreDevice 26/27+ adapter wrappers
 // ============================================================================
 
+/// Connects to an RSD service via `adapter.connect(port)` + `RsdService::from_stream` inside a
+/// boxed `Send` future (erasing `idevice 0.1.69`'s non-`Send` `connect_rsd` and rustc's HRTB
+/// `Box<dyn ReadWrite + 'static>` lifetime bug when awaited from RPITIT `+ Send` driver traits).
+#[cfg(feature = "idevice-host")]
+fn connect_send_rsd_service<'a, T>(
+    session: &'a mut crate::host::tunnel::UserspaceTunnelSession,
+    service_name: &'a str,
+    context: &'static str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, IosError>> + Send + 'a>>
+where
+    T: idevice::RsdService + Send + 'static,
+{
+    Box::pin(async move {
+        let port = session
+            .rsd()
+            .find_service(service_name)
+            .map(|s| s.port)
+            .ok_or_else(|| {
+                IosError::Unsupported(format!("device RSD does not advertise {service_name}"))
+            })?;
+        let stream = session.adapter_mut().connect(port).await?;
+        let boxed: Box<dyn idevice::ReadWrite + 'static> = Box::new(stream);
+        T::from_stream(boxed)
+            .await
+            .map_err(|e| IosError::from_idevice(context, e))
+    })
+}
+
 /// Adapter around `idevice::core_device::IndigoHidClient` (`com.apple.coredevice.hid.indigo`).
 #[cfg(feature = "idevice-host")]
 #[derive(Debug)]
@@ -255,12 +311,12 @@ impl CoreDeviceIndigoHid {
     pub async fn connect(
         session: &mut crate::host::tunnel::UserspaceTunnelSession,
     ) -> Result<Self, IosError> {
-        let (adapter, handshake) = session.adapter_and_handshake_mut();
-        let inner = <idevice::core_device::IndigoHidClient<
-            Box<dyn idevice::ReadWrite + 'static>,
-        > as idevice::RsdService>::connect_rsd(adapter, handshake)
-        .await
-        .map_err(|e| IosError::from_idevice("IndigoHidClient RSD connect", e))?;
+        let inner = connect_send_rsd_service(
+            session,
+            SVC_INDIGO_HID,
+            "IndigoHidClient RSD connect",
+        )
+        .await?;
         Ok(Self { inner })
     }
 
@@ -340,12 +396,12 @@ impl CoreDeviceUniversalHid {
     pub async fn connect(
         session: &mut crate::host::tunnel::UserspaceTunnelSession,
     ) -> Result<Self, IosError> {
-        let (adapter, handshake) = session.adapter_and_handshake_mut();
-        let inner = <idevice::core_device::UniversalHidServiceClient<
-            Box<dyn idevice::ReadWrite + 'static>,
-        > as idevice::RsdService>::connect_rsd(adapter, handshake)
-        .await
-        .map_err(|e| IosError::from_idevice("UniversalHidServiceClient RSD connect", e))?;
+        let inner = connect_send_rsd_service(
+            session,
+            SVC_UNIVERSAL_HID,
+            "UniversalHidServiceClient RSD connect",
+        )
+        .await?;
         Ok(Self { inner })
     }
 
@@ -437,12 +493,14 @@ impl CoreDeviceDisplayStream {
         };
 
         // 1. Connect displayservice and bind userspace UDP receiver sockets for audio and video.
-        let (adapter, handshake) = session.adapter_and_handshake_mut();
-        let mut client = <DisplayServiceClient<
-            Box<dyn idevice::ReadWrite + 'static>,
-        > as idevice::RsdService>::connect_rsd(adapter, handshake)
-        .await
-        .map_err(|e| IosError::from_idevice("DisplayServiceClient RSD connect", e))?;
+        let mut client: DisplayServiceClient<Box<dyn idevice::ReadWrite>> =
+            connect_send_rsd_service(
+                session,
+                SVC_DISPLAY_SERVICE,
+                "DisplayServiceClient RSD connect",
+            )
+            .await?;
+        let adapter = session.adapter_mut();
 
         let audio_udp = adapter.bind_udp(0).await?;
         let video_udp = adapter.bind_udp(0).await?;
@@ -556,12 +614,12 @@ impl CoreDeviceScreenCapture {
     pub async fn connect(
         session: &mut crate::host::tunnel::UserspaceTunnelSession,
     ) -> Result<Self, IosError> {
-        let (adapter, handshake) = session.adapter_and_handshake_mut();
-        let inner = <idevice::core_device::ScreenCaptureServiceClient<
-            Box<dyn idevice::ReadWrite + 'static>,
-        > as idevice::RsdService>::connect_rsd(adapter, handshake)
-        .await
-        .map_err(|e| IosError::from_idevice("ScreenCaptureServiceClient RSD connect", e))?;
+        let inner = connect_send_rsd_service(
+            session,
+            SVC_SCREEN_CAPTURE,
+            "ScreenCaptureServiceClient RSD connect",
+        )
+        .await?;
         Ok(Self { inner })
     }
 
@@ -596,12 +654,12 @@ impl CoreDevicePasteboard {
     pub async fn connect(
         session: &mut crate::host::tunnel::UserspaceTunnelSession,
     ) -> Result<Self, IosError> {
-        let (adapter, handshake) = session.adapter_and_handshake_mut();
-        let inner = <idevice::core_device::PasteboardServiceClient<
-            Box<dyn idevice::ReadWrite + 'static>,
-        > as idevice::RsdService>::connect_rsd(adapter, handshake)
-        .await
-        .map_err(|e| IosError::from_idevice("PasteboardServiceClient RSD connect", e))?;
+        let inner = connect_send_rsd_service(
+            session,
+            SVC_PASTEBOARD,
+            "PasteboardServiceClient RSD connect",
+        )
+        .await?;
         Ok(Self { inner })
     }
 
@@ -713,12 +771,12 @@ impl CoreDeviceOrientation {
     pub async fn connect(
         session: &mut crate::host::tunnel::UserspaceTunnelSession,
     ) -> Result<Self, IosError> {
-        let (adapter, handshake) = session.adapter_and_handshake_mut();
-        let inner = <idevice::core_device::OrientationServiceClient<
-            Box<dyn idevice::ReadWrite + 'static>,
-        > as idevice::RsdService>::connect_rsd(adapter, handshake)
-        .await
-        .map_err(|e| IosError::from_idevice("OrientationServiceClient RSD connect", e))?;
+        let inner = connect_send_rsd_service(
+            session,
+            SVC_ORIENTATION,
+            "OrientationServiceClient RSD connect",
+        )
+        .await?;
         Ok(Self { inner })
     }
 
@@ -742,6 +800,29 @@ impl CoreDeviceOrientation {
             locked: state.locked,
         })
     }
+
+    /// Rotates the device in bounded 90-degree clockwise steps (at most 4 rotations) until
+    /// `target` is reached.
+    ///
+    /// # Errors
+    /// Returns [`IosError::Unsupported`] if 4 full rotations never reach `target` (e.g.
+    /// `PortraitUpsideDown` on hardware that disallows upside-down orientation).
+    pub async fn set_orientation(
+        &mut self,
+        target: DeviceOrientation,
+    ) -> Result<NativeOrientationState, IosError> {
+        let mut last_state = None;
+        for _ in 0..4 {
+            let state = self.rotate(NativeRotationDirection::Right).await?;
+            if orientation_state_matches(&state, target) {
+                return Ok(state);
+            }
+            last_state = Some(state);
+        }
+        Err(IosError::Unsupported(format!(
+            "CoreDevice devicecontrol could not reach orientation {target:?} after 4 rotations (last state: {last_state:?})"
+        )))
+    }
 }
 
 /// Adapter around `idevice::core_device::ConfigurationServiceClient`
@@ -758,12 +839,12 @@ impl CoreDeviceConfiguration {
     pub async fn connect(
         session: &mut crate::host::tunnel::UserspaceTunnelSession,
     ) -> Result<Self, IosError> {
-        let (adapter, handshake) = session.adapter_and_handshake_mut();
-        let inner = <idevice::core_device::ConfigurationServiceClient<
-            Box<dyn idevice::ReadWrite + 'static>,
-        > as idevice::RsdService>::connect_rsd(adapter, handshake)
-        .await
-        .map_err(|e| IosError::from_idevice("ConfigurationServiceClient RSD connect", e))?;
+        let inner = connect_send_rsd_service(
+            session,
+            SVC_CONFIGURATION,
+            "ConfigurationServiceClient RSD connect",
+        )
+        .await?;
         Ok(Self { inner })
     }
 
@@ -812,7 +893,8 @@ impl CoreDeviceConfiguration {
 /// Captures a screenshot via iOS 26/27+ `com.apple.coredevice.screencaptureservice` over USB.
 ///
 /// # Errors
-/// Returns [`IosError::Unsupported`] when compiled without `--features idevice-host`.
+/// Returns [`IosError::Unsupported`] when compiled without `--features idevice-host` or when
+/// the connected device's RSD table does not advertise [`SVC_SCREEN_CAPTURE`].
 pub async fn capture_coredevice_screenshot_usb(
     udid: Option<&str>,
     display_unique_id: Option<&str>,
@@ -823,6 +905,11 @@ pub async fn capture_coredevice_screenshot_usb(
     {
         let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
         let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
+        if !session.has_service(SVC_SCREEN_CAPTURE) {
+            return Err(IosError::Unsupported(format!(
+                "device RSD does not advertise {SVC_SCREEN_CAPTURE}"
+            )));
+        }
         let mut sc = CoreDeviceScreenCapture::connect(&mut session).await?;
         sc.take_screenshot(display_unique_id, format).await
     }
@@ -831,6 +918,195 @@ pub async fn capture_coredevice_screenshot_usb(
         let _ = (udid, display_unique_id, format, config);
         Err(IosError::idevice_host_disabled(
             "CoreDevice ScreenCaptureService",
+        ))
+    }
+}
+
+/// Reads the device clipboard via iOS 26/27+ `com.apple.coredevice.pasteboardservice`
+/// (`promiseSecondary` + empty-frame skip) over USB.
+///
+/// # Errors
+/// Returns [`IosError::Unsupported`] when compiled without `--features idevice-host` or when
+/// the connected device's RSD table does not advertise [`SVC_PASTEBOARD`].
+pub async fn pull_coredevice_pasteboard_usb(
+    udid: Option<&str>,
+    config: &crate::host::HostProviderConfig,
+) -> Result<NativePasteboardText, IosError> {
+    #[cfg(feature = "idevice-host")]
+    {
+        let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
+        let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
+        if !session.has_service(SVC_PASTEBOARD) {
+            return Err(IosError::Unsupported(format!(
+                "device RSD does not advertise {SVC_PASTEBOARD}"
+            )));
+        }
+        let mut pb = CoreDevicePasteboard::connect(&mut session).await?;
+        pb.pull_text().await
+    }
+    #[cfg(not(feature = "idevice-host"))]
+    {
+        let _ = (udid, config);
+        Err(IosError::idevice_host_disabled(
+            "CoreDevice PasteboardService",
+        ))
+    }
+}
+
+/// Writes UTF-8 `text` to the device clipboard via iOS 26/27+
+/// `com.apple.coredevice.pasteboardservice` over USB.
+///
+/// # Errors
+/// Returns [`IosError::Unsupported`] when compiled without `--features idevice-host` or when
+/// the connected device's RSD table does not advertise [`SVC_PASTEBOARD`].
+pub async fn set_coredevice_pasteboard_usb(
+    udid: Option<&str>,
+    text: &str,
+    config: &crate::host::HostProviderConfig,
+) -> Result<(), IosError> {
+    #[cfg(feature = "idevice-host")]
+    {
+        let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
+        let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
+        if !session.has_service(SVC_PASTEBOARD) {
+            return Err(IosError::Unsupported(format!(
+                "device RSD does not advertise {SVC_PASTEBOARD}"
+            )));
+        }
+        let mut pb = CoreDevicePasteboard::connect(&mut session).await?;
+        pb.set_text(text).await
+    }
+    #[cfg(not(feature = "idevice-host"))]
+    {
+        let _ = (udid, text, config);
+        Err(IosError::idevice_host_disabled(
+            "CoreDevice PasteboardService",
+        ))
+    }
+}
+
+/// Rotates the device 90 degrees via iOS 26/27+ `com.apple.coredevice.devicecontrol` over USB.
+///
+/// # Errors
+/// Returns [`IosError::Unsupported`] when compiled without `--features idevice-host` or when
+/// the connected device's RSD table does not advertise [`SVC_ORIENTATION`].
+pub async fn rotate_coredevice_orientation_usb(
+    udid: Option<&str>,
+    direction: NativeRotationDirection,
+    config: &crate::host::HostProviderConfig,
+) -> Result<NativeOrientationState, IosError> {
+    #[cfg(feature = "idevice-host")]
+    {
+        let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
+        let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
+        if !session.has_service(SVC_ORIENTATION) {
+            return Err(IosError::Unsupported(format!(
+                "device RSD does not advertise {SVC_ORIENTATION}"
+            )));
+        }
+        let mut orient = CoreDeviceOrientation::connect(&mut session).await?;
+        orient.rotate(direction).await
+    }
+    #[cfg(not(feature = "idevice-host"))]
+    {
+        let _ = (udid, direction, config);
+        Err(IosError::idevice_host_disabled(
+            "CoreDevice OrientationService",
+        ))
+    }
+}
+
+/// Steps the device through 90-degree rotations via iOS 26/27+ `com.apple.coredevice.devicecontrol`
+/// until `target` orientation is reached.
+///
+/// # Errors
+/// Returns [`IosError::Unsupported`] when compiled without `--features idevice-host`, when
+/// [`SVC_ORIENTATION`] is not advertised, or when `target` is unreachable on the device.
+pub async fn set_coredevice_orientation_usb(
+    udid: Option<&str>,
+    target: DeviceOrientation,
+    config: &crate::host::HostProviderConfig,
+) -> Result<NativeOrientationState, IosError> {
+    #[cfg(feature = "idevice-host")]
+    {
+        let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
+        let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
+        if !session.has_service(SVC_ORIENTATION) {
+            return Err(IosError::Unsupported(format!(
+                "device RSD does not advertise {SVC_ORIENTATION}"
+            )));
+        }
+        let mut orient = CoreDeviceOrientation::connect(&mut session).await?;
+        orient.set_orientation(target).await
+    }
+    #[cfg(not(feature = "idevice-host"))]
+    {
+        let _ = (udid, target, config);
+        Err(IosError::idevice_host_disabled(
+            "CoreDevice OrientationService",
+        ))
+    }
+}
+
+/// Reads the current light/dark appearance via iOS 26/27+ `com.apple.coredevice.configuration`
+/// over USB.
+///
+/// # Errors
+/// Returns [`IosError::Unsupported`] when compiled without `--features idevice-host` or when
+/// the connected device's RSD table does not advertise [`SVC_CONFIGURATION`].
+pub async fn get_coredevice_ui_style_usb(
+    udid: Option<&str>,
+    config: &crate::host::HostProviderConfig,
+) -> Result<NativeUiStyle, IosError> {
+    #[cfg(feature = "idevice-host")]
+    {
+        let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
+        let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
+        if !session.has_service(SVC_CONFIGURATION) {
+            return Err(IosError::Unsupported(format!(
+                "device RSD does not advertise {SVC_CONFIGURATION}"
+            )));
+        }
+        let mut cfg = CoreDeviceConfiguration::connect(&mut session).await?;
+        cfg.get_user_interface_style().await
+    }
+    #[cfg(not(feature = "idevice-host"))]
+    {
+        let _ = (udid, config);
+        Err(IosError::idevice_host_disabled(
+            "CoreDevice ConfigurationService",
+        ))
+    }
+}
+
+/// Sets the system light/dark appearance via iOS 26/27+ `com.apple.coredevice.configuration`
+/// over USB.
+///
+/// # Errors
+/// Returns [`IosError::Unsupported`] when compiled without `--features idevice-host` or when
+/// the connected device's RSD table does not advertise [`SVC_CONFIGURATION`].
+pub async fn set_coredevice_ui_style_usb(
+    udid: Option<&str>,
+    style: NativeUiStyle,
+    config: &crate::host::HostProviderConfig,
+) -> Result<(), IosError> {
+    #[cfg(feature = "idevice-host")]
+    {
+        let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
+        let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
+        if !session.has_service(SVC_CONFIGURATION) {
+            return Err(IosError::Unsupported(format!(
+                "device RSD does not advertise {SVC_CONFIGURATION}"
+            )));
+        }
+        let mut cfg = CoreDeviceConfiguration::connect(&mut session).await?;
+        cfg.set_user_interface_style(style).await
+    }
+    #[cfg(not(feature = "idevice-host"))]
+    {
+        let _ = (udid, style, config);
+        Err(IosError::idevice_host_disabled(
+            "CoreDevice ConfigurationService",
         ))
     }
 }
@@ -894,5 +1170,40 @@ mod tests {
         assert!(!is_empty_pasteboard_ack_frame(Some("general"), None, 0));
         assert!(!is_empty_pasteboard_ack_frame(None, Some(4), 0));
         assert!(!is_empty_pasteboard_ack_frame(None, None, 1));
+    }
+
+    #[test]
+    fn parse_native_orientation_and_flat_fallback_match_expected_variants() {
+        assert_eq!(
+            parse_native_orientation("Portrait"),
+            Some(DeviceOrientation::Portrait)
+        );
+        assert_eq!(
+            parse_native_orientation("landscapeLeft"),
+            Some(DeviceOrientation::LandscapeLeft)
+        );
+        assert_eq!(
+            parse_native_orientation("PortraitUpsideDown"),
+            Some(DeviceOrientation::PortraitUpsideDown)
+        );
+        assert_eq!(
+            parse_native_orientation("landscape_right"),
+            Some(DeviceOrientation::LandscapeRight)
+        );
+        assert_eq!(parse_native_orientation("FaceUp"), None);
+
+        let flat_state = NativeOrientationState {
+            orientation: "FaceUp".to_string(),
+            non_flat_orientation: "LandscapeRight".to_string(),
+            locked: false,
+        };
+        assert!(orientation_state_matches(
+            &flat_state,
+            DeviceOrientation::LandscapeRight
+        ));
+        assert!(!orientation_state_matches(
+            &flat_state,
+            DeviceOrientation::Portrait
+        ));
     }
 }

@@ -20,8 +20,20 @@ pub mod simctl;
 pub mod usbmux;
 pub mod xctest;
 
-pub use driver::{discover_ios_devices, IosDevice, IosDiscoveredDevice, IosTarget};
+pub use driver::{
+    discover_ios_devices, is_runner_unreachable_error, IosAppMgmtDispatch, IosClipboardDispatch,
+    IosDevice, IosDiscoveredDevice, IosDispatchPlan, IosOrientationDispatch, IosScreenshotDispatch,
+    IosTarget, IosTelemetryDispatch, IosUiStyleDispatch,
+};
 pub use error::IosError;
+pub use host::coredevice_native::{
+    NativeOrientationState, NativeRotationDirection, NativeUiStyle,
+};
+pub use host::installer::{
+    parse_mobileprovision_expiry, parse_mobileprovision_expiry_at, AppFilter, InstalledAppInfo,
+    ProvisioningProfileInfo, PROVISIONING_EXPIRING_SOON_DAYS,
+};
+pub use host::native_dvt::{DvtSysmonSnapshot, OsTraceEntry, OsTraceFilter, OsTraceLevel};
 pub use host::{
     host_stack_capabilities, host_stack_enabled, host_stack_status, HostProviderConfig,
     HostStackCapabilities, HostStackStatus, UsbmuxdConfigSource, UsbmuxdTarget,

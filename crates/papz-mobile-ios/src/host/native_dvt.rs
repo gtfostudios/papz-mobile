@@ -761,6 +761,17 @@ pub async fn read_os_trace_logs(
     }
 }
 
+/// Convenience alias for [`read_os_trace_logs`] capturing bounded structured syslog entries
+/// over USB Lockdown (`com.apple.os_trace_relay`).
+pub async fn stream_syslog_usb(
+    udid: Option<&str>,
+    filter: &OsTraceFilter,
+    duration: Duration,
+    config: &HostProviderConfig,
+) -> Result<Vec<OsTraceEntry>, IosError> {
+    read_os_trace_logs(udid, filter, duration, config).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
