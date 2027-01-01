@@ -1,61 +1,78 @@
-# `papz-mobile` — Roadmap & TODO
+# `papz-mobile`: Roadmap and TODO
 
-## Phase 1 — Pure-Rust ADB Wire Client, Semantic UI, MCP & `--ai` CLI (`v0.1.0`) — Complete
-- [x] Private Rust workspace (`#![forbid(unsafe_code)]`) with `core`, `adb`, `ui`, and CLI/MCP binary
+## Phase 1: Pure-Rust ADB Wire Client, Semantic UI, MCP and `--ai` CLI (`v0.1.0`) (Complete)
+- [x] Standalone Rust workspace (`#![forbid(unsafe_code)]`) with `core`, `adb`, `ui`, and CLI/MCP binary
 - [x] TOML v1.1 4-tier config + LAN CIDR guardrails + secret scrubbing + exclusive RAII device locks
 - [x] Pure-Rust async ADB smart-socket wire client supporting USB, Wireless ADB (`pair`/`connect`/`disconnect`), and Emulators
-- [x] Pure-Rust ADB `sync:SEND` APK transfer & `pm install -r -t`
+- [x] Pure-Rust ADB `sync:SEND` APK transfer and `pm install -r -t`
 - [x] Direct `exec:screencap -p` PNG capture + `piccy` downscaled WebP/PNG encoding + `dHash` settle detection
-- [x] `yabby-xml` Android Accessibility XML → ref-addressed semantic snapshot (`e1..eN`) with `diff: true`, `password="true"` scrubbing, and truncation receipts
-- [x] `gtfo-font` Set-of-Mark `[1]..[N]` screenshot annotator (with built-in bitmap fallback)
-- [x] Mobile UI & accessibility auditor (`<48dp` tap targets, unlabeled clickable controls, clipped bounds)
-- [x] `8×8` SSIM visual-regression diffing + thermal heatmap PNG (`piccy::diff`)
-- [x] Stdio MCP server (18 `mobile_*` tools + opt-in `--mode code` 2-tool batch profile)
-- [x] QA CLI with Human / `--json` / `--ai` (`AGENT_CLI_OUTPUT_STANDARD`) modes + WebView DevTools socket discovery
+- [x] Android Accessibility XML to ref-addressed semantic snapshot (`e1..eN`) with `diff: true`, `password="true"` scrubbing, and truncation receipts
+- [x] Set-of-Mark `[1]..[N]` screenshot annotator
+- [x] Mobile UI and accessibility auditor (`<48dp` tap targets, unlabeled clickable controls, clipped bounds)
+- [x] `8x8` SSIM visual-regression diffing + thermal heatmap PNG (`piccy::diff`)
+- [x] Stdio MCP server (`mobile_*` tools + opt-in `--mode code` 2-tool batch profile)
+- [x] QA CLI with Human / `--json` / `--ai` output modes + WebView DevTools socket discovery
 
-## Phase 2 — Flutter / Dart VM Service, Video & Compose Dev Superpowers (`v0.1.0` alpha) — Complete
+## Phase 2: Flutter / Dart VM Service, Video and Compose QA Controls (`v0.1.0` Alpha) (Complete)
 - [x] `papz-mobile-flutter`: Direct Dart VM Service WebSocket JSON-RPC client over ADB port forwarding
 - [x] `mobile_flutter_tree` (Flutter Widget summary tree with source file/line) and `mobile_flutter_reload` (`reloadSources` + `ext.flutter.reassemble`)
 - [x] Pure-Rust ADB `sync:RECV` file pull + hardware H.264 `.mp4` screen recording (`record-video` / `mobile_record_video`)
-- [x] Automated responsive/theme QA matrix CLI (`papz-mobile qa-matrix`: light/dark × font-scale sweep with settled WebP + UI audits)
+- [x] Automated responsive/theme QA matrix CLI (`papz-mobile qa-matrix`: light/dark x font-scale sweep with settled WebP + UI audits)
 - [x] WebView CDP bridge helper (`webview-forward` / `mobile_webview_forward` for `papz` CDP handoff)
-- [x] `papz-mobile-media`: Live browser watch & human takeover server (`papz-mobile watch`), `lemmein-proto` `LMI1` frame encoding, and secret-redacted `lemmein-record` `.lmirec` recordings + `replay-info`
+- [x] `papz-mobile-media`: Live browser watch and human takeover server (`papz-mobile watch`), `LMI1` frame encoding, and secret-redacted `.lmirec` recordings + `replay-info`
 
-## Phase 3 — LAN Auto-Discovery, Pairing Protocol & Android Companion App (`v0.1.1` – `v0.1.2`) — Complete
-- [x] `papz-mobile-proto`: 3-tier LAN/port discovery (mDNS + fixed-port `8466`/`5555` + `stickybeak` + paced `--probe-adb`)
-- [x] Host-to-Phone (`Host -> Phone:8466`) public-ready pairing flow (`pair-app`, `companion-status`) plus optional Reverse/Relay mode (`pair-host` `:8465`)
+## Phase 3: LAN Auto-Discovery, Pairing Protocol and Android Companion App (`v0.1.1` to `v0.1.2`) (Complete)
+- [x] `papz-mobile-proto`: 3-tier LAN/port discovery (mDNS + fixed-port `8466`/`5555` + paced `--probe-adb`)
+- [x] Host-to-Phone (`Host -> Phone:8466`) pairing flow (`pair-app`, `companion-status`) plus optional Reverse/Relay mode (`pair-host` `:8465`)
 - [x] Play-Store-safe Android Jetpack Compose Companion App (`android/`, `com.gtfostudios.papzmobile`):
   - Hardware-backed AndroidKeyStore (StrongBox/TEE) AES-256-GCM token vault
   - Pre-handshake Allowed IP/CIDR socket firewall with explicit public-IP warning dialog
   - Persistent Foreground Service (`connectedDevice`) + 1-tap `[Pause]`/`[Disconnect]` Kill Switch (`HTTP 423 Locked`)
-  - On-device `NsdManager` `_papz-mobile._tcp` advertiser & self-filtered Wireless ADB port beacon
+  - On-device `NsdManager` `_papz-mobile._tcp` advertiser and self-filtered Wireless ADB port beacon
 
-## Phase 4 — AI Test-Suite Runner, Fast `app_process` Helper & Pinned TLS 1.3 (`v0.1.3`) — Complete
-- [x] AI Test-Suite CLI superpowers: cross-process `0600` ref cache (`tap e11`, `type --ref e19`), `wait-for`, `assert-text`, `assert-audit`, single-call `batch --ai`, and declarative TOML v1.1 `papz-mobile test <suite.toml> --ai`
-- [x] Tiny (~13 KB) embedded `app_process` DEX helper (`helper/`, `localabstract:papz_mobile_helper`, zero network ports):
-  - Fast `InputManager.injectInputEvent` taps & swipes + true UTF-8/Unicode text injection
-  - Direct `UiAutomation.getRootInActiveWindow()` tree (immune to `uiautomator dump` animation stalls)
-  - Direct `UiAutomation.takeScreenshot()` fast capture with automatic fallback
+## Phase 4: AI Test-Suite Runner, Fast `app_process` Helper and Pinned TLS 1.3 (`v0.1.3`) (Complete)
+- [x] AI Test-Suite CLI controls: cross-process `0600` ref cache (`tap e11`, `type --ref e19`), `wait-for`, `assert-text`, `assert-audit`, single-call `batch --ai`, and declarative TOML v1.1 `papz-mobile test <suite.toml> --ai`
+- [x] Embedded `app_process` DEX helper (`helper/`, `localabstract:papz_mobile_helper`, zero network ports) for fast taps/swipes, UTF-8 text injection, stall-free `UiAutomation` XML, and fast screenshots
 - [x] Hardware-backed AndroidKeyStore ECDSA P-256 TLS 1.3 on `:8466` + `rustls` constant-time SHA-256 certificate fingerprint pinning (`pinned_cert_sha256`, no plaintext downgrade)
 
-## Phase 5 — Biometric Session Leases & Controller/Approver Mode (`v0.1.4`) — Complete
-- [x] Dual-mode Companion App (`versionCode = 3`): **Dev Target Mode** (`:8466` ON) vs **Controller / Approver Mode** for everyday personal phones (`:8466` OFF, `BiometricPrompt.CryptoObject` + `setUserAuthenticationRequired(true)` hardware ECDSA P-256 signing key)
-- [x] Time-boxed & package-scoped cryptographically signed Session Leases (`papz-lease-v1`, `read_only` < `control` < `install` < `admin`, `biometric_strong` / `device_credential` / `dev_unlocked`) verified bidirectionally between `AndroidKeyStore` and Rust `aws-lc-rs`
-- [x] Signed replay-protected remote Admin commands (`papz-admin-v1`): remote Kill Switch (`pause`/`resume`), `Require Signed Lease` gate toggle, CIDR management, host revocation, and optional `ntfy`/UnifiedPush webhook alerts
+## Phase 5: Biometric Session Leases and Controller/Approver Mode (`v0.1.4`) (Complete)
+- [x] Dual-mode Companion App (`versionCode = 3`): Dev Target Mode (`:8466` ON) vs Controller / Approver Mode for everyday personal phones (`:8466` OFF, `BiometricPrompt.CryptoObject` + hardware ECDSA P-256 signing key)
+- [x] Time-boxed and package-scoped cryptographically signed Session Leases (`papz-lease-v1`) verified bidirectionally between `AndroidKeyStore` and Rust `aws-lc-rs`
+- [x] Signed replay-protected remote Admin commands (`papz-admin-v1`): remote Kill Switch, `Require Signed Lease` gate toggle, CIDR management, host revocation, and optional `ntfy`/UnifiedPush webhook alerts
 - [x] `--require-lease` / `--require-biometric-lease` enforcement in `PolicyGuard` + `MobileSession` + CLI (`request-lease`, `leases`, `pair-approver`, `remote-admin`)
 
-## Phase 6 — Dual Distribution Flavors, Polished Self-Updater & QR Controller Polish (`v0.1.5`) — Complete
+## Phase 6: Dual Distribution Flavors, Self-Updater and QR Controller Polish (`v0.1.5`) (Complete)
 - [x] 2-flavor Android build split (`versionCode = 4`): `beta` (`com.gtfostudios.papzmobile.beta`, persistent release signing, in-app self-updater) vs `play` (`com.gtfostudios.papzmobile`, compile-time zero `REQUEST_INSTALL_PACKAGES` / zero updater bytecode)
-- [x] Universal Beta self-updater: GitHub Releases default feed, editable custom LAN feed URL, HTTPS-except-RFC1918 guardrail, mandatory fail-closed SHA-256 check, `PackageInstaller.Session` + auto-resume on `onResume()`
-- [x] Universal LAN `papz-mobile serve-apk` CLI (`/` browser installer + `/version.json` + `/papz-mobile-beta.apk`, CIDR-locked, `--ai`/`--json`/Human)
-- [x] TLS-pinned QR pairing (`papz-mobile://pair?ip=...&port=8466&code=...&fp=...` via pure-JVM `zxing:core`, zero `CAMERA` permission) + Controller Mode inline remote CIDR & Paired Host management
+- [x] Universal Beta self-updater: GitHub Releases default feed, editable custom LAN feed URL, HTTPS-except-RFC1918 guardrail, mandatory fail-closed SHA-256 check, `PackageInstaller.Session`
+- [x] Universal LAN `papz-mobile serve-apk` CLI (`/` browser installer + `/version.json` + `/papz-mobile-beta.apk`, CIDR-locked)
+- [x] TLS-pinned QR pairing (`papz-mobile://pair?...&fp=...` via pure-JVM `zxing:core`, zero `CAMERA` permission) + Controller Mode inline remote CIDR and Paired Host management
 
-## Phase 7 — Standalone Public Release, Workstation Passkey & Multi-Device Polish (`v0.1.6`+)
-- [x] Decouple all external sibling path dependencies into 100% standalone `#![forbid(unsafe_code)]` crates + GitHub Actions CI (Rust clippy/test + Android `play`/`beta` permission audit)
-- [ ] Google Play Internal Testing release (`play` `.aab` signed with release upload key)
-- [ ] Optional Workstation Passkey / WebAuthn local biometric approval fallback + MCP lease tools
-- [ ] Local run history & visual-regression baseline store
+## Phase 7: Standalone Public Workspace, Virtual Displays, Voice E2E and Clearing House (`v0.1.6` to `v0.1.8`) (Complete)
+- [x] Decouple all sibling path dependencies into a 100% standalone `#![forbid(unsafe_code)]` workspace + GitHub Actions CI
+- [x] `papz-helper.dex` v0.5.0: focus-isolated Virtual Displays (`vdisplay`), hardware `MediaCodec` H.264 `PMV1` streaming and instant replay (`.papztrace`), full-duplex `AudioPolicy` `PMA1`, zero-setup on-device TTS and STT (`voice`), camera injection, emulator hardware simulation (`simulate`), GPX/KML playback, offline 16 KB ELF `apk-audit`, and native JNI/Rust panic crash tombstones
+- [x] Papz Clearing House (`ch`) multi-agent local Unix and opt-in LAN TLS broker with 2-tier virtual display slot scheduling and warm named tabs (`ch tab`)
+- [x] Multi-device fleet pool (`fleet locks`, `fleet run --mode shard|broadcast`) with RAII per-device locks
+- [x] Jetpack Compose `test_tag` targeting, optional debug-only `android/papz-bridge/`, and 16 KB-aligned `papz-mobile-jni`
 
-## Phase 8 — iOS (iPhone & iPad) + Multi-Device Fleet (`v0.2.0`+ after Android alpha soak)
-- [ ] `papz-mobile-ios`: iOS Simulator (`xcrun simctl` / `IDB`) + physical iPhone/iPad (`usbmuxd` / `CoreDevice` / `WebDriverAgent`) behind the shared `UiSnapshot` / `DeviceInfo` contract
-- [ ] Multi-device fleet pool configuration (USB hubs + Wireless dev phones + Emulators)
+## Phase 8: Cross-Platform iOS/iPadOS Parity and LAN Device Farm (Waves 1 to 3) (Complete)
+- [x] **Wave 1 (Physical USB iOS Host Stack, Retina Audits and Live Watch):**
+  - Pinned `idevice = "=0.1.69"` host adapters behind `--features idevice-host` (zero-admin userspace CoreDevice/RSD tunnel, Personalized DDI mounter, DVT `ScreenshotClient`/`SysmontapClient`/`os_trace_relay`, `installation_proxy` app listing/install, and iOS 26/27+ native CoreDevice dispatch)
+  - Hardened `PapzIosRunner` Swift/Obj-C UI test runner (`PapzIosRunnerObjC` shim, 2 GiB iPad depth/child caps, `utsname` model reporting, iOS 17+ foreground app discovery, pre-Xcode-26 `SpeechAnalyzer` guard)
+  - Managed iOS runner daemon lifecycle (`ios start --daemon`, `ios status`, `ios stop`, `ios apps`, `ios dvt-shot`, auto-start on demand) and MCP 2025-03-26 annotations/instructions
+  - Retina 2x/3x logical-point Set-of-Mark mapping, PNG/EXIF orientation handling, and Apple HIG 44pt + VoiceOver accessibility audit rules
+  - Generalized `DeviceDriverWatchBackend` live browser `watch` on iOS and remote farm targets
+- [x] **Wave 2 (WebKit CDP Bridge, Signing Inspector, Flutter iOS and Cross-Platform Suites):**
+  - Pure-Rust `com.apple.webinspector` WIR client and local Chrome DevTools Protocol bridge (`ios webviews`, `ios webkit-bridge` for `papz` handoff against Mobile Safari and `WKWebView`)
+  - Pure-Rust `.ipa` and `.mobileprovision` certificate/expiry inspector and host tool detector (`ios sign-check`)
+  - Generalized `papz-mobile-flutter` for iOS Simulators and `usbmuxd`-forwarded physical devices (`flutter-tree`, `flutter-reload`)
+  - Cross-platform declarative TOML v2 `test <suite.toml>` (`platform` filters, `ios_package`) and iOS `qa-matrix` sweeps
+- [x] **Wave 3 (Pinned-TLS LAN Device Farm):**
+  - `papz-mobile-proto::farm` pinned-TLS 1.3 RPC server, RFC 6762 mDNS `_papz-farm._tcp.local` advertisement, pre-TLS CIDR allowlist, constant-time bearer token auth, exclusive per-device `FarmLeaseManager`, and `RemoteDevice` driver
+  - `papz-mobile serve`, `papz-mobile farm status`, global `--remote` / `--remote-pin` / `--remote-token` + `PAPZ_MOBILE_REMOTE*` env overrides, `[farm]` TOML config, and `ActiveDriver::Remote`
+
+## Remaining Roadmap (Upcoming)
+- [ ] **iOS 18 / 26 / 27 Simulator and Modern OLED iPhone Hardware Soak:** Verify native CoreDevice 26/27+ HID (`universalhidservice`) and display (`displayservice`) dispatch end-to-end on modern iOS/iPadOS hardware and macOS Simulators once hardware is available
+- [ ] **Cut `v0.2.0` Release:** Tag and publish `v0.2.0` after cross-platform iOS + LAN Device Farm hardware soak
+- [ ] **Google Play Internal Testing Release:** Publish the `play` `.aab` signed with the release upload key
+- [ ] **Workstation Passkey / WebAuthn Fallback:** Optional local biometric approval fallback + MCP lease tools
+- [ ] **Local Run History and Baseline Store:** Persistent run history and visual-regression baseline indexing
