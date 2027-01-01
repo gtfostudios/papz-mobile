@@ -8,8 +8,18 @@ final class PapzRunnerEntry: XCTestCase {
     private var server: PapzRunnerServer?
     private var keepRunning = true
 
+    private func extendExecutionTimeAllowance() {
+        #if canImport(XCTest) && os(iOS)
+        if #available(iOS 14.0, *) {
+            // Override XCTest's default 10-minute timeout so unattended runner sessions stay alive.
+            executionTimeAllowance = 60 * 60 * 24
+        }
+        #endif
+    }
+
     override func setUpWithError() throws {
         continueAfterFailure = true
+        extendExecutionTimeAllowance()
 
         // 1. Disable automatic Xcode diagnostic screenshots/recordings and remote query evaluation
         // to conserve RAM on 2 GiB A10 iPads.
@@ -32,6 +42,8 @@ final class PapzRunnerEntry: XCTestCase {
     }
 
     func testRunPapzServer() throws {
+        extendExecutionTimeAllowance()
+
         let envPort = ProcessInfo.processInfo.environment["PAPZ_RUNNER_PORT"]
         let port = envPort.flatMap(UInt16.init) ?? PapzRunnerServer.defaultPort
         let runnerServer = PapzRunnerServer(port: port)

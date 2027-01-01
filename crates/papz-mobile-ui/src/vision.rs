@@ -4,7 +4,8 @@
 
 use crate::report::{build_visual_diff_strip as compose_visual_diff_strip, ReportError};
 pub use crate::report::{build_contact_sheet, build_visual_diff_strip, ContactTile};
-use image::{ImageFormat, ImageReader, RgbaImage};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 pub use papz_mobile_core::{CoordScaleHint, CropRegion};
 use papz_mobile_core::{Rect, UiNode};
 pub use piccy::diff::SsimDiffResult;
@@ -91,10 +92,64 @@ pub fn encode_for_agent(
     })
 }
 
+/// Resolves EXIF orientation from the image decoder, falling back to `piccy::probe_image`
+/// (`kamadak-exif`) so PNG `eXIf` chunks emitted after `IDAT` (e.g., Apple ImageIO /
+/// `XCUIScreen.main.screenshot().pngRepresentation`) are honored alongside pre-`IDAT` chunks.
+fn detect_exif_orientation(bytes: &[u8], decoder: &mut impl ImageDecoder) -> Orientation {
+    let decoder_orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    if decoder_orientation != Orientation::NoTransforms {
+        return decoder_orientation;
+    }
+    piccy::probe_image(bytes)
+        .ok()
+        .and_then(|probe| u8::try_from(probe.orientation).ok())
+        .and_then(Orientation::from_exif)
+        .unwrap_or(Orientation::NoTransforms)
+}
+
+#[must_use]
+fn oriented_dimensions(raw_w: u32, raw_h: u32, orientation: Orientation) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (raw_h, raw_w),
+        _ => (raw_w, raw_h),
+    }
+}
+
+/// Decodes a raw PNG/JPEG/WebP screenshot and applies its EXIF orientation so pixel coordinates
+/// match upright logical display coordinates and `piccy`'s auto-oriented output.
+fn decode_oriented_image(bytes: &[u8]) -> Result<DynamicImage, VisionError> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| VisionError::Image(e.to_string()))?
+        .into_decoder()
+        .map_err(|e| VisionError::Image(e.to_string()))?;
+    let orientation = detect_exif_orientation(bytes, &mut decoder);
+    let mut img =
+        DynamicImage::from_decoder(decoder).map_err(|e| VisionError::Image(e.to_string()))?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+/// Reads the upright post-EXIF dimensions of a raw PNG/JPEG/WebP screenshot without decoding
+/// pixel data.
+fn oriented_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), VisionError> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| VisionError::Image(e.to_string()))?
+        .into_decoder()
+        .map_err(|e| VisionError::Image(e.to_string()))?;
+    let (raw_w, raw_h) = decoder.dimensions();
+    let orientation = detect_exif_orientation(bytes, &mut decoder);
+    Ok(oriented_dimensions(raw_w, raw_h, orientation))
+}
+
 /// Crops a raw PNG screenshot to `rect` (clamped to image bounds) and returns the cropped
 /// lossless PNG bytes alongside the exact clamped `CropRegion`.
 pub fn crop_png_bytes(png_bytes: &[u8], rect: Rect) -> Result<(Vec<u8>, CropRegion), VisionError> {
-    let img = image::load_from_memory(png_bytes).map_err(|e| VisionError::Image(e.to_string()))?;
+    let img = decode_oriented_image(png_bytes)?;
     let orig_w = img.width();
     let orig_h = img.height();
 
@@ -173,11 +228,7 @@ pub fn crop_and_prepare_screenshot(
     quality: u8,
     max_dimension: u32,
 ) -> Result<(EncodedImage, CoordScaleHint), VisionError> {
-    let (orig_w, orig_h) = ImageReader::new(Cursor::new(raw_png))
-        .with_guessed_format()
-        .map_err(|e| VisionError::Image(e.to_string()))?
-        .into_dimensions()
-        .map_err(|e| VisionError::Image(e.to_string()))?;
+    let (orig_w, orig_h) = oriented_image_dimensions(raw_png)?;
 
     let (encoded, applied_crop) = if let Some(rect) = crop {
         let (cropped_png, region) = crop_png_bytes(raw_png, rect)?;
@@ -252,9 +303,7 @@ pub fn annotate_set_of_mark(
     max_dimension: u32,
     max_marks: usize,
 ) -> Result<AnnotatedScreen, VisionError> {
-    let img = image::load_from_memory(raw_png)
-        .map_err(|e| VisionError::Image(e.to_string()))?
-        .into_rgba8();
+    let img = decode_oriented_image(raw_png)?.into_rgba8();
     let (width, height) = img.dimensions();
     let mut rgba = img.into_raw();
 
@@ -543,5 +592,145 @@ mod tests {
         let line_crop = hint_crop.format_one_line();
         assert!(line_crop.contains("crop=(40,80)"));
         assert!(line_crop.contains("device_x=40+round(x*2.000)"));
+    }
+
+    fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in chunk_type.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn exif_orientation_payload(orientation: u16) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(26);
+        payload.extend_from_slice(b"MM\x00\x2A\x00\x00\x00\x08");
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&0x0112u16.to_be_bytes());
+        payload.extend_from_slice(&3u16.to_be_bytes());
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&orientation.to_be_bytes());
+        payload.extend_from_slice(&0u16.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload
+    }
+
+    fn inject_png_exif_chunk(png: &[u8], orientation: u16, after_idat: bool) -> Vec<u8> {
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() >= 45);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+
+        let data = exif_orientation_payload(orientation);
+        let mut chunk = Vec::with_capacity(12 + data.len());
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"eXIf");
+        chunk.extend_from_slice(&data);
+        chunk.extend_from_slice(&png_crc32(b"eXIf", &data).to_be_bytes());
+
+        // Offset 33 = 8-byte PNG signature + 25-byte IHDR chunk; `len - 12` = right before IEND.
+        let insert_at = if after_idat { png.len() - 12 } else { 33 };
+        let mut out = Vec::with_capacity(png.len() + chunk.len());
+        out.extend_from_slice(&png[..insert_at]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&png[insert_at..]);
+        out
+    }
+
+    fn bottom_right_red_png(w: u32, h: u32, orientation: u16, after_idat: bool) -> Vec<u8> {
+        let mut img = RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+        // Paint bottom-right quadrant pure red in raw buffer; under Orientation=3 (180°),
+        // upright coordinates place this red block at the top-left quadrant.
+        for y in (h / 2)..h {
+            for x in (w / 2)..w {
+                img.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png).unwrap();
+        inject_png_exif_chunk(&buf.into_inner(), orientation, after_idat)
+    }
+
+    #[test]
+    fn exif_orientation_180_normalizes_decode_crop_and_set_of_mark() {
+        for after_idat in [false, true] {
+            let png = bottom_right_red_png(40, 20, 3, after_idat);
+
+            // 1. Direct oriented decode moves raw bottom-right red block to upright top-left.
+            let decoded = decode_oriented_image(&png)
+                .expect("decode oriented PNG")
+                .into_rgba8();
+            assert_eq!(decoded.dimensions(), (40, 20));
+            assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+            assert_eq!(decoded.get_pixel(39, 19).0, [255, 255, 255, 255]);
+
+            // 2. Cropping upright top-left captures the red pixels (not white raw top-left).
+            let (cropped_bytes, region) =
+                crop_png_bytes(&png, Rect::new(0, 0, 20, 10)).expect("crop oriented PNG");
+            assert_eq!(
+                region,
+                CropRegion {
+                    x: 0,
+                    y: 0,
+                    width: 20,
+                    height: 10
+                }
+            );
+            let cropped = image::load_from_memory(&cropped_bytes)
+                .expect("decode cropped PNG")
+                .into_rgba8();
+            assert_eq!(cropped.get_pixel(2, 2).0, [255, 0, 0, 255]);
+
+            // 3. Set-of-Mark draws the box onto the upright coordinate frame (bottom-right) while
+            // preserving the rotated red quadrant in the upright top-left.
+            let node = UiNode {
+                ref_id: "e1".to_string(),
+                role: "button".to_string(),
+                label: "Action".to_string(),
+                content_desc: String::new(),
+                resource_id: "btn_action".to_string(),
+                class_name: "UIButton".to_string(),
+                package: "com.example.ios".to_string(),
+                bounds: Rect::new(22, 12, 38, 19),
+                depth: 1,
+                clickable: true,
+                editable: false,
+                scrollable: false,
+                checkable: false,
+                checked: false,
+                enabled: true,
+                focused: false,
+                selected: false,
+                password: false,
+            };
+            let som = annotate_set_of_mark(&png, &[node], "png", 95, 0, 10)
+                .expect("annotate oriented PNG");
+            assert_eq!(som.marks.len(), 1);
+            let annotated = image::load_from_memory(&som.image.bytes)
+                .expect("decode annotated PNG")
+                .into_rgba8();
+            assert_eq!(annotated.dimensions(), (40, 20));
+            assert_eq!(annotated.get_pixel(0, 0).0, [255, 0, 0, 255]);
+            // First palette color [239, 68, 68, 255] drawn on bottom-right upright box border.
+            assert_eq!(annotated.get_pixel(22, 12).0, [239, 68, 68, 255]);
+        }
+    }
+
+    #[test]
+    fn exif_orientation_90_swaps_coord_scale_hint_dimensions() {
+        let png = bottom_right_red_png(40, 20, 6, true);
+        let (encoded, hint) =
+            crop_and_prepare_screenshot(&png, None, "png", 95, 0).expect("oriented 90 shot");
+        assert_eq!(encoded.width, 20);
+        assert_eq!(encoded.height, 40);
+        assert_eq!(hint.orig_width, 20);
+        assert_eq!(hint.orig_height, 40);
+        assert_eq!(hint.to_device_coords(10.0, 20.0), (10, 20));
     }
 }
