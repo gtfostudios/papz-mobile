@@ -27,7 +27,20 @@ Sister project to [`papz`](https://github.com/gtfostudios/papz) (web).
 
 ## Quick Start
 
-### Build and Verify
+### Install (Linux APT / GitHub Releases)
+
+```bash
+# Debian / Ubuntu (arm64 & amd64) via GTFO Studios APT repo
+curl -fsSL https://apt.gtfostudios.com/gtfo-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/gtfo-archive-keyring.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/gtfo-archive-keyring.gpg] https://apt.gtfostudios.com stable main" \
+  | sudo tee /etc/apt/sources.list.d/gtfo-studios.list >/dev/null
+sudo apt-get update && sudo apt-get install -y papz-mobile
+```
+
+Prebuilt `.deb` and `.rpm` packages (with `SHA256SUMS`) are also attached to [GitHub Releases](https://github.com/gtfostudios/papz-mobile/releases).
+
+### Build from Source and Verify
 
 ```bash
 # Build standard CLI / MCP server (Android + iOS Simulator + LAN Device Farm)

@@ -1,0 +1,17 @@
+name: "papz-mobile"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+release: "${PKG_RELEASE}"
+section: "utils"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Native Rust Android and iOS/iPadOS mobile automation CLI, MCP server, and LAN Device Farm"
+homepage: "https://github.com/gtfostudios/papz-mobile"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: "./target/${RUST_TARGET}/release/papz-mobile"
+    dst: "/usr/bin/papz-mobile"
+    file_info:
+      mode: 0755

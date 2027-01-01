@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-adb"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "papz-mobile-core",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-emu"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "thiserror 2.0.28",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-flutter"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "futures-util",
  "papz-mobile-adb",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-ios"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-jni"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "jni",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-media"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-proto"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1634,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "papz-mobile-ui"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "image",

@@ -3,9 +3,22 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation).
 
-## [Unreleased]
+## [0.1.9] - 2027-01-01 (Alpha)
 
 ### Added
+- **Zero-Touch ADB Auto-Reconnect, Transparent Display Auto-Wake, and Inventory Aliases:**
+  - Added `[adb].auto_reconnect` (`PAPZ_MOBILE_AUTO_RECONNECT`) to automatically query paired Companion `:8466` endpoints, prune stale offline `ip:<old_port>` entries, and reconnect rotated Wireless ADB ports.
+  - Added transparent Android screen auto-wake (`--no-auto-wake` / `PAPZ_MOBILE_NO_AUTO_WAKE` / `[adb].auto_wake`) before UI capture and interaction commands (skipped on virtual displays).
+  - Added public-safe TOML device inventory loader (`[inventory].path` / `PAPZ_MOBILE_INVENTORY` / `~/.config/papz-mobile/devices.toml`) supporting friendly aliases (`-s <alias>`) across CLI, `ios *` subcommands, Clearing House broker routing, and Tier-0 discovery seeding.
+- **Pure-Rust `papz-mobile tunnel` (`adb reverse`) and Companion Device Health Telemetry:**
+  - Added `papz-mobile tunnel <port> [--local <port>]`, `--list`, `--remove`, and `--remove-all` over `AdbWire`.
+  - Added on-demand battery percentage, temperature, charging/plugged state, and screen interactivity fields to Companion `:8466/api/status` (`companion-status --ai`).
+- **Local Run History, Named SSIM Baseline Store, and MCP Lease/Admin Actions:**
+  - Added zero-dependency `papz-mobile-core::history` (`RunHistoryStore` JSONL log + `BaselineStore` PNG/JSON store under `$XDG_DATA_HOME/papz-mobile`), auto-recording from `test`, `qa-matrix`, and `baseline diff`, plus CLI `papz-mobile history list|show|clear` and `papz-mobile baseline save|list|diff|delete`.
+  - Extended MCP `mobile_companion` with `leases`, `revoke_lease`, `clear_leases`, and signed `remote_admin` actions while preserving the 47-tool MCP schema budget.
+- **Linux Multi-Arch Packaging (`packaging/nfpm.yaml`) and iOS/WSL2 Lab Helpers:**
+  - Added `packaging/nfpm.yaml` for `arm64` and `amd64` `.deb`/`.rpm` releases.
+  - Added `scripts/provision-ios-dev.sh` (iOS/iPadOS readiness audit and QA checklist) and `scripts/wsl2-usbipd-farm-rebind.ps1` (Windows WSL2 `usbipd` + `portproxy` + firewall reboot helper).
 - **Pure-Rust Physical USB iOS Host Stack (`crates/papz-mobile-ios/src/host/`, `--features idevice-host`):**
   - Integrated pinned `idevice = "=0.1.69"` behind six `#![forbid(unsafe_code)]` adapter modules (`tunnel`, `ddi`, `xctest_host`, `native_dvt`, `installer`, `coredevice_native`) supporting zero-Mac Linux/WSL2/Windows USB automation alongside macOS.
   - Added zero-admin userspace CoreDevice/RSD tunneling, Personalized DDI asset discovery and mounting (`mobile_image_mounter` + `tss` + `amfi`), zero-runner-RAM DVT screenshots (`papz-mobile ios dvt-shot`), DVT `SysmontapClient` CPU/memory telemetry, `os_trace_relay` log streaming, `installation_proxy` app listing and `.ipa` installation (`papz-mobile ios apps`), and automatic iOS/iPadOS 26/27+ native CoreDevice dispatch (`[ios].prefer_coredevice_native`).
@@ -35,6 +48,7 @@ Versioning follows SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments t
 - Fixed Android Companion `ZincCircleIconButton` touch targets to meet the 48dp Material floor.
 - Fixed broker-managed `ActiveDriver` resolution when targeting an iOS UDID with `-s`, accepted `PAPZ_MOBILE_IOS_AUTO_START` cleanly under strict config env parsing, and skipped auto-virtual-display provisioning on iOS targets.
 - Hardened `os_trace_relay` timeout handling, `sysmontap` baseline-sample skipping, USB Lockdown DDI mounting, and XCTest runner startup timeouts on physical iOS hardware.
+- Fixed 180-degree `PortraitUpsideDown` SpringBoard accessibility-to-touch coordinate mapping in `papz-mobile-ios` and added visible-first child prioritization (`papz_prioritize_visible_children`) in `PapzIosRunnerObjC` / `PapzRunnerServer.swift` for long `UITableView` lists.
 
 ## [0.1.8] - 2026-12-31 (Alpha)
 
