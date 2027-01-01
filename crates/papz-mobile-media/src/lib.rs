@@ -65,5 +65,6 @@ pub use voice::{
 };
 pub use watch::{
     encode_lmi1_webp_frame, run_watch_server, run_watch_server_with_config, start_watch_server,
-    WatchError, WatchHandle, WatchOptions, WatchServerConfig, WatchVideoMode,
+    ClearingHouseStatusProvider, WatchError, WatchHandle, WatchOptions, WatchServerConfig,
+    WatchVideoMode,
 };

@@ -16,6 +16,7 @@ pub struct MobileConfig {
     pub policy: PolicyConfig,
     pub capture: CaptureConfig,
     pub mcp: McpConfig,
+    pub clearinghouse: ClearingHouseConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +135,58 @@ impl Default for McpConfig {
     }
 }
 
+/// `[clearinghouse]` broker and multi-agent slot scheduling configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClearingHouseConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_url: Option<String>,
+    pub default_ttl_secs: u64,
+    pub wait_timeout_secs: u64,
+    pub max_virtual_displays: usize,
+    pub starvation_threshold_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_listen_addr: Option<String>,
+    pub lan_allowed_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_token_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_tls_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_tls_key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_tls_pin_sha256: Option<String>,
+}
+
+impl Default for ClearingHouseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket_path: None,
+            broker_url: None,
+            default_ttl_secs: 120,
+            wait_timeout_secs: 90,
+            max_virtual_displays: 3,
+            starvation_threshold_secs: 30,
+            lan_listen_addr: None,
+            lan_allowed_cidrs: vec![
+                "127.0.0.1/32".to_string(),
+                "::1/128".to_string(),
+                "10.0.0.0/8".to_string(),
+                "172.16.0.0/12".to_string(),
+                "192.168.0.0/16".to_string(),
+            ],
+            lan_token_path: None,
+            lan_tls_cert_path: None,
+            lan_tls_key_path: None,
+            lan_tls_pin_sha256: None,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config file {path}: {source}")]
@@ -216,6 +269,78 @@ impl MobileConfig {
         if let Some(lock_dir) = env.get_string("lock_dir") {
             cfg.policy.lock_dir = lock_dir;
         }
+        if let Some(sock) = env.get_string("broker_sock") {
+            let trimmed = sock.trim();
+            cfg.clearinghouse.socket_path = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(url) = env.get_string("broker_url") {
+            let trimmed = url.trim();
+            cfg.clearinghouse.broker_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(enabled) = env
+            .get_bool("clearinghouse_enabled")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.enabled = enabled;
+        }
+        if let Some(ttl) = env
+            .get_u64("clearinghouse_default_ttl_secs")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.default_ttl_secs = ttl;
+        }
+        if let Some(wait) = env
+            .get_u64("clearinghouse_wait_timeout_secs")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.wait_timeout_secs = wait;
+        }
+        if let Some(max_vd) = env
+            .get_usize("clearinghouse_max_virtual_displays")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.max_virtual_displays = max_vd;
+        }
+        if let Some(starv) = env
+            .get_u64("clearinghouse_starvation_threshold_secs")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.starvation_threshold_secs = starv;
+        }
+        if let Some(addr) = env.get_string("clearinghouse_lan_listen_addr") {
+            let trimmed = addr.trim();
+            cfg.clearinghouse.lan_listen_addr = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(tok_path) = env.get_string("clearinghouse_lan_token_path") {
+            let trimmed = tok_path.trim();
+            cfg.clearinghouse.lan_token_path =
+                (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(pin) = env.get_string("clearinghouse_lan_tls_pin_sha256") {
+            let trimmed = pin.trim();
+            cfg.clearinghouse.lan_tls_pin_sha256 =
+                (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        // CLI/MCP Clearing House runtime env overrides (consumed cleanly so `finish_strict()` passes).
+        if let Some(broker) = env.get_string("broker") {
+            let trimmed = broker.trim();
+            if !trimmed.is_empty() {
+                cfg.clearinghouse.broker_url = Some(trimmed.to_string());
+            }
+        }
+        if let Some(pin) = env.get_string("broker_pin") {
+            let trimmed = pin.trim();
+            if !trimmed.is_empty() {
+                cfg.clearinghouse.lan_tls_pin_sha256 = Some(trimmed.to_string());
+            }
+        }
+        if let Some(true) = env.get_bool("no_broker").map_err(ConfigError::Env)? {
+            cfg.clearinghouse.enabled = false;
+        }
+        // Consumed by CLI/MCP at runtime; never persisted into MobileConfig (keeps `--dump-config` secret-safe).
+        let _ = env.get_string("lease");
+        let _ = env.get_string("broker_token");
+        let _ = env.get_string("agent");
         env.finish_strict().map_err(ConfigError::Env)?;
 
         cfg.validate()?;
@@ -279,6 +404,49 @@ impl MobileConfig {
             if IpCidr::parse(cidr).is_none() {
                 errors.push(format!(
                     "network.allowed_wireless_cidrs: invalid CIDR entry: {cidr:?}"
+                ));
+            }
+        }
+
+        if !(1..=16).contains(&self.clearinghouse.max_virtual_displays) {
+            errors.push(format!(
+                "clearinghouse.max_virtual_displays: {} out of range 1..=16",
+                self.clearinghouse.max_virtual_displays
+            ));
+        }
+        if !(5..=3_600).contains(&self.clearinghouse.default_ttl_secs) {
+            errors.push(format!(
+                "clearinghouse.default_ttl_secs: {} out of range 5..=3600",
+                self.clearinghouse.default_ttl_secs
+            ));
+        }
+        if !(1..=3_600).contains(&self.clearinghouse.wait_timeout_secs) {
+            errors.push(format!(
+                "clearinghouse.wait_timeout_secs: {} out of range 1..=3600",
+                self.clearinghouse.wait_timeout_secs
+            ));
+        }
+        if !(1..=600).contains(&self.clearinghouse.starvation_threshold_secs) {
+            errors.push(format!(
+                "clearinghouse.starvation_threshold_secs: {} out of range 1..=600",
+                self.clearinghouse.starvation_threshold_secs
+            ));
+        }
+        for cidr in &self.clearinghouse.lan_allowed_cidrs {
+            if IpCidr::parse(cidr).is_none() {
+                errors.push(format!(
+                    "clearinghouse.lan_allowed_cidrs: invalid CIDR entry: {cidr:?}"
+                ));
+            }
+        }
+        if let Some(pin) = &self.clearinghouse.lan_tls_pin_sha256 {
+            let clean = pin
+                .trim()
+                .strip_prefix("sha256:")
+                .unwrap_or(pin.trim());
+            if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                errors.push(format!(
+                    "clearinghouse.lan_tls_pin_sha256: must be 64 hex chars (optional 'sha256:' prefix), got {pin:?}"
                 ));
             }
         }
@@ -381,6 +549,35 @@ impl EnvOverrides {
         }
     }
 
+    fn get_u64(&mut self, key: &str) -> Result<Option<u64>, String> {
+        match self.get_string(key) {
+            Some(v) => v
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("{}_{}: invalid u64 {:?}", self.prefix, key.to_ascii_uppercase(), v)),
+            None => Ok(None),
+        }
+    }
+
+    fn get_usize(&mut self, key: &str) -> Result<Option<usize>, String> {
+        match self.get_string(key) {
+            Some(v) => v
+                .trim()
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|_| {
+                    format!(
+                        "{}_{}: invalid usize {:?}",
+                        self.prefix,
+                        key.to_ascii_uppercase(),
+                        v
+                    )
+                }),
+            None => Ok(None),
+        }
+    }
+
     fn get_bool(&mut self, key: &str) -> Result<Option<bool>, String> {
         match self.get_string(key) {
             Some(v) => match v.trim().to_ascii_lowercase().as_str() {
@@ -432,5 +629,77 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("capture.default_format"));
         assert!(msg.contains("allowed_wireless_cidrs"));
+    }
+
+    #[test]
+    fn clearinghouse_config_defaults_and_validation() {
+        let cfg = MobileConfig::default();
+        assert!(cfg.clearinghouse.enabled);
+        assert_eq!(cfg.clearinghouse.default_ttl_secs, 120);
+        assert_eq!(cfg.clearinghouse.wait_timeout_secs, 90);
+        assert_eq!(cfg.clearinghouse.max_virtual_displays, 3);
+        assert_eq!(cfg.clearinghouse.starvation_threshold_secs, 30);
+        assert_eq!(cfg.clearinghouse.lan_allowed_cidrs.len(), 5);
+
+        let mut bad = cfg;
+        bad.clearinghouse.max_virtual_displays = 0;
+        bad.clearinghouse.lan_allowed_cidrs.push("bad-cidr".into());
+        bad.clearinghouse.lan_tls_pin_sha256 = Some("not-hex".into());
+        let err = bad.validate().expect_err("must reject invalid clearinghouse config");
+        let msg = err.to_string();
+        assert!(msg.contains("clearinghouse.max_virtual_displays"));
+        assert!(msg.contains("clearinghouse.lan_allowed_cidrs"));
+        assert!(msg.contains("clearinghouse.lan_tls_pin_sha256"));
+    }
+
+    #[test]
+    fn mobile_config_load_accepts_clearinghouse_cli_mcp_env_vars() {
+        struct EnvGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, prev) in &self.0 {
+                    match prev {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let keys = [
+            "PAPZ_MOBILE_LEASE",
+            "PAPZ_MOBILE_NO_BROKER",
+            "PAPZ_MOBILE_BROKER",
+            "PAPZ_MOBILE_BROKER_TOKEN",
+            "PAPZ_MOBILE_BROKER_PIN",
+            "PAPZ_MOBILE_AGENT",
+        ];
+        let saved = keys
+            .iter()
+            .map(|&k| (k, std::env::var(k).ok()))
+            .collect::<Vec<_>>();
+        let _guard = EnvGuard(saved);
+
+        let pin = "a".repeat(64);
+        std::env::set_var("PAPZ_MOBILE_LEASE", "lease_env_test");
+        std::env::set_var("PAPZ_MOBILE_NO_BROKER", "true");
+        std::env::set_var("PAPZ_MOBILE_BROKER", "tls://127.0.0.1:9443");
+        std::env::set_var("PAPZ_MOBILE_BROKER_TOKEN", "ephemeral-secret-token");
+        std::env::set_var("PAPZ_MOBILE_BROKER_PIN", &pin);
+        std::env::set_var("PAPZ_MOBILE_AGENT", "ci-agent-1");
+
+        let loaded = MobileConfig::load(None).expect("load must accept clearinghouse runtime env vars");
+        assert!(!loaded.config.clearinghouse.enabled);
+        assert_eq!(
+            loaded.config.clearinghouse.broker_url.as_deref(),
+            Some("tls://127.0.0.1:9443")
+        );
+        assert_eq!(
+            loaded.config.clearinghouse.lan_tls_pin_sha256.as_deref(),
+            Some(pin.as_str())
+        );
+        // Secret token must never appear in redacted config dumps.
+        let dumped = loaded.config.dump_redacted_toml();
+        assert!(!dumped.contains("ephemeral-secret-token"));
     }
 }

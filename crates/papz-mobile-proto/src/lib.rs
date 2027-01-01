@@ -1,11 +1,22 @@
 //! `papz-mobile-proto`: 3-tier LAN/port discovery (mDNS + fixed-port/stickybeak + paced single-host
-//! Wireless ADB port probe) and mutual-auth companion pairing protocol (`pair-host` + reverse WS).
+//! Wireless ADB port probe), mutual-auth companion pairing protocol (`pair-host` + reverse WS),
+//! and Clearing House broker transport (local Unix socket + opt-in pinned LAN TLS).
 #![forbid(unsafe_code)]
 
+pub mod clearinghouse;
 pub mod companion;
 pub mod discover;
 pub mod pairing;
 pub mod serve_apk;
+
+pub use clearinghouse::{
+    ensure_local_broker_running, heartbeat_interval_secs, load_or_generate_broker_tls,
+    load_or_generate_broker_token, parse_broker_endpoint, run_broker_server, start_broker_server,
+    BrokerEndpoint, BrokerError, BrokerHandle, BrokerPong, BrokerServerOptions, BrokerTlsIdentity,
+    ClearingHouseClient, ClearingHouseLeaseGuard, ReapDisplayHook,
+    DEFAULT_BROKER_CONNECT_TIMEOUT_MS, DEFAULT_REAP_INTERVAL_MS, DEFAULT_WAIT_CHUNK_MS,
+    MAX_WIRE_LINE_BYTES,
+};
 
 pub use companion::{
     fetch_companion_hello, fetch_companion_status, pair_approver_with_companion,

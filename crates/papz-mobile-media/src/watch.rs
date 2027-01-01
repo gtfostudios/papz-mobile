@@ -15,11 +15,15 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use papz_mobile_adb::AndroidDevice;
+use papz_mobile_core::clearinghouse::BrokerStatusSnapshot;
 use papz_mobile_core::{atomic_write_file, ct_eq_str, now_unix_secs, random_token_b64url, MobileKey};
 use papz_mobile_ui::{dhash_distance, encode_for_agent, wrap_preencoded_webp};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -182,14 +186,46 @@ pub enum WatchVideoMode {
     H264Preferred,
 }
 
-/// Extended watch server configuration supporting H.264 WebCodecs streaming and live GOP replay.
-#[derive(Debug, Clone)]
+/// Async callback supplying a live Clearing House [`BrokerStatusSnapshot`] for `GET /api/clearinghouse`.
+pub type ClearingHouseStatusProvider = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Option<BrokerStatusSnapshot>> + Send>> + Send + Sync,
+>;
+
+/// Extended watch server configuration supporting H.264 WebCodecs streaming, live GOP replay,
+/// and optional Clearing House status visibility.
+#[derive(Clone)]
 pub struct WatchServerConfig {
     pub options: WatchOptions,
     pub prefer_h264: bool,
     pub video_mode: WatchVideoMode,
     pub gop_max_duration_secs: u64,
     pub gop_max_bytes: usize,
+    pub clearinghouse_status: Option<ClearingHouseStatusProvider>,
+}
+
+impl fmt::Debug for WatchServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WatchServerConfig")
+            .field("options", &self.options)
+            .field("prefer_h264", &self.prefer_h264)
+            .field("video_mode", &self.video_mode)
+            .field("gop_max_duration_secs", &self.gop_max_duration_secs)
+            .field("gop_max_bytes", &self.gop_max_bytes)
+            .field(
+                "clearinghouse_status",
+                &self.clearinghouse_status.as_ref().map(|_| "<provider>"),
+            )
+            .finish()
+    }
+}
+
+impl WatchServerConfig {
+    /// Attaches an optional live Clearing House status provider for `/api/clearinghouse`.
+    #[must_use]
+    pub fn with_clearinghouse_status(mut self, provider: ClearingHouseStatusProvider) -> Self {
+        self.clearinghouse_status = Some(provider);
+        self
+    }
 }
 
 impl Default for WatchServerConfig {
@@ -200,6 +236,7 @@ impl Default for WatchServerConfig {
             video_mode: WatchVideoMode::Auto,
             gop_max_duration_secs: DEFAULT_GOP_MAX_DURATION_SECS,
             gop_max_bytes: DEFAULT_GOP_MAX_BYTES,
+            clearinghouse_status: None,
         }
     }
 }
@@ -212,6 +249,7 @@ impl From<WatchOptions> for WatchServerConfig {
             video_mode: WatchVideoMode::WebPOnly,
             gop_max_duration_secs: DEFAULT_GOP_MAX_DURATION_SECS,
             gop_max_bytes: DEFAULT_GOP_MAX_BYTES,
+            clearinghouse_status: None,
         }
     }
 }
@@ -278,6 +316,14 @@ impl WatchHandle {
     pub async fn save_replay_mp4(&self, path: &Path) -> Result<usize, WatchError> {
         let snapshot = self.snapshot_gop().await;
         Ok(mux_h264_mp4_to_file(&snapshot, path)?)
+    }
+
+    /// Queries the configured Clearing House status provider, returning `None` in standalone watch mode.
+    pub async fn clearinghouse_status(&self) -> Option<BrokerStatusSnapshot> {
+        match &self.state.clearinghouse_status {
+            Some(provider) => (provider)().await,
+            None => None,
+        }
     }
 
     /// Signals the watch server to shut down gracefully.
@@ -352,6 +398,12 @@ struct H264InitCache {
     latest_keyframe: Option<Bytes>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct ClearingHouseApiResponse {
+    available: bool,
+    snapshot: Option<BrokerStatusSnapshot>,
+}
+
 struct WatchState {
     expected_token: String,
     device: AndroidDevice,
@@ -366,6 +418,7 @@ struct WatchState {
     recorder: Option<Mutex<MobileRecorder>>,
     read_only: bool,
     h264_enabled: bool,
+    clearinghouse_status: Option<ClearingHouseStatusProvider>,
 }
 
 /// Starts the live watch HTTP + WebSocket server in the background and returns a [`WatchHandle`]
@@ -421,6 +474,7 @@ pub async fn start_watch_server(
         recorder,
         read_only: opts.read_only,
         h264_enabled,
+        clearinghouse_status: config.clearinghouse_status.clone(),
     });
 
     eprintln!(
@@ -503,12 +557,23 @@ pub async fn start_watch_server(
         shutdown_tx,
     };
 
+    // Register SIGTERM before spawning `server_task` so Unix `kill <pid>` is caught even during
+    // startup (e.g., while `start_video_stream` is initializing `papz-video-mirror`).
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
     // 2. Accept loop handling HTTP viewer page, `/api/takeover`, and WebSocket upgrade on `/ws`.
     let server_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        let shutdown_signal = wait_shutdown_signal(sigterm);
+        #[cfg(not(unix))]
+        let shutdown_signal = wait_shutdown_signal();
+        tokio::pin!(shutdown_signal);
+
         loop {
             let accepted = tokio::select! {
                 biased;
-                _ = tokio::signal::ctrl_c() => break,
+                _ = &mut shutdown_signal => break,
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
@@ -535,7 +600,30 @@ pub async fn start_watch_server(
     Ok((handle, server_task))
 }
 
-/// Starts the live watch HTTP + WebSocket server with [`WatchServerConfig`] until `Ctrl+C`.
+/// Waits for `SIGINT` (Ctrl+C) or, on Unix, `SIGTERM` so `papz-mobile watch` tears down
+/// hardware H.264 streams and virtual displays cleanly on `kill <pid>`.
+#[cfg(unix)]
+async fn wait_shutdown_signal(mut sigterm: Option<tokio::signal::unix::Signal>) {
+    match sigterm.as_mut() {
+        Some(term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        None => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+/// Waits for `SIGINT` (Ctrl+C) on non-Unix platforms.
+#[cfg(not(unix))]
+async fn wait_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Starts the live watch HTTP + WebSocket server with [`WatchServerConfig`] until `SIGINT`/`SIGTERM`.
 pub async fn run_watch_server_with_config(
     device: AndroidDevice,
     config: WatchServerConfig,
@@ -697,6 +785,22 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Res
         return Ok(());
     }
 
+    // Live Clearing House active slots and FIFO queue snapshot API.
+    if route_path == "/api/clearinghouse" && method.eq_ignore_ascii_case("GET") {
+        let snapshot = match &state.clearinghouse_status {
+            Some(provider) => (provider)().await,
+            None => None,
+        };
+        let payload = ClearingHouseApiResponse {
+            available: snapshot.is_some(),
+            snapshot,
+        };
+        let body = serde_json::to_string(&payload)
+            .unwrap_or_else(|_| r#"{"available":false,"snapshot":null}"#.to_string());
+        write_json_response(&mut stream, "200 OK", &body).await?;
+        return Ok(());
+    }
+
     // Plain HTTP GET / -> serve embedded live watch HTML page.
     let body = WATCH_HTML.replace("__SERIAL__", state.device.serial());
     let resp = format!(
@@ -803,6 +907,40 @@ const WATCH_HTML: &str = r#"<!doctype html>
   #takeoverReason { font-size:14px; color:#fafafa; }
   #resumeAgentBtn { background:#059669; border-color:#10b981; color:#ecfdf5; font-weight:600; white-space:nowrap; }
   #resumeAgentBtn:hover { background:#10b981; }
+  .ch-card { width:100%; max-width:900px; margin:10px 16px 0; background:#18181b; border:1px solid #27272a; border-radius:10px; box-sizing:border-box; overflow:hidden; }
+  .ch-header { width:100%; background:transparent; border:none; border-radius:0; padding:8px 12px; display:flex; align-items:center; justify-content:space-between; gap:10px; color:#e4e4e7; font:inherit; text-align:left; }
+  .ch-header:hover { background:#27272a; }
+  .ch-header-left, .ch-header-right { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .ch-dot { width:8px; height:8px; border-radius:999px; background:#71717a; flex-shrink:0; }
+  .ch-dot.online { background:#10b981; box-shadow:0 0 0 3px rgba(16,185,129,0.2); }
+  .ch-title { font-size:12px; font-weight:700; letter-spacing:0.04em; text-transform:uppercase; color:#d4d4d8; }
+  .ch-pill { background:#09090b; border:1px solid #3f3f46; border-radius:999px; padding:2px 8px; font-size:11px; color:#d4d4d8; font-variant-numeric:tabular-nums; }
+  .ch-pill-muted { color:#a1a1aa; border-color:#27272a; }
+  .ch-chevron { font-size:11px; color:#a1a1aa; transition:transform 120ms ease; }
+  .ch-card:not(.collapsed) .ch-chevron { transform:rotate(180deg); }
+  .ch-body { border-top:1px solid #27272a; padding:10px 12px; display:flex; flex-direction:column; gap:10px; }
+  .ch-card.collapsed .ch-body { display:none; }
+  .ch-inactive { font-size:12px; color:#a1a1aa; padding:4px 2px; }
+  .ch-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:12px; }
+  .ch-col { display:flex; flex-direction:column; gap:6px; min-width:0; }
+  .ch-col-title { margin:0; font-size:11px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:#a1a1aa; }
+  .ch-list { display:flex; flex-direction:column; gap:6px; }
+  .ch-empty { font-size:12px; color:#71717a; background:#09090b; border:1px dashed #27272a; border-radius:8px; padding:8px 10px; }
+  .ch-row { background:#09090b; border:1px solid #27272a; border-radius:8px; padding:7px 9px; display:flex; flex-direction:column; gap:4px; }
+  .ch-row-top, .ch-row-meta { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; font-size:12px; }
+  .ch-row-group { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+  .ch-mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; color:#e4e4e7; }
+  .ch-agent { color:#fafafa; font-weight:600; word-break:break-word; }
+  .ch-label { color:#a1a1aa; font-size:11px; word-break:break-word; }
+  .ch-meta-text { color:#a1a1aa; font-size:11px; font-variant-numeric:tabular-nums; }
+  .ch-badge { border-radius:6px; padding:1px 6px; font-size:10px; font-weight:700; letter-spacing:0.03em; border:1px solid transparent; max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .ch-badge-vd { background:rgba(99,102,241,0.16); border-color:#6366f1; color:#a5b4fc; }
+  .ch-badge-excl { background:rgba(245,158,11,0.16); border-color:#f59e0b; color:#fcd34d; }
+  .ch-badge-ro { background:rgba(16,185,129,0.16); border-color:#10b981; color:#6ee7b7; }
+  .ch-badge-disp { background:#18181b; border-color:#3f3f46; color:#d4d4d8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .ch-prio-high { background:rgba(244,63,94,0.16); border-color:#f43f5e; color:#fda4af; }
+  .ch-prio-normal { background:#18181b; border-color:#3f3f46; color:#d4d4d8; }
+  .ch-prio-low { background:#18181b; border-color:#27272a; color:#a1a1aa; }
   main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; gap:12px; }
   #screen, #videoCanvas { max-height:78vh; max-width:92vw; border-radius:16px; border:2px solid #27272a; background:#000; cursor:crosshair; user-select:none; }
   #videoCanvas { display:none; }
@@ -826,6 +964,34 @@ const WATCH_HTML: &str = r#"<!doctype html>
   </div>
   <button id="resumeAgentBtn" type="button">Resume Agent</button>
 </section>
+<section id="chCard" class="ch-card collapsed" aria-label="Clearing House status">
+  <button id="chToggle" type="button" class="ch-header" aria-expanded="false" aria-controls="chBody">
+    <span class="ch-header-left">
+      <span id="chDot" class="ch-dot" aria-hidden="true"></span>
+      <span class="ch-title">Clearing House</span>
+      <span id="chStatusText" class="ch-pill ch-pill-muted">Offline</span>
+      <span id="chModeBadge" class="ch-pill ch-pill-muted">standalone</span>
+    </span>
+    <span class="ch-header-right">
+      <span id="chActiveCount" class="ch-pill">0 active</span>
+      <span id="chQueueCount" class="ch-pill">0 queued</span>
+      <span class="ch-chevron" aria-hidden="true">&#9662;</span>
+    </span>
+  </button>
+  <div id="chBody" class="ch-body">
+    <div id="chInactiveMsg" class="ch-inactive">Clearing House inactive (standalone watch)</div>
+    <div id="chGrid" class="ch-grid" style="display:none">
+      <div class="ch-col">
+        <h4 class="ch-col-title">Active Slots</h4>
+        <div id="chActiveList" class="ch-list"></div>
+      </div>
+      <div class="ch-col">
+        <h4 class="ch-col-title">FIFO Queue</h4>
+        <div id="chQueueList" class="ch-list"></div>
+      </div>
+    </div>
+  </div>
+</section>
 <main>
   <img id="screen" alt="Live device screen" draggable="false" />
   <canvas id="videoCanvas" aria-label="Live H.264 device screen"></canvas>
@@ -845,6 +1011,20 @@ const pauseBtn = document.getElementById('pauseBtn');
 const takeoverBanner = document.getElementById('takeoverBanner');
 const takeoverReason = document.getElementById('takeoverReason');
 const resumeAgentBtn = document.getElementById('resumeAgentBtn');
+const chCard = document.getElementById('chCard');
+const chToggle = document.getElementById('chToggle');
+const chDot = document.getElementById('chDot');
+const chStatusText = document.getElementById('chStatusText');
+const chModeBadge = document.getElementById('chModeBadge');
+const chActiveCount = document.getElementById('chActiveCount');
+const chQueueCount = document.getElementById('chQueueCount');
+const chInactiveMsg = document.getElementById('chInactiveMsg');
+const chGrid = document.getElementById('chGrid');
+const chActiveList = document.getElementById('chActiveList');
+const chQueueList = document.getElementById('chQueueList');
+
+let lastChSnapshot = null;
+let lastChReceivedAtMs = 0;
 
 let devW = 1080, devH = 2400, paused = false, downPt = null, frames = 0;
 const supportsWebCodecs = ('VideoDecoder' in window) && (typeof EncodedVideoChunk !== 'undefined');
@@ -1017,6 +1197,210 @@ resumeAgentBtn.onclick = async () => {
 pollTakeover();
 setInterval(pollTakeover, 1500);
 
+function makeEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  return el;
+}
+
+function formatDurationMs(ms) {
+  const totalSecs = Math.max(0, Math.floor(ms / 1000));
+  if (totalSecs < 60) return `${totalSecs}s`;
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  if (mins < 60) return `${mins}m ${secs}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m`;
+}
+
+function describeSlotMode(mode) {
+  if (mode && mode.kind === 'virtual_display') {
+    const pkg = typeof mode.package === 'string' && mode.package ? mode.package : 'unknown';
+    return { text: `VD:${pkg}`, cls: 'ch-badge ch-badge-vd' };
+  }
+  if (mode && mode.kind === 'exclusive_device') {
+    return { text: 'EXCLUSIVE', cls: 'ch-badge ch-badge-excl' };
+  }
+  if (mode && mode.kind === 'read_only_shared') {
+    return { text: 'RO', cls: 'ch-badge ch-badge-ro' };
+  }
+  return { text: 'UNKNOWN', cls: 'ch-badge ch-badge-ro' };
+}
+
+function describePriority(priority) {
+  const p = String(priority || 'normal').toLowerCase();
+  if (p === 'high') return { text: 'HIGH', cls: 'ch-badge ch-prio-high' };
+  if (p === 'low') return { text: 'LOW', cls: 'ch-badge ch-prio-low' };
+  return { text: 'NORMAL', cls: 'ch-badge ch-prio-normal' };
+}
+
+function estimatedSnapshotNowMs() {
+  if (!lastChSnapshot) return Date.now();
+  const base = Number(lastChSnapshot.timestamp_ms) || Date.now();
+  const elapsed = Math.max(0, Date.now() - lastChReceivedAtMs);
+  return base + elapsed;
+}
+
+function renderClearingHouseInactive() {
+  lastChSnapshot = null;
+  chDot.classList.remove('online');
+  chStatusText.textContent = 'Offline';
+  chModeBadge.textContent = 'standalone';
+  chActiveCount.textContent = '0 active';
+  chQueueCount.textContent = '0 queued';
+  chInactiveMsg.textContent = 'Clearing House inactive (standalone watch)';
+  chInactiveMsg.style.display = 'block';
+  chGrid.style.display = 'none';
+  chActiveList.replaceChildren();
+  chQueueList.replaceChildren();
+}
+
+function renderClearingHouseSnapshot(snap) {
+  const nowMs = estimatedSnapshotNowMs();
+  chDot.classList.add('online');
+  chStatusText.textContent = 'Online';
+  const modeStr = (snap.broker && snap.broker.mode) ? String(snap.broker.mode) : 'local';
+  chModeBadge.textContent = modeStr;
+  chActiveCount.textContent = `${Number(snap.total_active_leases) || 0} active`;
+  chQueueCount.textContent = `${Number(snap.total_queued_tickets) || 0} queued`;
+  chInactiveMsg.style.display = 'none';
+  chGrid.style.display = 'grid';
+
+  const devices = Array.isArray(snap.devices) ? snap.devices : [];
+  const activeNodes = [];
+  const queueNodes = [];
+
+  for (const dev of devices) {
+    const devSerial = dev && dev.device_serial ? String(dev.device_serial) : '';
+    const leases = Array.isArray(dev && dev.active_leases) ? dev.active_leases : [];
+    for (const lease of leases) {
+      const row = makeEl('div', 'ch-row');
+      const top = makeEl('div', 'ch-row-top');
+      const left = makeEl('div', 'ch-row-group');
+      const serial = lease.device_serial || devSerial || 'unknown';
+      left.appendChild(makeEl('span', 'ch-mono', serial));
+      const modeDesc = describeSlotMode(lease.mode);
+      left.appendChild(makeEl('span', modeDesc.cls, modeDesc.text));
+      if (typeof lease.display_id === 'number') {
+        left.appendChild(makeEl('span', 'ch-badge ch-badge-disp', `display #${lease.display_id}`));
+      }
+      top.appendChild(left);
+      const remMs = Math.max(0, (Number(lease.expires_at_ms) || 0) - nowMs);
+      const ttlEl = makeEl('span', 'ch-meta-text', `TTL ${formatDurationMs(remMs)}`);
+      ttlEl.dataset.expiresAtMs = String(Number(lease.expires_at_ms) || 0);
+      top.appendChild(ttlEl);
+
+      const meta = makeEl('div', 'ch-row-meta');
+      const who = makeEl('div', 'ch-row-group');
+      who.appendChild(makeEl('span', 'ch-agent', lease.agent_id || 'anonymous'));
+      if (lease.label) {
+        who.appendChild(makeEl('span', 'ch-label', lease.label));
+      }
+      meta.appendChild(who);
+      if (lease.host) {
+        meta.appendChild(makeEl('span', 'ch-meta-text', lease.host));
+      }
+
+      row.appendChild(top);
+      row.appendChild(meta);
+      activeNodes.push(row);
+    }
+
+    const tickets = Array.isArray(dev && dev.queued_tickets) ? dev.queued_tickets : [];
+    tickets.forEach((ticket, idx) => {
+      const row = makeEl('div', 'ch-row');
+      const top = makeEl('div', 'ch-row-top');
+      const left = makeEl('div', 'ch-row-group');
+      left.appendChild(makeEl('span', 'ch-mono', `#${idx + 1}`));
+      const prioDesc = describePriority(ticket.priority);
+      left.appendChild(makeEl('span', prioDesc.cls, prioDesc.text));
+      const modeDesc = describeSlotMode(ticket.mode);
+      left.appendChild(makeEl('span', modeDesc.cls, modeDesc.text));
+      top.appendChild(left);
+      const waitMs = Math.max(0, nowMs - (Number(ticket.enqueued_at_ms) || nowMs));
+      const waitEl = makeEl('span', 'ch-meta-text', `wait ${formatDurationMs(waitMs)}`);
+      waitEl.dataset.enqueuedAtMs = String(Number(ticket.enqueued_at_ms) || nowMs);
+      top.appendChild(waitEl);
+
+      const meta = makeEl('div', 'ch-row-meta');
+      const who = makeEl('div', 'ch-row-group');
+      who.appendChild(makeEl('span', 'ch-agent', ticket.agent_id || 'anonymous'));
+      if (ticket.label) {
+        who.appendChild(makeEl('span', 'ch-label', ticket.label));
+      }
+      meta.appendChild(who);
+      const serial = ticket.device_serial || devSerial;
+      if (serial) {
+        meta.appendChild(makeEl('span', 'ch-mono', serial));
+      }
+
+      row.appendChild(top);
+      row.appendChild(meta);
+      queueNodes.push(row);
+    });
+  }
+
+  if (activeNodes.length === 0) {
+    chActiveList.replaceChildren(makeEl('div', 'ch-empty', 'No active leases'));
+  } else {
+    chActiveList.replaceChildren(...activeNodes);
+  }
+
+  if (queueNodes.length === 0) {
+    chQueueList.replaceChildren(makeEl('div', 'ch-empty', 'Queue empty'));
+  } else {
+    chQueueList.replaceChildren(...queueNodes);
+  }
+}
+
+function refreshClearingHouseTimers() {
+  if (!lastChSnapshot || document.hidden) return;
+  const nowMs = estimatedSnapshotNowMs();
+  for (const el of chActiveList.querySelectorAll('[data-expires-at-ms]')) {
+    const exp = Number(el.dataset.expiresAtMs) || 0;
+    el.textContent = `TTL ${formatDurationMs(Math.max(0, exp - nowMs))}`;
+  }
+  for (const el of chQueueList.querySelectorAll('[data-enqueued-at-ms]')) {
+    const enq = Number(el.dataset.enqueuedAtMs) || nowMs;
+    el.textContent = `wait ${formatDurationMs(Math.max(0, nowMs - enq))}`;
+  }
+}
+
+async function pollClearingHouse() {
+  if (document.hidden) return;
+  try {
+    const res = await fetch(`/api/clearinghouse?token=${encodeURIComponent(token)}`, { cache: 'no-store' });
+    if (!res.ok) {
+      renderClearingHouseInactive();
+      return;
+    }
+    const data = await res.json();
+    if (data && data.available && data.snapshot) {
+      lastChSnapshot = data.snapshot;
+      lastChReceivedAtMs = Date.now();
+      renderClearingHouseSnapshot(data.snapshot);
+    } else {
+      renderClearingHouseInactive();
+    }
+  } catch (_) {
+    renderClearingHouseInactive();
+  }
+}
+
+chToggle.onclick = () => {
+  const isCollapsed = chCard.classList.toggle('collapsed');
+  chToggle.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+};
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pollClearingHouse();
+});
+
+pollClearingHouse();
+setInterval(pollClearingHouse, 2500);
+setInterval(refreshClearingHouseTimers, 1000);
+
 ws.onopen = () => {
   statusEl.textContent = 'live';
   ws.send(JSON.stringify({ type: 'client_caps', webcodecs: supportsWebCodecs }));
@@ -1150,9 +1534,239 @@ mod tests {
         assert_eq!(cfg.video_mode, WatchVideoMode::Auto);
         assert_eq!(cfg.gop_max_duration_secs, DEFAULT_GOP_MAX_DURATION_SECS);
         assert_eq!(cfg.gop_max_bytes, DEFAULT_GOP_MAX_BYTES);
+        assert!(cfg.clearinghouse_status.is_none());
 
         let webp_cfg = WatchServerConfig::from(WatchOptions::default());
         assert!(!webp_cfg.prefer_h264);
         assert_eq!(webp_cfg.video_mode, WatchVideoMode::WebPOnly);
+        assert!(webp_cfg.clearinghouse_status.is_none());
+    }
+
+    #[test]
+    fn watch_html_includes_clearinghouse_panel_and_safe_dom_escaping() {
+        assert!(WATCH_HTML.contains("/api/clearinghouse"));
+        assert!(WATCH_HTML.contains("chCard"));
+        assert!(WATCH_HTML.contains("chActiveList"));
+        assert!(WATCH_HTML.contains("chQueueList"));
+        assert!(WATCH_HTML.contains("Active Slots"));
+        assert!(WATCH_HTML.contains("FIFO Queue"));
+        assert!(WATCH_HTML.contains("Clearing House inactive (standalone watch)"));
+        assert!(WATCH_HTML.contains("2500"));
+        assert!(WATCH_HTML.contains("VD:"));
+        assert!(WATCH_HTML.contains("EXCLUSIVE"));
+        assert!(WATCH_HTML.contains("'RO'"));
+        assert!(WATCH_HTML.contains("document.createElement"));
+        assert!(WATCH_HTML.contains(".textContent"));
+        assert!(!WATCH_HTML.contains("innerHTML"));
+        assert!(!WATCH_HTML.contains("outerHTML"));
+        assert!(!WATCH_HTML.contains("insertAdjacentHTML"));
+    }
+
+    fn mock_broker_snapshot() -> BrokerStatusSnapshot {
+        use papz_mobile_core::clearinghouse::{
+            ActiveLease, BrokerEndpointInfo, DeviceSlotStatus, QueuePriority, QueuedTicket,
+            SchedulerConfig, SlotMode,
+        };
+
+        BrokerStatusSnapshot {
+            timestamp_ms: 1_700_000_000_000,
+            broker: BrokerEndpointInfo {
+                version: "0.1.0".to_string(),
+                pid: 4242,
+                uptime_ms: 60_000,
+                mode: "local+lan-tls".to_string(),
+                socket_path: Some("/tmp/papz-ch.sock".to_string()),
+                lan_listen_addr: Some("127.0.0.1:9443".to_string()),
+                local_host: "localhost".to_string(),
+            },
+            config: SchedulerConfig::default(),
+            total_active_leases: 2,
+            total_queued_tickets: 1,
+            devices: vec![DeviceSlotStatus {
+                device_serial: "emulator-5554".to_string(),
+                max_virtual_displays: 3,
+                active_virtual_displays: 1,
+                has_exclusive: false,
+                active_leases: vec![
+                    ActiveLease {
+                        lease_id: "lease-vd-1".to_string(),
+                        device_serial: "emulator-5554".to_string(),
+                        mode: SlotMode::VirtualDisplay {
+                            package: "com.example.shop".to_string(),
+                        },
+                        agent_id: "agent-alpha".to_string(),
+                        label: "<script>alert(1)</script>".to_string(),
+                        pid: Some(1234),
+                        host: "localhost".to_string(),
+                        display_id: Some(2),
+                        acquired_at_ms: 1_699_999_990_000,
+                        expires_at_ms: 1_700_000_110_000,
+                        last_heartbeat_ms: 1_700_000_000_000,
+                        ttl_secs: 120,
+                    },
+                    ActiveLease {
+                        lease_id: "lease-ro-1".to_string(),
+                        device_serial: "emulator-5554".to_string(),
+                        mode: SlotMode::ReadOnlyShared,
+                        agent_id: "agent-telemetry".to_string(),
+                        label: "logcat".to_string(),
+                        pid: Some(1235),
+                        host: "localhost".to_string(),
+                        display_id: None,
+                        acquired_at_ms: 1_699_999_995_000,
+                        expires_at_ms: 1_700_000_055_000,
+                        last_heartbeat_ms: 1_700_000_000_000,
+                        ttl_secs: 60,
+                    },
+                ],
+                queued_tickets: vec![QueuedTicket {
+                    ticket_id: "ticket-1".to_string(),
+                    device_serial: "emulator-5554".to_string(),
+                    mode: SlotMode::ExclusiveDevice,
+                    priority: QueuePriority::High,
+                    agent_id: "agent-beta".to_string(),
+                    label: "qa-matrix".to_string(),
+                    pid: Some(2345),
+                    host: "localhost".to_string(),
+                    ttl_secs: 180,
+                    enqueued_at_ms: 1_699_999_985_000,
+                }],
+            }],
+        }
+    }
+
+    fn make_test_watch_state(
+        token: &str,
+        provider: Option<ClearingHouseStatusProvider>,
+    ) -> Arc<WatchState> {
+        use papz_mobile_adb::{AdbClient, AdbWire};
+
+        let wire = AdbWire::new(
+            "127.0.0.1".to_string(),
+            1,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            false,
+        );
+        let device = AdbClient::with_wire(wire).device("emulator-5554");
+        let (webp_tx, _) = broadcast::channel::<Arc<String>>(4);
+        let (video_tx, _) = broadcast::channel::<Bytes>(4);
+        Arc::new(WatchState {
+            expected_token: token.to_string(),
+            device,
+            webp_tx,
+            latest_webp: Mutex::new(None),
+            video_tx,
+            h264_init: Mutex::new(H264InitCache::default()),
+            gop_ring: Mutex::new(GopRingBuffer::new(
+                DEFAULT_GOP_MAX_DURATION_SECS,
+                DEFAULT_GOP_MAX_BYTES,
+            )),
+            last_h264_unix: AtomicU64::new(0),
+            webp_fallback_clients: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            recorder: None,
+            read_only: false,
+            h264_enabled: false,
+            clearinghouse_status: provider,
+        })
+    }
+
+    async fn send_http_request(state: Arc<WatchState>, raw_req: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_connection(stream, state).await.expect("handle_connection");
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(raw_req.as_bytes())
+            .await
+            .expect("write request");
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.expect("read response");
+        server.await.expect("server join");
+        String::from_utf8(resp).expect("utf8 response")
+    }
+
+    #[tokio::test]
+    async fn watch_server_config_with_clearinghouse_provider_and_debug() {
+        let expected = mock_broker_snapshot();
+        let snap_clone = expected.clone();
+        let provider: ClearingHouseStatusProvider = Arc::new(move || {
+            let s = snap_clone.clone();
+            Box::pin(async move { Some(s) })
+        });
+        let cfg = WatchServerConfig::default().with_clearinghouse_status(provider);
+        let debug_str = format!("{cfg:?}");
+        assert!(debug_str.contains("WatchServerConfig"));
+        assert!(debug_str.contains("<provider>"));
+
+        let got = (cfg.clearinghouse_status.expect("provider"))().await;
+        assert_eq!(got, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn clearinghouse_endpoint_rejects_unauthenticated_requests() {
+        let state = make_test_watch_state("tok-secret-42", None);
+        let resp = send_http_request(
+            Arc::clone(&state),
+            "GET /api/clearinghouse HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+
+        let bad_resp = send_http_request(
+            state,
+            "GET /api/clearinghouse?token=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(bad_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    }
+
+    #[tokio::test]
+    async fn clearinghouse_endpoint_returns_unavailable_when_unconfigured() {
+        let state = make_test_watch_state("tok-secret-42", None);
+        let resp = send_http_request(
+            state,
+            "GET /api/clearinghouse?token=tok-secret-42 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("Content-Type: application/json; charset=utf-8\r\n"));
+        assert!(resp.contains("Cache-Control: no-store\r\n"));
+
+        let (_, body) = resp.split_once("\r\n\r\n").expect("http body");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(parsed["available"], serde_json::json!(false));
+        assert!(parsed["snapshot"].is_null());
+    }
+
+    #[tokio::test]
+    async fn clearinghouse_endpoint_returns_live_snapshot_with_bearer_auth() {
+        let expected = mock_broker_snapshot();
+        let snap_clone = expected.clone();
+        let provider: ClearingHouseStatusProvider = Arc::new(move || {
+            let s = snap_clone.clone();
+            Box::pin(async move { Some(s) })
+        });
+        let state = make_test_watch_state("tok-secret-42", Some(provider));
+        let resp = send_http_request(
+            state,
+            "GET /api/clearinghouse HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-secret-42\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("Content-Type: application/json; charset=utf-8\r\n"));
+        assert!(resp.contains("Cache-Control: no-store\r\n"));
+
+        let (_, body) = resp.split_once("\r\n\r\n").expect("http body");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(parsed["available"], serde_json::json!(true));
+        let roundtrip: BrokerStatusSnapshot =
+            serde_json::from_value(parsed["snapshot"].clone()).expect("snapshot roundtrip");
+        assert_eq!(roundtrip, expected);
     }
 }

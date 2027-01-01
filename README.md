@@ -19,8 +19,9 @@ Sister project to [`papz`](https://github.com/gtfostudios/papz) (web).
 - **AI Test-Suite CLI (`--ai` / `--json` / Human):** Global `--display-id <ID>` and ephemeral `--virtual-display <WxH@DPI>` (`PAPZ_VIRTUAL_DISPLAY`, auto-cleaned on exit), `vdisplay create|resize|destroy|list`, cross-process ref cache & Compose `--test-tag` targeting (`tap e11` / `tap --test-tag login_submit`, `double-tap`, `drag`, `pinch`, `scroll-to --test-tag ...`, `type --ref e19|--test-tag ... --clear`, `wait-for --test-tag ...`, `hide-keyboard`), ref/region-cropped `shot --ref`/`--clip` with 1-line `CoordScaleHint`, everyday device controls (`clipboard`, `push`, `pull`, `app-clear`, `packages`, `uninstall`, `permission`, `orientation`, `demo-mode`, `animations`, `notifications`, `location` + `location play-gpx`, `locale`), voice/camera/sensor/a11y QA (`voice providers|voices|synth|transcribe|speak|capture`, `camera inject`, `simulate fingerprint|sensor|shake|posture|battery`, `a11y talkback`), telemetry, JNI crash tombstones & offline 16 KB ELF auditing (`perf jank`, `perf startup`, `perf meminfo`, `crashes` with `crash_type`/`signal`/`faulting_lib`/`abort_message`/redacted `frames` for `native_jni`/`rust_panic`/`java`/`anr`, offline `apk-audit <path>` for `.apk`/`.aab`/`.so`, `health`, `network`), `takeover request|resolve`, `wait-for`, `assert-text`, `assert-audit`, single-call `batch`, declarative TOML v2 `test <suite.toml> [--trace-out <PATH>]` (`selector` with `test_tag`, `include`, `[[watcher]]`, `when`, `retry`/`repeat`, `$SECRET:ENV_VAR` zero-echo substitution, `deadline_ms`, `trace_on_failure`, perf/visual assertions, `voice_speak`, `audio_capture`, `gpx_play`, `simulate`, `camera_inject`, `human_takeover`, auto-attached crash logs & `.papztrace` failure bundles), and LAN `serve-apk`.
 - **Vision, WCAG 2.1, Flutter, WebView, H.264 Watch & Replay:** Pure-Rust WebP/PNG downscaling, `dHash` settle detection, Set-of-Mark `[1]..[N]` overlays, WCAG 2.1 pixel contrast auditing (`audit --wcag`), `8×8` SSIM visual-regression heatmaps + 3-up `Baseline | Current | Heatmap` diff strips, `piccy` contact sheets + standalone zero-CDN HTML5 QA reports (`qa-matrix --virtual-displays WxH@DPI,... --html-out`), Flutter Dart VM Service widget tree + hot reload + `ext.papz.*` media extensions, WebView CDP port forwarding, zero-CDN live browser watch (`papz-mobile watch --stream auto|h264|webp`) with WebCodecs `VideoDecoder` + automatic WebP fallback + Dark-Zinc `human_takeover` alert banners (`/api/takeover`, `/api/takeover/resolve`), and hardware H.264 instant replay (`papz-mobile replay --out replay.mp4` or `--trace` `.papztrace` bundles).
 - **Pure-Rust iOS Backend (`papz-mobile-ios`) & Swift Companion (`ios/PapzIosRunner/`):** Cross-platform `usbmuxd` + `lockdownd` wire protocol clients, iOS 17–18 (`15A5160n`) & iOS 26+ (`27A5194q`+) RSD / Personalized DDI cache inspection (`PAPZ_IOS_DDI_DIR`), macOS `xcrun simctl` Simulator pass-through (`ios simctl boot|shutdown|demo-bar|clear-bar|appearance|privacy|location|open-url`), unified `devices` discovery (`platform=android|ios`), and `ios/PapzIosRunner/` XCTest HTTP/1.1 runner (`:8468` / `usbmuxd`) with native Apple offline voice parity (`AVSpeechSynthesizer.write` TTS & iOS 26+ `SpeechAnalyzer` / on-device `SFSpeechRecognizer` STT, zero mic permission).
+- **Papz Clearing House (Multi-Agent Device Broker):** Transparent multi-agent phone sharing over a local Unix domain socket (auto-started on demand, `0o700` dir / `0o600` socket) or opt-in LAN TLS broker (`papz-mobile ch start --lan-listen 0.0.0.0:9443`, self-signed ECDSA P-256 cert with SHA-256 pin, pre-TLS CIDR firewall, constant-time bearer token auth). A 2-tier scheduler runs up to `max_virtual_displays=3` distinct `--package <app_id>` sessions concurrently on focus-isolated Virtual Displays while serializing same-package and global mutations (`qa-matrix`, `voice`, `location`, `install`, `--display 0`, `--exclusive`) FIFO by priority (`high > normal > low`) with 30 s anti-starvation aging and dead-PID / TTL lease reaping (auto-cleaning orphan virtual displays). Controlled via `papz-mobile ch start|status|queue|claim|heartbeat|release|stop`, global `--lease`/`--broker`/`--broker-token`/`--broker-pin`/`--agent`/`--priority`/`--exclusive`/`--no-broker` flags, MCP `mobile_clearinghouse`, live Watch UI `/api/clearinghouse` panel, and `[clearinghouse]` TOML config.
 - **Multi-Device Fleet Pool (`fleet`):** Cross-process RAII per-device lockfiles (`fleet locks [--reap]`, PID + TTL stale reaping) and concurrent `JoinSet` multi-device suite execution (`fleet run --suites s1.toml,s2.toml --mode shard|broadcast`, one isolated `MobileSession` per device, aggregate `FleetRunReport`).
-- **Modular MCP Server (`--caps` & Code Mode):** Default `--caps core` exposes **20** token-lean `mobile_*` tools (including `mobile_request_human_takeover`); opt-in capability groups add `device` (+7, incl. `mobile_virtual_display`, `mobile_device_simulate`, `mobile_ios_control`, `mobile_fleet`), `flutter` (+2), `webview` (+1), `media` (+9, incl. `mobile_record_start`, `mobile_record_stop`, `mobile_replay_save`, `mobile_voice_speak`, `mobile_audio_capture`, `mobile_camera_inject`), and `perf` (+7: `mobile_perf_jank`, `mobile_perf_startup`, `mobile_perf_meminfo`, `mobile_crashes`, `mobile_system_health`, `mobile_network`, `mobile_apk_audit`) up to **46** tools (`--caps all`), or use `--mode code` for the ultra-lean **2-tool** (`mobile_api_search`, `mobile_run_batch`) batch profile covering the entire catalog.
+- **Modular MCP Server (`--caps` & Code Mode):** Default `--caps core` exposes **20** token-lean `mobile_*` tools (including `mobile_request_human_takeover`); opt-in capability groups add `device` (+8, incl. `mobile_clearinghouse`, `mobile_virtual_display`, `mobile_device_simulate`, `mobile_ios_control`, `mobile_fleet`), `flutter` (+2), `webview` (+1), `media` (+9, incl. `mobile_record_start`, `mobile_record_stop`, `mobile_replay_save`, `mobile_voice_speak`, `mobile_audio_capture`, `mobile_camera_inject`), and `perf` (+7: `mobile_perf_jank`, `mobile_perf_startup`, `mobile_perf_meminfo`, `mobile_crashes`, `mobile_system_health`, `mobile_network`, `mobile_apk_audit`) up to **47** tools (`--caps all`), or use `--mode code` for the ultra-lean **2-tool** (`mobile_api_search`, `mobile_run_batch`) batch profile covering all 47 tools.
 
 ## Quick Start
 
@@ -34,7 +35,7 @@ papz-mobile doctor --ai
 papz-mobile devices --ai
 
 # Pair with the Android Companion App (Host -> Phone :8466, works across WSL2/macOS/Linux/Windows)
-papz-mobile pair-app 482910 --host 192.168.1.50
+papz-mobile pair-app 482910 --host <phone-lan-ip>
 papz-mobile companion-status --connect --ai
 
 # Capture semantic snapshot, tap/type/scroll (by ref or Compose --test-tag), crop screenshots, or inspect device controls
@@ -74,13 +75,29 @@ papz-mobile ios runner health --addr 127.0.0.1:8468 --ai
 papz-mobile fleet locks --reap --ai
 papz-mobile fleet run --suites s1.toml,s2.toml --mode shard --ai
 
+# Multi-agent Clearing House (local Unix auto-start or opt-in LAN TLS phone sharing)
+papz-mobile ch status --ai
+papz-mobile ch queue --ai
+papz-mobile snap --package com.example.app --ai
+papz-mobile ch claim --package com.example.app --ai
+papz-mobile shot --package com.example.app --lease <lease-id> -o screen.webp --ai
+papz-mobile ch release <lease-id> --ai
+papz-mobile ch start --lan-listen 0.0.0.0:9443 --ai
+papz-mobile --broker tls://<broker-host>:9443 --broker-pin <sha256> --broker-token <token> snap --package com.example.app --ai
+papz-mobile ch stop --ai
+
 # Run as stdio MCP server (modular --caps profiles or 2-tool Code Mode)
 papz-mobile mcp                          # default: --caps core (20 tools)
 papz-mobile mcp --caps core,perf         # core + unrooted perf/JNI crashes/16KB apk-audit/health/network (27 tools)
-papz-mobile mcp --caps core,device       # core + device/files/install/vdisplay/simulate/ios/fleet (27 tools)
+papz-mobile mcp --caps core,device       # core + device/clearinghouse/files/install/vdisplay/simulate/ios/fleet (28 tools)
 papz-mobile mcp --caps core,media        # core + visual diff/video/display/replay/voice/camera (29 tools)
-papz-mobile mcp --caps all               # all capability groups (46 tools)
-papz-mobile mcp --mode code              # 2-tool batch profile (full catalog)
+papz-mobile mcp --caps all               # all capability groups (47 tools)
+papz-mobile mcp --mode code              # 2-tool batch profile (full 47-tool catalog)
 ```
+
+### Clearing House Config (`[clearinghouse]` in `papz-mobile.toml`)
+
+Configure broker defaults and optional LAN TLS phone-farm sharing under `[clearinghouse]`:
+`enabled` (`true`), `socket_path`, `broker_url`, `default_ttl_secs` (`120`), `wait_timeout_secs` (`90`), `max_virtual_displays` (`3`), `starvation_threshold_secs` (`30`), `lan_listen_addr`, `lan_allowed_cidrs`, `lan_token_path`, `lan_tls_cert_path`, `lan_tls_key_path`, and `lan_tls_pin_sha256`. Environment overrides use `PAPZ_MOBILE_BROKER*` (`PAPZ_MOBILE_BROKER`, `PAPZ_MOBILE_BROKER_SOCK`, `PAPZ_MOBILE_BROKER_URL`, `PAPZ_MOBILE_BROKER_PIN`, `PAPZ_MOBILE_BROKER_TOKEN`, `PAPZ_MOBILE_LEASE`, `PAPZ_MOBILE_AGENT`, `PAPZ_MOBILE_NO_BROKER`) and `PAPZ_MOBILE_CLEARINGHOUSE_*`.
 
 See [SETUP.md](SETUP.md) for device onboarding (Companion App, Wireless ADB, USB, static IP/DNS, WSL2 tips), [ARCHITECTURE.md](ARCHITECTURE.md), [CHANGELOG.md](CHANGELOG.md), and [TODO.md](TODO.md).

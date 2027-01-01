@@ -2,7 +2,7 @@
 //!
 //! Invariant: `stdout` is strictly reserved for MCP JSON-RPC frames; all diagnostics go to `stderr`.
 //! Supports modular `--caps` profiles (`core` = 20 tools by default, plus opt-in `device`,
-//! `flutter`, `webview`, `media`, `perf`, or `all` = 46 tools) and `--mode code` (2-tool batch profile).
+//! `flutter`, `webview`, `media`, `perf`, or `all` = 47 tools) and `--mode code` (2-tool batch profile).
 
 use crate::session::{
     inspect_ios_ddi_status, inspect_ios_device_info, parse_ios_runner_client, run_fleet_suites,
@@ -11,18 +11,21 @@ use crate::session::{
 };
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
-use papz_mobile_adb::AudioUsage;
+use papz_mobile_adb::{AdbClient, AudioUsage};
 use papz_mobile_core::{
-    default_fleet_lock_dir, default_lease_store_path, list_active_locks, parse_duration_secs,
-    reap_stale_locks, CidrSet, CropRegion, LeaseScope, SessionLeaseStore, SwipeDirection,
-    VirtualDisplaySpec, DEFAULT_LOCK_TTL_SECS,
+    classify_operation, default_broker_socket_path, default_fleet_lock_dir,
+    default_lease_store_path, format_broker_status_ai, format_lease_ai, list_active_locks,
+    parse_duration_secs, reap_stale_locks, CidrSet, ClaimOutcome, ClaimRequest,
+    ClearingHouseConfig, CropRegion, DeviceState, LeaseScope, QueuePriority, SessionLeaseStore,
+    SlotMode, SwipeDirection, VirtualDisplaySpec, DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_ios::{discover_ios_devices, simctl as ios_simctl};
 use papz_mobile_proto::{
-    default_paired_store_path, discover_devices, fetch_companion_status, request_and_wait_lease,
-    request_companion_lease, DiscoverOptions, LeaseRequestParams, PairedDeviceRecord,
-    PairedDeviceStore, COMPANION_DEFAULT_PORT,
+    default_paired_store_path, discover_devices, ensure_local_broker_running,
+    fetch_companion_status, parse_broker_endpoint, request_and_wait_lease, request_companion_lease,
+    BrokerEndpoint, ClearingHouseClient, ClearingHouseLeaseGuard, DiscoverOptions,
+    LeaseRequestParams, PairedDeviceRecord, PairedDeviceStore, COMPANION_DEFAULT_PORT,
 };
 use papz_mobile_ui::{format_snapshot, CompactDelta, UiSelector};
 use serde::{Deserialize, Serialize};
@@ -185,43 +188,81 @@ impl JsonRpcResponse {
     }
 }
 
+/// Per-server Clearing House broker state held alongside `MobileSession`.
+///
+/// Protected by its own `Mutex` so we NEVER hold the `MobileSession` mutex while waiting
+/// in the Clearing House broker queue.
+#[derive(Debug, Default)]
+struct McpBrokerState {
+    /// Optional sticky session lease acquired via `mobile_clearinghouse(action="claim")`.
+    sticky_lease: Option<ClearingHouseLeaseGuard>,
+    /// Last explicitly selected or targeted device serial in this MCP session.
+    last_serial: Option<String>,
+    /// Optional broker endpoint override (used by unit tests to target a temporary broker).
+    endpoint_override: Option<BrokerEndpoint>,
+}
+
+async fn release_sticky_lease(broker_state: &Arc<Mutex<McpBrokerState>>) {
+    let guard = {
+        let mut st = broker_state.lock().await;
+        st.sticky_lease.take()
+    };
+    if let Some(g) = guard {
+        let _ = g.release().await;
+    }
+}
+
 /// Runs the stdio JSON-RPC 2.0 MCP server loop until EOF or SIGINT/SIGTERM.
 pub async fn run_stdio_server(
     session: Arc<Mutex<MobileSession>>,
     mode: McpMode,
     caps: McpCapabilities,
 ) -> Result<()> {
+    let broker_state = Arc::new(Mutex::new(McpBrokerState::default()));
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
 
-    loop {
-        buf.clear();
-        let n = tokio::select! {
-            biased;
-            _ = shutdown_signal() => break,
-            res = reader.read_until(b'\n', &mut buf) => res?,
-        };
-        if n == 0 {
-            break;
+    let loop_res: Result<()> = async {
+        loop {
+            buf.clear();
+            let n = tokio::select! {
+                biased;
+                _ = shutdown_signal() => break,
+                res = reader.read_until(b'\n', &mut buf) => res?,
+            };
+            if n == 0 {
+                break;
+            }
+            if buf.len() > MAX_RPC_FRAME_BYTES {
+                let err = JsonRpcResponse::err(
+                    Value::Null,
+                    -32600,
+                    "Request frame exceeds 16 MiB limit",
+                );
+                write_response(&mut stdout, &err).await?;
+                continue;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(reply) =
+                handle_raw_frame_with_broker(trimmed, &session, &broker_state, mode, caps).await
+            {
+                write_response(&mut stdout, &reply).await?;
+            }
         }
-        if buf.len() > MAX_RPC_FRAME_BYTES {
-            let err =
-                JsonRpcResponse::err(Value::Null, -32600, "Request frame exceeds 16 MiB limit");
-            write_response(&mut stdout, &err).await?;
-            continue;
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(reply) = handle_raw_frame(trimmed, &session, mode, caps).await {
-            write_response(&mut stdout, &reply).await?;
-        }
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    // Always release any held sticky session lease cleanly on EOF, SIGINT/SIGTERM, or I/O error.
+    release_sticky_lease(&broker_state).await;
+    session.lock().await.set_broker_managed(false);
+    loop_res
 }
 
 async fn write_response(stdout: &mut tokio::io::Stdout, resp: &JsonRpcResponse) -> Result<()> {
@@ -233,12 +274,44 @@ async fn write_response(stdout: &mut tokio::io::Stdout, resp: &JsonRpcResponse) 
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
+#[cfg(test)]
 async fn handle_raw_frame(
     raw: &str,
     session: &Arc<Mutex<MobileSession>>,
+    mode: McpMode,
+    caps: McpCapabilities,
+) -> Option<JsonRpcResponse> {
+    let broker_state = Arc::new(Mutex::new(McpBrokerState::default()));
+    let res = handle_raw_frame_with_broker(raw, session, &broker_state, mode, caps).await;
+    release_sticky_lease(&broker_state).await;
+    res
+}
+
+async fn handle_raw_frame_with_broker(
+    raw: &str,
+    session: &Arc<Mutex<MobileSession>>,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
     mode: McpMode,
     caps: McpCapabilities,
 ) -> Option<JsonRpcResponse> {
@@ -292,7 +365,7 @@ async fn handle_raw_frame(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            match Box::pin(dispatch_tool(name, &args, session)).await {
+            match Box::pin(dispatch_tool(name, &args, session, broker_state)).await {
                 Ok(content) => Some(JsonRpcResponse::ok(
                     id,
                     json!({ "content": content, "isError": false }),
@@ -883,6 +956,34 @@ fn device_tool_defs() -> Vec<Value> {
                 }
             }),
         ),
+        tool_def(
+            "mobile_clearinghouse",
+            "Coordinate multi-agent device leases via the Papz Clearing House broker: inspect status, claim sticky virtual-display/exclusive/read-only leases, heartbeat, release, or force_release.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "claim", "heartbeat", "release", "force_release"]
+                    },
+                    "device_serial": { "type": "string", "description": "Target device serial (optional filter for status; auto-resolved if omitted on claim)" },
+                    "package": { "type": "string", "description": "App package for isolated VirtualDisplay slot (action=claim)" },
+                    "exclusive": { "type": "boolean", "description": "Force ExclusiveDevice slot (action=claim)" },
+                    "read_only": { "type": "boolean", "description": "Acquire ReadOnlyShared telemetry slot (action=claim)" },
+                    "ttl_secs": { "type": "integer", "minimum": 1, "description": "Lease TTL in seconds (action=claim or heartbeat)" },
+                    "wait_secs": { "type": "integer", "minimum": 0, "description": "Max queue wait timeout in seconds (action=claim)" },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["high", "normal", "low"],
+                        "default": "normal",
+                        "description": "Queue priority tier (action=claim)"
+                    },
+                    "lease_id": { "type": "string", "description": "Explicit lease ID (optional for heartbeat/release when sticky lease is held; required for force_release)" },
+                    "label": { "type": "string", "description": "Human-readable session/task label recorded on the lease (action=claim)" }
+                }
+            }),
+        ),
     ]
 }
 
@@ -1259,10 +1360,603 @@ fn select_paired_companion(
     }
 }
 
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_flag_truthy(key: &str) -> bool {
+    env_non_empty(key).is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn is_broker_bypassed(cfg: &ClearingHouseConfig) -> bool {
+    !cfg.enabled || env_flag_truthy("PAPZ_MOBILE_NO_BROKER")
+}
+
+fn resolve_agent_id() -> String {
+    env_non_empty("PAPZ_MOBILE_AGENT")
+        .unwrap_or_else(|| format!("papz-mcp-{}", std::process::id()))
+}
+
+fn resolve_host_for_endpoint(endpoint: &BrokerEndpoint) -> String {
+    match endpoint {
+        BrokerEndpoint::Unix(_) => DEFAULT_LOCAL_HOST.to_string(),
+        BrokerEndpoint::LanTls { .. } => {
+            env_non_empty("HOSTNAME").unwrap_or_else(|| DEFAULT_LOCAL_HOST.to_string())
+        }
+    }
+}
+
+async fn resolve_broker_endpoint(
+    cfg: &ClearingHouseConfig,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
+) -> Result<BrokerEndpoint> {
+    if let Some(ep) = broker_state.lock().await.endpoint_override.clone() {
+        return Ok(ep);
+    }
+
+    let token = env_non_empty("PAPZ_MOBILE_BROKER_TOKEN").or_else(|| {
+        cfg.lan_token_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    let pin = env_non_empty("PAPZ_MOBILE_BROKER_PIN").or_else(|| {
+        cfg.lan_tls_pin_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+
+    if let Some(spec) = env_non_empty("PAPZ_MOBILE_BROKER") {
+        return parse_broker_endpoint(&spec, token.as_deref(), pin.as_deref())
+            .map_err(|e| anyhow!("invalid PAPZ_MOBILE_BROKER endpoint: {e}"));
+    }
+
+    if let Some(url) = cfg
+        .broker_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return parse_broker_endpoint(url, token.as_deref(), pin.as_deref())
+            .map_err(|e| anyhow!("invalid clearinghouse.broker_url endpoint: {e}"));
+    }
+
+    if let Some(sock) = cfg
+        .socket_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(BrokerEndpoint::Unix(PathBuf::from(sock)));
+    }
+
+    Ok(BrokerEndpoint::Unix(default_broker_socket_path()))
+}
+
+async fn connect_broker_client(
+    cfg: &ClearingHouseConfig,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
+) -> Result<ClearingHouseClient> {
+    let endpoint = resolve_broker_endpoint(cfg, broker_state).await?;
+    if let BrokerEndpoint::Unix(ref sock) = endpoint {
+        let exe = std::env::current_exe().map_err(|e| {
+            anyhow!("failed to resolve current executable for broker auto-start: {e}")
+        })?;
+        ensure_local_broker_running(sock, &exe).await.map_err(|e| {
+            anyhow!(
+                "unable to reach or start local Clearing House broker at {}: {e} (set PAPZ_MOBILE_NO_BROKER=1 to bypass)",
+                sock.display()
+            )
+        })?;
+    }
+    Ok(ClearingHouseClient::new(endpoint))
+}
+
+/// Classifies an MCP tool call into its Clearing House [`SlotMode`], or `None` when the
+/// tool is offline/meta and should bypass the broker.
+#[must_use]
+fn classify_mcp_tool_slot(tool_name: &str, args: &Value) -> Option<SlotMode> {
+    let trimmed = tool_name.trim();
+    match trimmed {
+        "mobile_clearinghouse"
+        | "mobile_apk_audit"
+        | "mobile_devices"
+        | "mobile_fleet"
+        | "mobile_api_search"
+        | "mobile_run_batch"
+        | "mobile_doctor"
+        | "mobile_help"
+        | "mobile_paired_devices"
+        | "mobile_discover" => return None,
+        "mobile_ios_control" => {
+            if matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("devices" | "ddi_status")
+            ) {
+                return None;
+            }
+        }
+        "mobile_companion" => {
+            if matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("paired_devices")
+            ) {
+                return None;
+            }
+        }
+        _ => {}
+    }
+
+    let package = args
+        .get("package")
+        .or_else(|| args.get("app_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let explicit_display = args
+        .get("display_id")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+
+    let force_exclusive = args
+        .get("exclusive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let stripped = trimmed
+        .strip_prefix("mobile_")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+        .replace('_', "-");
+
+    let canonical_op = match stripped.as_str() {
+        "qa-matrix" => "qa-matrix",
+        "voice" | "voice-speak" | "audio-capture" => "voice",
+        "location" => "location",
+        "install" => "install",
+        "uninstall" => "uninstall",
+        "permissions" => "permissions",
+        "device-state" | "device-simulate" | "network" | "display" | "files"
+        | "camera-inject" | "select" | "connect" | "ios-control" | "companion" => "settings",
+        "device-ctl" => {
+            if args.get("action").and_then(Value::as_str) == Some("notifications") {
+                "notifications"
+            } else {
+                "settings"
+            }
+        }
+        "takeover" | "request-human-takeover" => "takeover",
+        "orientation" => "orientation",
+        "settings" => "settings",
+        "logs" | "logcat" => "logs",
+        "crashes" => "crashes",
+        "perf" | "perf-jank" | "perf-meminfo" => "perf",
+        "perf-startup" => "launch",
+        "status" | "system-health" => "status",
+        "info" => "info",
+        "notifications" => "notifications",
+        "snapshot" | "virtual-display" | "webview-forward" => "snapshot",
+        "screenshot" | "annotate" | "visual-diff" => "screenshot",
+        "wait" | "wait-for" => "wait",
+        "flutter" | "flutter-tree" | "flutter-reload" => "flutter",
+        "record" | "record-video" | "record-start" | "record-stop" | "replay-save" => "record",
+        other => other,
+    };
+
+    Some(classify_operation(
+        canonical_op,
+        package,
+        explicit_display,
+        force_exclusive,
+    ))
+}
+
+/// Resolves the target device serial for Clearing House check-in without holding `session`
+/// across network/queue waits.
+async fn resolve_target_serial_for_broker(
+    args: &Value,
+    session: &Arc<Mutex<MobileSession>>,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
+) -> Option<String> {
+    if let Some(explicit) = args
+        .get("device_serial")
+        .or_else(|| args.get("serial"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_string());
+    }
+
+    {
+        let st = broker_state.lock().await;
+        if let Some(ref last) = st.last_serial {
+            return Some(last.clone());
+        }
+        if let Some(ref sticky) = st.sticky_lease {
+            return Some(sticky.lease().device_serial.clone());
+        }
+    }
+
+    // Briefly lock session ONLY to clone AdbConfig, then query ADB outside the lock.
+    let adb_cfg = {
+        let sess = session.lock().await;
+        sess.config.adb.clone()
+    };
+    let adb = AdbClient::from_config(&adb_cfg);
+    if let Ok(devices) = adb.list_devices().await {
+        if let Some(online) = devices.into_iter().find(|d| d.state == DeviceState::Online) {
+            return Some(online.serial);
+        }
+    }
+    None
+}
+
+fn extract_created_display_id(tool_name: &str, blocks: &[Value]) -> Option<u32> {
+    if tool_name != "mobile_virtual_display" {
+        return None;
+    }
+    let text = blocks.first()?.get("text")?.as_str()?;
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    if parsed.get("action").and_then(Value::as_str) != Some("create") {
+        return None;
+    }
+    parsed
+        .get("display_id")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn extract_selected_serial(tool_name: &str, blocks: &[Value]) -> Option<String> {
+    if tool_name != "mobile_select" {
+        return None;
+    }
+    let text = blocks.first()?.get("text")?.as_str()?;
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    parsed
+        .get("serial")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+async fn dispatch_clearinghouse(
+    args: &Value,
+    session: &Arc<Mutex<MobileSession>>,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
+) -> Result<Vec<Value>> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'action'"))?
+        .trim()
+        .to_ascii_lowercase();
+
+    // Briefly lock session ONLY to clone ClearingHouseConfig & active_display_id.
+    let (ch_cfg, active_display_id) = {
+        let sess = session.lock().await;
+        (sess.config.clearinghouse.clone(), sess.active_display_id())
+    };
+
+    let client = connect_broker_client(&ch_cfg, broker_state).await?;
+
+    match action.as_str() {
+        "status" => {
+            let device_serial = args
+                .get("device_serial")
+                .or_else(|| args.get("serial"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let snap = client.status(device_serial).await?;
+            let ai_text = format_broker_status_ai(&snap).trim_end().to_string();
+            Ok(vec![
+                text_block(ai_text),
+                text_block(serde_json::to_string_pretty(&snap)?),
+            ])
+        }
+        "claim" => {
+            let device_serial = resolve_target_serial_for_broker(args, session, broker_state)
+                .await
+                .ok_or_else(|| {
+                    anyhow!(
+                        "mobile_clearinghouse claim requires 'device_serial' (no online device auto-discovered)"
+                    )
+                })?;
+
+            let exclusive = args
+                .get("exclusive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let read_only = args
+                .get("read_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if exclusive && read_only {
+                bail!("'exclusive' and 'read_only' cannot both be true");
+            }
+            let package = args
+                .get("package")
+                .or_else(|| args.get("app_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mode = if exclusive {
+                SlotMode::ExclusiveDevice
+            } else if read_only {
+                SlotMode::ReadOnlyShared
+            } else if let Some(pkg) = package {
+                SlotMode::VirtualDisplay {
+                    package: pkg.to_string(),
+                }
+            } else {
+                SlotMode::ExclusiveDevice
+            };
+
+            let priority = match args
+                .get("priority")
+                .and_then(Value::as_str)
+                .unwrap_or("normal")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "high" => QueuePriority::High,
+                "normal" => QueuePriority::Normal,
+                "low" => QueuePriority::Low,
+                other => {
+                    bail!("invalid priority '{other}' (expected high, normal, or low)");
+                }
+            };
+
+            let ttl_secs = args
+                .get("ttl_secs")
+                .and_then(Value::as_u64)
+                .or(Some(ch_cfg.default_ttl_secs));
+            let wait_secs = args
+                .get("wait_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(ch_cfg.wait_timeout_secs);
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mcp-session")
+                .to_string();
+
+            // Release any existing sticky lease first to avoid self-deadlock on the same device.
+            release_sticky_lease(broker_state).await;
+            session.lock().await.set_broker_managed(false);
+
+            let req = ClaimRequest {
+                device_serial: device_serial.clone(),
+                mode,
+                priority,
+                agent_id: resolve_agent_id(),
+                label,
+                pid: Some(std::process::id()),
+                host: resolve_host_for_endpoint(client.endpoint()),
+                ttl_secs,
+                display_id: active_display_id,
+            };
+
+            let guard = if wait_secs == 0 {
+                match client.claim(req).await? {
+                    ClaimOutcome::Granted(lease) => ClearingHouseLeaseGuard::new(client, lease),
+                    ClaimOutcome::Queued {
+                        ticket_id,
+                        position,
+                        blocking_leases,
+                    } => {
+                        let _ = client.cancel_ticket(&ticket_id).await;
+                        let blockers: Vec<String> = blocking_leases
+                            .iter()
+                            .map(|l| format!("{}({})", l.lease_id, l.mode.short_label()))
+                            .collect();
+                        bail!(
+                            "device '{device_serial}' slot busy (queue pos={position}, blockers=[{}], wait_secs=0)",
+                            blockers.join(", ")
+                        );
+                    }
+                }
+            } else {
+                ClearingHouseLeaseGuard::acquire(
+                    client,
+                    req,
+                    Duration::from_secs(wait_secs),
+                    |_, _| {},
+                )
+                .await?
+            };
+
+            let lease = guard.lease().clone();
+            {
+                let mut st = broker_state.lock().await;
+                st.sticky_lease = Some(guard);
+                st.last_serial = Some(device_serial);
+            }
+            session.lock().await.set_broker_managed(true);
+
+            let ai_text = format_lease_ai(&lease);
+            Ok(vec![
+                text_block(ai_text),
+                text_block(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "claim",
+                    "sticky": true,
+                    "lease": lease
+                }))?),
+            ])
+        }
+        "heartbeat" => {
+            let extend_ttl = args.get("ttl_secs").and_then(Value::as_u64);
+            let explicit_id = args
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let lease = {
+                let mut st = broker_state.lock().await;
+                let matches_sticky = st.sticky_lease.as_ref().is_some_and(|g| {
+                    explicit_id.is_none() || explicit_id == Some(g.lease_id())
+                });
+                if matches_sticky {
+                    let guard = st.sticky_lease.as_mut().expect("checked is_some");
+                    guard.heartbeat_now(extend_ttl).await?
+                } else {
+                    drop(st);
+                    let id = explicit_id
+                        .map(ToString::to_string)
+                        .or_else(|| env_non_empty("PAPZ_MOBILE_LEASE"))
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "mobile_clearinghouse heartbeat requires 'lease_id' or an active sticky session lease"
+                            )
+                        })?;
+                    client.heartbeat(&id, extend_ttl).await?
+                }
+            };
+
+            let ai_text = format_lease_ai(&lease);
+            Ok(vec![
+                text_block(ai_text),
+                text_block(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "heartbeat",
+                    "lease": lease
+                }))?),
+            ])
+        }
+        "release" => {
+            let explicit_id = args
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let sticky_guard = {
+                let mut st = broker_state.lock().await;
+                let matches_sticky = st.sticky_lease.as_ref().is_some_and(|g| {
+                    explicit_id.is_none() || explicit_id == Some(g.lease_id())
+                });
+                if matches_sticky {
+                    st.sticky_lease.take()
+                } else {
+                    None
+                }
+            };
+
+            let (released, promoted_count) = if let Some(guard) = sticky_guard {
+                guard.release().await?
+            } else {
+                let id = explicit_id
+                    .map(ToString::to_string)
+                    .or_else(|| env_non_empty("PAPZ_MOBILE_LEASE"))
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "mobile_clearinghouse release requires 'lease_id' or an active sticky session lease"
+                        )
+                    })?;
+                client.release(&id).await?
+            };
+            {
+                let has_sticky = broker_state.lock().await.sticky_lease.is_some();
+                session.lock().await.set_broker_managed(has_sticky);
+            }
+
+            let ai_text = format!(
+                "released lease={} dev={} mode={} held_ms={} promoted={}",
+                released.lease_id,
+                released.device_serial,
+                released.mode.short_label(),
+                released.held_ms,
+                promoted_count
+            );
+            Ok(vec![
+                text_block(ai_text),
+                text_block(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "release",
+                    "lease": released,
+                    "promoted_count": promoted_count
+                }))?),
+            ])
+        }
+        "force_release" => {
+            let id = args
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("mobile_clearinghouse force_release requires 'lease_id'")
+                })?;
+
+            // If forcing release of our own sticky lease, clear local guard state first.
+            let matching_sticky = {
+                let mut st = broker_state.lock().await;
+                if st.sticky_lease.as_ref().is_some_and(|g| g.lease_id() == id) {
+                    st.sticky_lease.take()
+                } else {
+                    None
+                }
+            };
+
+            let (released, promoted_count) = client.force_release(id).await?;
+            drop(matching_sticky);
+            {
+                let has_sticky = broker_state.lock().await.sticky_lease.is_some();
+                session.lock().await.set_broker_managed(has_sticky);
+            }
+
+            let ai_text = format!(
+                "force_released lease={} dev={} mode={} held_ms={} promoted={}",
+                released.lease_id,
+                released.device_serial,
+                released.mode.short_label(),
+                released.held_ms,
+                promoted_count
+            );
+            Ok(vec![
+                text_block(ai_text),
+                text_block(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "force_release",
+                    "lease": released,
+                    "promoted_count": promoted_count
+                }))?),
+            ])
+        }
+        other => Err(anyhow!(
+            "unknown mobile_clearinghouse action '{other}' (expected status, claim, heartbeat, release, or force_release)"
+        )),
+    }
+}
+
 async fn dispatch_tool(
     name: &str,
     args: &Value,
     session: &Arc<Mutex<MobileSession>>,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
 ) -> Result<Vec<Value>> {
     if name == "mobile_api_search" {
         let query = args
@@ -1292,13 +1986,153 @@ async fn dispatch_tool(
                 return Err(anyhow!("nested mobile_run_batch is not allowed"));
             }
             let step_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-            let res = Box::pin(dispatch_tool(tool, &step_args, session)).await?;
+            let res = Box::pin(dispatch_tool(tool, &step_args, session, broker_state)).await?;
             combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
             combined.extend(res);
         }
         return Ok(combined);
     }
 
+    if name == "mobile_clearinghouse" {
+        return Box::pin(dispatch_clearinghouse(args, session, broker_state)).await;
+    }
+
+    // Transparent Clearing House auto-check-in for device MCP tools.
+    let slot_mode = classify_mcp_tool_slot(name, args);
+    let mut per_call_guard: Option<ClearingHouseLeaseGuard> = None;
+    let mut external_lease: Option<(ClearingHouseClient, String)> = None;
+    let mut sticky_serial: Option<String> = None;
+
+    if let Some(mode) = slot_mode {
+        // 1. Briefly snapshot ClearingHouseConfig & active_display_id without holding session across I/O.
+        let (ch_cfg, initial_display_id) = {
+            let sess = session.lock().await;
+            (sess.config.clearinghouse.clone(), sess.active_display_id())
+        };
+
+        if !is_broker_bypassed(&ch_cfg) {
+            let caller_lease_id = args
+                .get("lease_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| env_non_empty("PAPZ_MOBILE_LEASE"));
+
+            if let Some(ext_id) = caller_lease_id {
+                // 2a. Caller supplied an external lease_id -> heartbeat and proceed.
+                let client = connect_broker_client(&ch_cfg, broker_state).await?;
+                client.heartbeat(&ext_id, None).await.map_err(|e| {
+                    anyhow!("Clearing House heartbeat failed for lease '{ext_id}': {e}")
+                })?;
+                external_lease = Some((client, ext_id));
+            } else if let Some(target_serial) =
+                resolve_target_serial_for_broker(args, session, broker_state).await
+            {
+                // 2b. Reuse sticky session lease if already held for the same device.
+                let has_matching_sticky = {
+                    let st = broker_state.lock().await;
+                    st.sticky_lease
+                        .as_ref()
+                        .is_some_and(|g| g.lease().device_serial == target_serial)
+                };
+
+                if has_matching_sticky {
+                    sticky_serial = Some(target_serial);
+                } else {
+                    // 2c. Acquire a per-call lease guard (session mutex is NOT held while queued).
+                    let client = connect_broker_client(&ch_cfg, broker_state).await?;
+                    let req = ClaimRequest {
+                        device_serial: target_serial,
+                        mode,
+                        priority: QueuePriority::Normal,
+                        agent_id: resolve_agent_id(),
+                        label: format!("mcp:{name}"),
+                        pid: Some(std::process::id()),
+                        host: resolve_host_for_endpoint(client.endpoint()),
+                        ttl_secs: Some(ch_cfg.default_ttl_secs),
+                        display_id: initial_display_id,
+                    };
+                    let guard = ClearingHouseLeaseGuard::acquire(
+                        client,
+                        req,
+                        Duration::from_secs(ch_cfg.wait_timeout_secs),
+                        |_, _| {},
+                    )
+                    .await?;
+                    per_call_guard = Some(guard);
+                }
+            }
+        }
+    }
+
+    // Mark session broker-managed whenever an active Clearing House lease covers this call
+    // (sticky, external lease_id, or per-call guard) so `select_device` skips legacy dev flock.
+    let broker_managed =
+        per_call_guard.is_some() || sticky_serial.is_some() || external_lease.is_some();
+    {
+        let mut sess = session.lock().await;
+        if sess.is_broker_managed() != broker_managed {
+            sess.set_broker_managed(broker_managed);
+        }
+    }
+
+    // 3. Execute the underlying device tool.
+    let tool_res = Box::pin(dispatch_device_tool(name, args, session)).await;
+
+    // 4. Sync newly created virtual display ID and selected serial, then release any per-call lease.
+    if let Ok(ref blocks) = tool_res {
+        if let Some(selected) = extract_selected_serial(name, blocks) {
+            broker_state.lock().await.last_serial = Some(selected);
+        }
+
+        let post_display_id = extract_created_display_id(name, blocks);
+        let attached_did = if per_call_guard.is_some()
+            || sticky_serial.is_some()
+            || external_lease.is_some()
+        {
+            let sess_did = { session.lock().await.active_display_id() };
+            post_display_id.or(sess_did)
+        } else {
+            None
+        };
+
+        if let Some(did) = attached_did {
+            if let Some(ref mut guard) = per_call_guard {
+                if guard.lease().display_id != Some(did) {
+                    let _ = guard.attach_display(did).await;
+                }
+            } else if let Some(ref serial_str) = sticky_serial {
+                let mut st = broker_state.lock().await;
+                if let Some(ref mut guard) = st.sticky_lease {
+                    if guard.lease().device_serial == *serial_str
+                        && guard.lease().display_id != Some(did)
+                    {
+                        let _ = guard.attach_display(did).await;
+                    }
+                }
+            } else if let Some((ref client, ref ext_id)) = external_lease {
+                let _ = client.attach_display(ext_id, did).await;
+            }
+        }
+    }
+
+    if let Some(guard) = per_call_guard {
+        let _ = guard.release().await;
+    }
+    {
+        let has_sticky = broker_state.lock().await.sticky_lease.is_some();
+        session.lock().await.set_broker_managed(has_sticky);
+    }
+
+    tool_res
+}
+
+async fn dispatch_device_tool(
+    name: &str,
+    args: &Value,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
     let serial = args.get("serial").and_then(Value::as_str);
 
     match name {
@@ -3154,8 +3988,14 @@ mod tests {
             core_tools.len()
         );
         assert_eq!(core_tools.len(), 20);
+        assert!(
+            !core_tools
+                .iter()
+                .any(|t| t["name"] == "mobile_clearinghouse"),
+            "mobile_clearinghouse must NOT be in core profile"
+        );
 
-        // `all` profile includes every group (20 core + 7 device + 2 flutter + 1 webview + 9 media + 7 perf = 46).
+        // `all` profile includes every group (20 core + 8 device + 2 flutter + 1 webview + 9 media + 7 perf = 47).
         let all_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
             &sess,
@@ -3168,7 +4008,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(all_tools.len(), 46);
+        assert_eq!(all_tools.len(), 47);
         let all_names: Vec<&str> = all_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -3185,6 +4025,7 @@ mod tests {
             "mobile_device_simulate",
             "mobile_ios_control",
             "mobile_fleet",
+            "mobile_clearinghouse",
             "mobile_flutter_tree",
             "mobile_flutter_reload",
             "mobile_webview_forward",
@@ -3283,11 +4124,18 @@ mod tests {
         assert!(
             combo.core && combo.device && combo.flutter && !combo.webview && !combo.media && !combo.perf
         );
-        assert_eq!(tool_defs_for_caps(combo).len(), 29);
+        assert_eq!(tool_defs_for_caps(combo).len(), 30);
+
+        let core_device = McpCapabilities::parse("core,device").unwrap();
+        let core_device_tools = tool_defs_for_caps(core_device);
+        assert_eq!(core_device_tools.len(), 28);
+        assert!(core_device_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_clearinghouse"));
 
         let device_only = McpCapabilities::parse("device").unwrap();
         let device_tools = tool_defs_for_caps(device_only);
-        assert_eq!(device_tools.len(), 7);
+        assert_eq!(device_tools.len(), 8);
         assert!(device_tools
             .iter()
             .any(|t| t["name"] == "mobile_virtual_display"));
@@ -3298,6 +4146,9 @@ mod tests {
             .iter()
             .any(|t| t["name"] == "mobile_ios_control"));
         assert!(device_tools.iter().any(|t| t["name"] == "mobile_fleet"));
+        assert!(device_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_clearinghouse"));
 
         let media_only = McpCapabilities::parse("media").unwrap();
         let media_tools = tool_defs_for_caps(media_only);
@@ -3333,7 +4184,7 @@ mod tests {
 
         let all = McpCapabilities::parse("all").unwrap();
         assert_eq!(all, McpCapabilities::all());
-        assert_eq!(tool_defs_for_caps(all).len(), 46);
+        assert_eq!(tool_defs_for_caps(all).len(), 47);
 
         assert!(McpCapabilities::parse("core,bogus").is_err());
     }
@@ -3510,5 +4361,629 @@ mod tests {
             assert_eq!(prop["type"], "boolean", "{tool_name} strict_density type");
             assert_eq!(prop["default"], false, "{tool_name} strict_density default");
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_clearinghouse_tool_budget_and_api_search_catalog() {
+        let core_tools = tool_defs_for_caps(McpCapabilities::parse("core").unwrap());
+        assert_eq!(core_tools.len(), 20);
+        assert!(core_tools.len() <= 20);
+        assert!(
+            !core_tools
+                .iter()
+                .any(|t| t["name"] == "mobile_clearinghouse"),
+            "mobile_clearinghouse must NOT appear in --caps core"
+        );
+
+        let core_device_tools = tool_defs_for_caps(McpCapabilities::parse("core,device").unwrap());
+        assert_eq!(core_device_tools.len(), 28);
+        let ch_tool = core_device_tools
+            .iter()
+            .find(|t| t["name"] == "mobile_clearinghouse")
+            .expect("mobile_clearinghouse must appear in --caps core,device");
+
+        let schema = &ch_tool["inputSchema"];
+        assert_eq!(schema["required"], json!(["action"]));
+        assert_eq!(
+            schema["properties"]["action"]["enum"],
+            json!(["status", "claim", "heartbeat", "release", "force_release"])
+        );
+        for field in [
+            "device_serial",
+            "package",
+            "exclusive",
+            "read_only",
+            "ttl_secs",
+            "wait_secs",
+            "priority",
+            "lease_id",
+            "label",
+        ] {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "mobile_clearinghouse missing optional property '{field}'"
+            );
+        }
+        assert_eq!(
+            schema["properties"]["priority"]["enum"],
+            json!(["high", "normal", "low"])
+        );
+
+        let all_tools = tool_defs_for_caps(McpCapabilities::all());
+        assert_eq!(all_tools.len(), 47);
+        assert!(all_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_clearinghouse"));
+
+        // Verify mobile_api_search (--mode code) indexes mobile_clearinghouse.
+        let sess = Arc::new(Mutex::new(
+            MobileSession::new(MobileConfig::default(), None).expect("session"),
+        ));
+        let search_reply = handle_raw_frame(
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"mobile_api_search","arguments":{"query":"clearinghouse"}}}"#,
+            &sess,
+            McpMode::Code,
+            McpCapabilities::default(),
+        )
+        .await
+        .expect("api search reply");
+        let res = search_reply.result.expect("result");
+        assert_eq!(res["isError"], false);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("mobile_clearinghouse"));
+        assert!(text.contains("force_release"));
+    }
+
+    #[test]
+    fn classify_mcp_tool_slot_maps_exclusive_vd_readonly_and_bypassed() {
+        // 1. Offline/meta tools bypass the broker.
+        for bypassed in [
+            "mobile_clearinghouse",
+            "mobile_apk_audit",
+            "mobile_devices",
+            "mobile_fleet",
+            "mobile_api_search",
+            "mobile_doctor",
+            "mobile_help",
+        ] {
+            assert_eq!(
+                classify_mcp_tool_slot(bypassed, &json!({ "package": "com.example.app" })),
+                None,
+                "{bypassed} must bypass broker"
+            );
+        }
+
+        // 2. Exclusive device-wide tools stay ExclusiveDevice even when package is supplied.
+        for excl in [
+            "mobile_qa_matrix",
+            "mobile_voice",
+            "mobile_voice_speak",
+            "mobile_location",
+            "mobile_install",
+            "mobile_uninstall",
+            "mobile_permissions",
+            "mobile_device_state",
+            "mobile_device_ctl",
+            "mobile_takeover",
+            "mobile_request_human_takeover",
+            "mobile_orientation",
+            "mobile_settings",
+        ] {
+            assert_eq!(
+                classify_mcp_tool_slot(excl, &json!({ "package": "com.example.app" })),
+                Some(SlotMode::ExclusiveDevice),
+                "{excl} must classify as ExclusiveDevice"
+            );
+        }
+
+        // 3. Read-only telemetry/inspection tools classify as ReadOnlyShared unless forced exclusive.
+        for ro in [
+            "mobile_logs",
+            "mobile_logcat",
+            "mobile_crashes",
+            "mobile_perf",
+            "mobile_perf_jank",
+            "mobile_perf_meminfo",
+            "mobile_status",
+            "mobile_system_health",
+            "mobile_info",
+            "mobile_notifications",
+        ] {
+            assert_eq!(
+                classify_mcp_tool_slot(ro, &json!({ "package": "com.example.app" })),
+                Some(SlotMode::ReadOnlyShared),
+                "{ro} must classify as ReadOnlyShared"
+            );
+            assert_eq!(
+                classify_mcp_tool_slot(ro, &json!({ "exclusive": true })),
+                Some(SlotMode::ExclusiveDevice),
+                "{ro} with exclusive=true must escalate to ExclusiveDevice"
+            );
+        }
+
+        // 4. Interactive/UI tools isolate onto VirtualDisplay when package/app_id is present,
+        //    and fail closed to ExclusiveDevice without package or with display_id=0 / exclusive=true.
+        for vd in [
+            "mobile_snapshot",
+            "mobile_tap",
+            "mobile_type",
+            "mobile_swipe",
+            "mobile_key",
+            "mobile_screenshot",
+            "mobile_audit",
+            "mobile_batch",
+            "mobile_launch",
+            "mobile_wait",
+            "mobile_wait_for",
+            "mobile_assert",
+            "mobile_virtual_display",
+            "mobile_flutter",
+            "mobile_flutter_tree",
+            "mobile_talkback",
+            "mobile_record",
+            "mobile_record_video",
+        ] {
+            assert_eq!(
+                classify_mcp_tool_slot(vd, &json!({ "package": "com.example.alpha" })),
+                Some(SlotMode::VirtualDisplay {
+                    package: "com.example.alpha".to_string()
+                }),
+                "{vd} with package must classify as VirtualDisplay"
+            );
+            assert_eq!(
+                classify_mcp_tool_slot(vd, &json!({ "app_id": "com.example.beta" })),
+                Some(SlotMode::VirtualDisplay {
+                    package: "com.example.beta".to_string()
+                }),
+                "{vd} with app_id must classify as VirtualDisplay"
+            );
+            assert_eq!(
+                classify_mcp_tool_slot(vd, &json!({})),
+                Some(SlotMode::ExclusiveDevice),
+                "{vd} without package must fail closed to ExclusiveDevice"
+            );
+            assert_eq!(
+                classify_mcp_tool_slot(
+                    vd,
+                    &json!({ "package": "com.example.alpha", "display_id": 0 })
+                ),
+                Some(SlotMode::ExclusiveDevice),
+                "{vd} with display_id=0 must classify as ExclusiveDevice"
+            );
+            assert_eq!(
+                classify_mcp_tool_slot(
+                    vd,
+                    &json!({ "package": "com.example.alpha", "exclusive": true })
+                ),
+                Some(SlotMode::ExclusiveDevice),
+                "{vd} with exclusive=true must classify as ExclusiveDevice"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_mobile_clearinghouse_end_to_end_with_unix_broker() {
+        use papz_mobile_core::{random_bytes_32, sha256_hex};
+        use papz_mobile_proto::{start_broker_server, BrokerServerOptions};
+
+        let dir = std::env::temp_dir().join(format!(
+            "papz-mcp-ch-e2e-{}-{}",
+            std::process::id(),
+            &sha256_hex(&random_bytes_32())[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("broker.sock");
+
+        let handle = start_broker_server(BrokerServerOptions {
+            socket_path: sock.clone(),
+            reap_interval_ms: 200,
+            ..Default::default()
+        })
+        .await
+        .expect("start temp unix broker");
+
+        let sess = Arc::new(Mutex::new(
+            MobileSession::new(MobileConfig::default(), None).expect("session"),
+        ));
+        let broker_state = Arc::new(Mutex::new(McpBrokerState {
+            sticky_lease: None,
+            last_serial: None,
+            endpoint_override: Some(BrokerEndpoint::Unix(sock.clone())),
+        }));
+        let caps = McpCapabilities::parse("core,device").unwrap();
+
+        // 1. status (empty broker)
+        let status0_req = json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": { "action": "status" }
+            }
+        });
+        let status0_res = handle_raw_frame_with_broker(
+            &status0_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("status0 reply")
+        .result
+        .expect("status0 result");
+        assert_eq!(status0_res["isError"], false);
+        let status0_ai = status0_res["content"][0]["text"].as_str().unwrap();
+        assert!(status0_ai.contains("clearinghouse"));
+        assert!(status0_ai.contains("active=0"));
+        let status0_json: Value =
+            serde_json::from_str(status0_res["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(status0_json["total_active_leases"], 0);
+
+        // 2. claim sticky VirtualDisplay lease
+        let claim_req = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": {
+                    "action": "claim",
+                    "device_serial": "emu-test-1",
+                    "package": "com.example.demo",
+                    "ttl_secs": 60,
+                    "wait_secs": 5,
+                    "priority": "high",
+                    "label": "mcp-e2e"
+                }
+            }
+        });
+        let claim_res = handle_raw_frame_with_broker(
+            &claim_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("claim reply")
+        .result
+        .expect("claim result");
+        assert_eq!(claim_res["isError"], false);
+        let claim_ai = claim_res["content"][0]["text"].as_str().unwrap();
+        assert!(claim_ai.contains("dev=emu-test-1"));
+        assert!(claim_ai.contains("mode=vd:com.example.demo"));
+        let claim_json: Value =
+            serde_json::from_str(claim_res["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(claim_json["ok"], true);
+        assert_eq!(claim_json["sticky"], true);
+        let lease_id = claim_json["lease"]["lease_id"].as_str().unwrap().to_string();
+        assert!(broker_state.lock().await.sticky_lease.is_some());
+
+        // 3. status filtered by device_serial shows the active lease
+        let status1_req = json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": { "action": "status", "device_serial": "emu-test-1" }
+            }
+        });
+        let status1_res = handle_raw_frame_with_broker(
+            &status1_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("status1 reply")
+        .result
+        .expect("status1 result");
+        assert_eq!(status1_res["isError"], false);
+        assert!(status1_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&lease_id));
+        let status1_json: Value =
+            serde_json::from_str(status1_res["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(status1_json["total_active_leases"], 1);
+
+        // 4. heartbeat sticky lease (without passing lease_id) and extend TTL to 90s
+        let hb_req = json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": { "action": "heartbeat", "ttl_secs": 90 }
+            }
+        });
+        let hb_res = handle_raw_frame_with_broker(
+            &hb_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("heartbeat reply")
+        .result
+        .expect("heartbeat result");
+        assert_eq!(hb_res["isError"], false);
+        assert!(hb_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ttl=90s"));
+        let hb_json: Value =
+            serde_json::from_str(hb_res["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hb_json["lease"]["lease_id"], lease_id);
+        assert_eq!(hb_json["lease"]["ttl_secs"], 90);
+
+        // 5. release sticky lease cleanly
+        let rel_req = json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": { "action": "release" }
+            }
+        });
+        let rel_res = handle_raw_frame_with_broker(
+            &rel_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("release reply")
+        .result
+        .expect("release result");
+        assert_eq!(rel_res["isError"], false);
+        let rel_json: Value =
+            serde_json::from_str(rel_res["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rel_json["ok"], true);
+        assert_eq!(rel_json["lease"]["lease_id"], lease_id);
+        assert!(broker_state.lock().await.sticky_lease.is_none());
+
+        // 6. claim + force_release by explicit lease_id, then claim + shutdown cleanup
+        let claim2_req = json!({
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": {
+                    "action": "claim",
+                    "device_serial": "emu-test-1",
+                    "exclusive": true
+                }
+            }
+        });
+        let claim2_res = handle_raw_frame_with_broker(
+            &claim2_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("claim2 reply")
+        .result
+        .expect("claim2 result");
+        let claim2_json: Value =
+            serde_json::from_str(claim2_res["content"][1]["text"].as_str().unwrap()).unwrap();
+        let lease2_id = claim2_json["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        let force_req = json!({
+            "jsonrpc": "2.0",
+            "id": 106,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": { "action": "force_release", "lease_id": lease2_id }
+            }
+        });
+        let force_res = handle_raw_frame_with_broker(
+            &force_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("force_release reply")
+        .result
+        .expect("force_release result");
+        assert_eq!(force_res["isError"], false);
+
+        // Claim a 3rd sticky lease and verify release_sticky_lease (server EOF/SIGINT cleanup) drops it.
+        let claim3_req = json!({
+            "jsonrpc": "2.0",
+            "id": 107,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": {
+                    "action": "claim",
+                    "device_serial": "emu-test-1",
+                    "read_only": true
+                }
+            }
+        });
+        let claim3_res = handle_raw_frame_with_broker(
+            &claim3_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("claim3 reply")
+        .result
+        .expect("claim3 result");
+        assert_eq!(claim3_res["isError"], false);
+        assert!(broker_state.lock().await.sticky_lease.is_some());
+
+        release_sticky_lease(&broker_state).await;
+        assert!(broker_state.lock().await.sticky_lease.is_none());
+
+        let client = ClearingHouseClient::new(BrokerEndpoint::Unix(sock.clone()));
+        let final_snap = client.status(None).await.expect("final status");
+        assert_eq!(final_snap.total_active_leases, 0);
+
+        handle.shutdown().await.expect("shutdown temp broker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_transparent_auto_checkin_external_sticky_and_release_on_error() {
+        use papz_mobile_core::{random_bytes_32, sha256_hex};
+        use papz_mobile_proto::{start_broker_server, BrokerServerOptions};
+
+        let dir = std::env::temp_dir().join(format!(
+            "papz-mcp-ch-auto-{}-{}",
+            std::process::id(),
+            &sha256_hex(&random_bytes_32())[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("broker.sock");
+
+        let handle = start_broker_server(BrokerServerOptions {
+            socket_path: sock.clone(),
+            reap_interval_ms: 200,
+            ..Default::default()
+        })
+        .await
+        .expect("start temp unix broker");
+
+        // Point ADB at an unreachable port so device tool fails quickly without touching real devices.
+        let mut cfg = MobileConfig::default();
+        cfg.adb.port = 1;
+        cfg.adb.connect_timeout_ms = 100;
+        cfg.clearinghouse.wait_timeout_secs = 2;
+
+        let sess = Arc::new(Mutex::new(MobileSession::new(cfg, None).expect("session")));
+        let broker_state = Arc::new(Mutex::new(McpBrokerState {
+            sticky_lease: None,
+            last_serial: None,
+            endpoint_override: Some(BrokerEndpoint::Unix(sock.clone())),
+        }));
+        let caps = McpCapabilities::parse("core,device").unwrap();
+        let client = ClearingHouseClient::new(BrokerEndpoint::Unix(sock.clone()));
+
+        // 1. Invalid explicit lease_id fails fast at Clearing House heartbeat before tool runs.
+        let bad_lease_req = json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_info",
+                "arguments": { "serial": "emu-auto-1", "lease_id": "lease_nonexistent" }
+            }
+        });
+        let bad_lease_res = handle_raw_frame_with_broker(
+            &bad_lease_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("bad lease reply")
+        .result
+        .expect("bad lease result");
+        assert_eq!(bad_lease_res["isError"], true);
+        assert!(bad_lease_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Clearing House heartbeat failed"));
+
+        // 2. Per-call auto-check-in acquires a lease and releases it cleanly even when the tool errors.
+        let auto_req = json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_info",
+                "arguments": { "serial": "emu-auto-1" }
+            }
+        });
+        let auto_res = handle_raw_frame_with_broker(
+            &auto_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("auto reply")
+        .result
+        .expect("auto result");
+        assert_eq!(auto_res["isError"], true);
+        let snap_after_err = client.status(Some("emu-auto-1")).await.expect("status");
+        assert_eq!(
+            snap_after_err.total_active_leases, 0,
+            "per-call lease must be released even when device tool errors"
+        );
+
+        // 3. Sticky lease reuse: claim sticky lease, run device tool on same serial, sticky stays alive.
+        let claim_req = json!({
+            "jsonrpc": "2.0",
+            "id": 203,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": {
+                    "action": "claim",
+                    "device_serial": "emu-auto-1",
+                    "exclusive": true
+                }
+            }
+        });
+        let claim_res = handle_raw_frame_with_broker(
+            &claim_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("claim reply")
+        .result
+        .expect("claim result");
+        assert_eq!(claim_res["isError"], false);
+
+        // Calling mobile_info on the same serial reuses the sticky Exclusive lease instead of
+        // deadlocking behind it, and leaves the sticky lease active afterward.
+        let reuse_res = handle_raw_frame_with_broker(
+            &auto_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("reuse reply")
+        .result
+        .expect("reuse result");
+        assert_eq!(reuse_res["isError"], true);
+        assert!(
+            !reuse_res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("timed out"),
+            "sticky lease must be reused instead of queueing behind itself"
+        );
+        let snap_sticky = client.status(Some("emu-auto-1")).await.expect("status");
+        assert_eq!(snap_sticky.total_active_leases, 1);
+
+        release_sticky_lease(&broker_state).await;
+        handle.shutdown().await.expect("shutdown temp broker");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

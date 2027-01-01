@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod broker;
 mod mcp;
 mod session;
 mod suite;
@@ -11,14 +12,17 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use mcp::{run_stdio_server, McpCapabilities, McpMode};
 use papz_mobile_adb::{
-    audit_artifact, ApkAuditReport, ArtifactKind, AuditSeverity, AudioUsage, DetailedCrashEntry,
+    audit_artifact, AdbClient, ApkAuditReport, ArtifactKind, AuditSeverity, AudioUsage,
+    DetailedCrashEntry,
 };
 use papz_mobile_core::{
     default_fleet_lock_dir, default_lease_store_path, default_local_approver_key_path,
-    list_active_locks, now_unix_secs, parse_duration_secs, reap_stale_locks, redact_secrets,
-    scrub_untrusted_text, AdminCommandClaims, CidrSet, CropRegion, LeaseScope, LocalApproverKey,
-    MobileConfig, Platform, SessionLeaseStore, SwipeDirection, VideoStreamConfig,
-    DEFAULT_LOCK_TTL_SECS,
+    format_broker_status_ai, format_lease_ai, list_active_locks, now_unix_ms, now_unix_secs,
+    parse_duration_secs, reap_stale_locks, redact_secrets, scrub_untrusted_text,
+    AdminCommandClaims, BrokerEndpointInfo, BrokerStatusSnapshot, CidrSet, ClaimRequest,
+    CropRegion, DeviceState, LeaseScope, LocalApproverKey, MobileConfig, Platform, QueuePriority,
+    SchedulerConfig, SessionLeaseStore, SlotMode, SwipeDirection, VideoStreamConfig,
+    DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_ios::{
@@ -32,8 +36,9 @@ use papz_mobile_media::{
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status,
     pair_approver_with_companion, pair_with_companion, request_and_wait_lease,
-    request_companion_lease, run_pair_host_server, send_signed_admin_command, DiscoverOptions,
-    LeaseRequestParams, PairHostOptions, PairedDeviceStore, COMPANION_DEFAULT_PORT,
+    request_companion_lease, run_pair_host_server, send_signed_admin_command, start_broker_server,
+    BrokerEndpoint, ClearingHouseClient, DiscoverOptions, LeaseRequestParams, PairHostOptions,
+    PairedDeviceStore, COMPANION_DEFAULT_PORT,
 };
 use papz_mobile_ui::{format_snapshot, UiSelector};
 use serde_json::json;
@@ -71,7 +76,7 @@ struct Cli {
     serial: Option<String>,
 
     /// Target an existing Android display ID (e.g. a virtual display ID created via `vdisplay create`)
-    #[arg(long, global = true)]
+    #[arg(long, alias = "display", global = true)]
     display_id: Option<u32>,
 
     /// Provision an ephemeral focus-isolated virtual display (WxH@DPI or WxH) for this command and destroy it on exit
@@ -89,6 +94,47 @@ struct Cli {
     /// Require biometric/device-credential strength on Session Leases (rejects dev_unlocked)
     #[arg(long, global = true)]
     require_biometric_lease: bool,
+
+    /// Reuse an existing sticky Clearing House lease ID (heartbeats without claiming or releasing)
+    #[arg(long, global = true, env = "PAPZ_MOBILE_LEASE")]
+    lease: Option<String>,
+
+    /// Bypass the Clearing House broker for this invocation
+    #[arg(long, global = true, env = "PAPZ_MOBILE_NO_BROKER")]
+    no_broker: bool,
+
+    /// Override Clearing House broker endpoint (`unix:///path`, `/path.sock`, or `tls://host:port`)
+    #[arg(long, global = true, env = "PAPZ_MOBILE_BROKER")]
+    broker: Option<String>,
+
+    /// Bearer token for a `tls://` LAN Clearing House broker
+    #[arg(long, global = true, env = "PAPZ_MOBILE_BROKER_TOKEN")]
+    broker_token: Option<String>,
+
+    /// Pinned SHA-256 certificate fingerprint for a `tls://` LAN Clearing House broker
+    #[arg(long, global = true, env = "PAPZ_MOBILE_BROKER_PIN")]
+    broker_pin: Option<String>,
+
+    /// Logical agent identifier recorded on Clearing House leases and queue tickets
+    #[arg(long, global = true, env = "PAPZ_MOBILE_AGENT")]
+    agent: Option<String>,
+
+    /// Clearing House queue priority (`high`, `normal`, or `low`)
+    #[arg(
+        long,
+        global = true,
+        default_value = "normal",
+        value_parser = broker::parse_queue_priority
+    )]
+    priority: QueuePriority,
+
+    /// Force an `ExclusiveDevice` Clearing House slot instead of virtual display sharing
+    #[arg(long, global = true)]
+    exclusive: bool,
+
+    /// Target Android package hint for Clearing House virtual display slot isolation
+    #[arg(long, global = true)]
+    ch_package: Option<String>,
 
     /// Machine-readable JSON output
     #[arg(long, global = true, conflicts_with = "ai")]
@@ -276,6 +322,9 @@ enum Commands {
         all: bool,
         #[arg(long)]
         max_chars: Option<usize>,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
     },
     /// Capture a downscaled WebP/PNG screenshot (optionally cropped by --ref or --clip x,y,w,h)
     Shot {
@@ -295,6 +344,9 @@ enum Commands {
         max_dimension: Option<u32>,
         #[arg(long)]
         settle: bool,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
     },
     /// Capture a Set-of-Mark [1]..[N] annotated screenshot
     Annotate {
@@ -318,6 +370,9 @@ enum Commands {
         test_tag: Option<String>,
         #[arg(long)]
         long_press_ms: Option<u32>,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
     },
     /// Type text into the focused field (optionally tapping `--ref e19` or `--test-tag` and/or `--clear` first)
     Type {
@@ -333,6 +388,9 @@ enum Commands {
         clear: bool,
         #[arg(long)]
         submit: bool,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
     },
     /// Double-tap by semantic ref (`double-tap e11`), Compose `--test-tag`, OR raw pixel coordinates (`double-tap 540 1077`)
     DoubleTap {
@@ -530,6 +588,9 @@ enum Commands {
         /// Optional WxH resolution cap when `--record-video` is set (e.g. 720x1600)
         #[arg(long)]
         record_size: Option<String>,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
     },
     /// Run a declarative TOML v1.1 / v2 AI test suite file
     Test {
@@ -550,15 +611,26 @@ enum Commands {
         /// Optional WxH resolution cap when `--record-video` is set (e.g. 720x1600)
         #[arg(long)]
         record_size: Option<String>,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
     },
     /// Swipe by direction (up|down|left|right)
     Swipe {
         direction: String,
         #[arg(long, default_value_t = 300)]
         duration_ms: u32,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
     },
     /// Send a hardware/navigation key (back, home, recents, enter, del, power)
-    Key { key: String },
+    Key {
+        key: String,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
+    },
     /// Launch a package or deep-link URI
     Launch {
         #[arg(long)]
@@ -596,6 +668,9 @@ enum Commands {
         /// Promote density and blank-media placeholder audit warnings to errors
         #[arg(long)]
         strict_density: bool,
+        /// Target Android package for Clearing House virtual display slot isolation
+        #[arg(long)]
+        package: Option<String>,
     },
     /// Compare live screen against a baseline PNG using 8x8 SSIM heatmaps and optional 3-up diff strips
     VisualRegression {
@@ -794,8 +869,119 @@ enum Commands {
         #[command(subcommand)]
         action: FleetAction,
     },
+    /// Papz Clearing House multi-agent device broker (`start`, `daemon`, `status`, `queue`, `claim`, `heartbeat`, `release`, `stop`)
+    Ch {
+        #[command(subcommand)]
+        action: ClearingHouseCmd,
+    },
     /// Print active configuration as redacted TOML
     DumpConfig,
+}
+
+#[derive(Debug, Subcommand)]
+enum ClearingHouseCmd {
+    /// Start the Clearing House broker (detached by default, or `--foreground`)
+    Start {
+        /// Explicit Unix domain socket path
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Optional LAN TLS listen address (e.g. 0.0.0.0:9443)
+        #[arg(long)]
+        lan_listen: Option<String>,
+        /// Allowed LAN peer CIDRs (repeatable; defaults to private RFC1918 + loopback)
+        #[arg(long = "lan-cidr")]
+        lan_cidr: Vec<String>,
+        /// Custom TLS certificate PEM path for LAN mode
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Custom TLS private key PEM path for LAN mode
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Custom bearer token file path for LAN mode
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Maximum concurrent per-package virtual displays per device (1..=16)
+        #[arg(long)]
+        max_vd: Option<usize>,
+        /// Run in the foreground instead of spawning a detached background daemon
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Foreground Clearing House broker daemon (used by auto-spawn and `ch start --foreground`)
+    Daemon {
+        /// Explicit Unix domain socket path
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Optional LAN TLS listen address (e.g. 0.0.0.0:9443)
+        #[arg(long)]
+        lan_listen: Option<String>,
+        /// Allowed LAN peer CIDRs (repeatable; defaults to private RFC1918 + loopback)
+        #[arg(long = "lan-cidr")]
+        lan_cidr: Vec<String>,
+        /// Custom TLS certificate PEM path for LAN mode
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Custom TLS private key PEM path for LAN mode
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Custom bearer token file path for LAN mode
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Maximum concurrent per-package virtual displays per device (1..=16)
+        #[arg(long)]
+        max_vd: Option<usize>,
+        /// Auto-exit after N idle seconds with zero active leases/tickets (Unix-only mode)
+        #[arg(long)]
+        idle_shutdown_secs: Option<u64>,
+    },
+    /// Show active Clearing House leases, virtual display slots, and FIFO queue status
+    Status {
+        /// Optional device serial filter
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Show concise queued tickets waiting for device slots
+    Queue {
+        /// Optional device serial filter
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Acquire a sticky Clearing House lease (uses global `--exclusive`, `--read-only`, `--priority`, `--agent`)
+    Claim {
+        /// Target device serial (defaults to --serial or the single connected online Android device)
+        #[arg(long)]
+        device: Option<String>,
+        /// Target Android package for a focus-isolated VirtualDisplay slot
+        #[arg(long)]
+        package: Option<String>,
+        /// Lease TTL in seconds (defaults to config `clearinghouse.default_ttl_secs`)
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Max wait timeout in seconds when queued (defaults to config `clearinghouse.wait_timeout_secs`)
+        #[arg(long)]
+        wait: Option<u64>,
+        /// Human-readable label shown in `ch status` and `watch`
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Refresh an active Clearing House lease TTL
+    Heartbeat {
+        /// Active lease ID to refresh
+        lease_id: String,
+        /// Optional new TTL in seconds
+        #[arg(long)]
+        ttl: Option<u64>,
+    },
+    /// Release an active Clearing House lease (use `--force` for operator override)
+    Release {
+        /// Active lease ID to release
+        lease_id: String,
+        /// Force-release a lease owned by another agent
+        #[arg(long)]
+        force: bool,
+    },
+    /// Gracefully shut down the local Clearing House broker daemon
+    Stop,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1309,9 +1495,33 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         loaded.config.policy.require_biometric_lease = true;
     }
 
+    let ch_opts = broker::CliBrokerOptions {
+        lease_id: cli.lease.clone(),
+        no_broker: cli.no_broker,
+        broker: cli.broker.clone(),
+        broker_token: cli.broker_token.clone(),
+        broker_pin: cli.broker_pin.clone(),
+        agent_id: cli.agent.clone(),
+        priority: cli.priority,
+        exclusive: cli.exclusive,
+        ch_package: cli.ch_package.clone(),
+    };
+
     if let Commands::DumpConfig = cli.command {
         println!("{}", loaded.config.dump_redacted_toml());
         return Ok(());
+    }
+
+    if let Commands::Ch { action } = cli.command {
+        return run_ch_command(
+            &loaded.config,
+            cli.serial.as_deref(),
+            &ch_opts,
+            cli.read_only,
+            action,
+            mode,
+        )
+        .await;
     }
 
     if let Commands::ApkAudit { path, top } = cli.command {
@@ -1421,9 +1631,31 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         return srv_res;
     }
 
+    let serial_hint = cli.serial.clone();
     let mut sess = MobileSession::new(loaded.config, cli.serial)?;
     if let Some(did) = cli.display_id {
         sess.set_active_display(Some(did));
+    }
+
+    // 1. Transparent Clearing House check-in for device-interacting commands (skips offline/meta & watch).
+    let ch_classification = classify_cli_command(&cli.command);
+    let mut ch_lease: Option<broker::CliBrokerLease> = None;
+    if let Some((ch_op, ref cmd_pkg)) = ch_classification {
+        let resolved_serial = resolve_broker_target_serial(&sess, serial_hint.as_deref()).await;
+        if let Some(target_serial) = resolved_serial {
+            ch_lease = broker::CliBrokerLease::acquire(
+                &sess.config.clearinghouse,
+                &ch_opts,
+                &target_serial,
+                ch_op,
+                cmd_pkg.as_deref(),
+                cli.display_id,
+            )
+            .await?;
+        }
+    }
+    if ch_lease.is_some() {
+        sess.set_broker_managed(true);
     }
 
     let skip_ephemeral_vd = matches!(
@@ -1439,27 +1671,120 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 action: VoiceAction::Providers
             }
     );
-    let ephemeral_vd = if !skip_ephemeral_vd {
+
+    // 2. Provision ephemeral `--virtual-display` OR auto virtual display for isolated parallel package runs.
+    let mut ephemeral_vd: Option<u32> = None;
+    let mut auto_vd: Option<u32> = None;
+    let mut setup_err: Option<anyhow::Error> = None;
+
+    if !skip_ephemeral_vd {
         if let Some(spec_str) = cli.virtual_display.as_deref() {
-            let spec = parse_virtual_display_spec(spec_str)?;
-            Some(sess.create_virtual_display(None, &spec, true).await?)
-        } else {
-            None
+            match parse_virtual_display_spec(spec_str) {
+                Ok(spec) => match sess.create_virtual_display(None, &spec, true).await {
+                    Ok(did) => {
+                        ephemeral_vd = Some(did);
+                        if let Some(lease) = ch_lease.as_mut() {
+                            if let Err(err) = lease.attach_display(did).await {
+                                eprintln!(
+                                    "[papz-mobile ch] warning: failed to attach display {did} to lease: {err}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => setup_err = Some(err),
+                },
+                Err(err) => setup_err = Some(err),
+            }
+        } else if let Some(did) = cli.display_id {
+            if let Some(lease) = ch_lease.as_mut() {
+                if let Err(err) = lease.attach_display(did).await {
+                    eprintln!(
+                        "[papz-mobile ch] warning: failed to attach display {did} to lease: {err}"
+                    );
+                }
+            }
+        } else if let Some(lease) = ch_lease.as_mut() {
+            if let SlotMode::VirtualDisplay { package } = lease.slot_mode().clone() {
+                let eligible = ch_classification
+                    .as_ref()
+                    .is_some_and(|(op, _)| broker::is_auto_vdisplay_op(op));
+                if eligible && !sess.policy.read_only {
+                    let spec = broker::default_auto_virtual_display_spec(&package);
+                    match sess.create_virtual_display(None, &spec, true).await {
+                        Ok(did) => {
+                            sess.set_active_display(Some(did));
+                            if let Err(err) = lease.attach_display(did).await {
+                                eprintln!(
+                                    "[papz-mobile ch] warning: failed to attach auto virtual display {did} to lease: {err}"
+                                );
+                            }
+                            auto_vd = Some(did);
+                            // Standalone inspection commands do not launch the package themselves;
+                            // launch onto the freshly created virtual display so `snap`/`shot`/`audit`
+                            // captures the target app instead of an empty black display.
+                            let standalone_inspect = matches!(
+                                cli.command,
+                                Commands::Snap { .. }
+                                    | Commands::Shot { .. }
+                                    | Commands::Audit { .. }
+                            );
+                            if standalone_inspect {
+                                match sess.launch(None, Some(&package), None, None).await {
+                                    Ok(_) => {
+                                        tokio::time::sleep(std::time::Duration::from_millis(500))
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[papz-mobile ch] warning: auto-launch of {package} on virtual display {did} failed: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[papz-mobile ch] warning: auto virtual display creation failed for {package} ({err}); continuing on Display 0"
+                            );
+                        }
+                    }
+                }
+            }
         }
-    } else {
-        None
+    }
+
+    // 3. Dispatch command, then tear down virtual displays BEFORE releasing the Clearing House lease.
+    let cmd_res = match setup_err {
+        Some(err) => Err(err),
+        None => {
+            run_cli_command(
+                &mut sess,
+                cli.command,
+                &ch_opts,
+                mode,
+                loaded.source_path.as_ref(),
+            )
+            .await
+        }
     };
 
-    let cmd_res = run_cli_command(&mut sess, cli.command, mode, loaded.source_path.as_ref()).await;
+    if let Some(vd_id) = auto_vd {
+        let _ = sess.destroy_virtual_display(None, vd_id).await;
+    }
     if let Some(vd_id) = ephemeral_vd {
         let _ = sess.destroy_virtual_display(None, vd_id).await;
     }
+    if let Some(lease) = ch_lease {
+        let _ = lease.release().await;
+    }
+    sess.set_broker_managed(false);
     cmd_res
 }
 
 async fn run_cli_command(
     sess: &mut MobileSession,
     command: Commands,
+    ch_opts: &broker::CliBrokerOptions,
     mode: OutputMode,
     config_source_path: Option<&PathBuf>,
 ) -> Result<()> {
@@ -1619,7 +1944,11 @@ async fn run_cli_command(
                 OutputMode::Human => println!("{}", serde_json::to_string_pretty(&details)?),
             }
         }
-        Commands::Snap { all, max_chars } => {
+        Commands::Snap {
+            all,
+            max_chars,
+            package: _,
+        } => {
             let (snap, text) = sess.snapshot(None, false, all, max_chars).await?;
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&snap)?),
@@ -1634,6 +1963,7 @@ async fn run_cli_command(
             quality,
             max_dimension,
             settle,
+            package: _,
         } => {
             let parsed_clip = clip.as_deref().map(parse_clip_spec).transpose()?;
             let (img, hint) = sess
@@ -1753,6 +2083,7 @@ async fn run_cli_command(
             y,
             test_tag,
             long_press_ms,
+            package: _,
         } => {
             let (target_label, (tx, ty)) = if let Some(tag) = test_tag {
                 if target.is_some() || y.is_some() {
@@ -1797,6 +2128,7 @@ async fn run_cli_command(
             test_tag,
             clear,
             submit,
+            package: _,
         } => {
             if ref_id.is_some() && test_tag.is_some() {
                 bail!("cannot specify both --ref and --test-tag on `type`");
@@ -2842,6 +3174,7 @@ async fn run_cli_command(
             record_video,
             record_bitrate,
             record_size,
+            package: _,
         } => {
             let parsed = suite::parse_batch_steps(&steps)?;
             if let Some(video_out) = &record_video {
@@ -2896,6 +3229,7 @@ async fn run_cli_command(
             record_video,
             record_bitrate,
             record_size,
+            package: _,
         } => {
             let loaded_suite = suite::load_toml_suite(&file)?;
             if let Some(video_out) = &record_video {
@@ -2958,6 +3292,7 @@ async fn run_cli_command(
         Commands::Swipe {
             direction,
             duration_ms,
+            package: _,
         } => {
             let dir = SwipeDirection::parse(&direction)
                 .ok_or_else(|| anyhow::anyhow!("invalid direction '{direction}' (use up|down|left|right)"))?;
@@ -2969,7 +3304,7 @@ async fn run_cli_command(
                 json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms }),
             )?;
         }
-        Commands::Key { key } => {
+        Commands::Key { key, package: _ } => {
             let parsed = sess.press_key(None, &key).await?;
             print_simple(mode, "key", &format!("{parsed:?}"), json!({ "key": format!("{parsed:?}") }))?;
         }
@@ -3011,6 +3346,7 @@ async fn run_cli_command(
             top,
             wcag,
             strict_density,
+            package: _,
         } => {
             let report = sess
                 .audit_with_options(
@@ -3711,17 +4047,25 @@ async fn run_cli_command(
                 token,
                 record_lmirec: record,
             };
+            let ch_provider = broker::build_watch_clearinghouse_provider(
+                sess.config.clearinghouse.clone(),
+                ch_opts.broker.clone(),
+                ch_opts.broker_token.clone(),
+                ch_opts.broker_pin.clone(),
+                ch_opts.no_broker,
+            );
             let config = WatchServerConfig {
                 options: opts,
                 prefer_h264,
                 video_mode,
                 ..WatchServerConfig::default()
-            };
+            }
+            .with_clearinghouse_status(ch_provider);
 
             if video_mode == WatchVideoMode::WebPOnly {
                 run_watch_server_with_config(dev, config).await?;
             } else {
-                let (handle, server_task) = start_watch_server(dev.clone(), config).await?;
+                let (handle, mut server_task) = start_watch_server(dev.clone(), config).await?;
                 let h264_fps = if fps >= 10.0 {
                     (fps.round() as u32).clamp(10, 60)
                 } else {
@@ -3794,7 +4138,16 @@ async fn run_cli_command(
                     }
                 }
 
-                let server_res = server_task.await;
+                // Wait for either the watch server task to exit or SIGINT/SIGTERM so
+                // `stop_video_stream()` always tears down `papz-video-mirror` cleanly.
+                let server_res = tokio::select! {
+                    biased;
+                    res = &mut server_task => res,
+                    _ = wait_shutdown_signal() => {
+                        handle.shutdown();
+                        server_task.await
+                    }
+                };
                 if let Some(tx) = pump_stop_tx {
                     let _ = tx.send(true);
                 }
@@ -4659,9 +5012,824 @@ async fn run_cli_command(
         Commands::Fleet { action } => {
             run_fleet_command(sess, action, mode).await?;
         }
-        Commands::Mcp { .. } | Commands::DumpConfig | Commands::ServeApk { .. } => unreachable!(),
+        Commands::Mcp { .. }
+        | Commands::DumpConfig
+        | Commands::ServeApk { .. }
+        | Commands::Ch { .. } => unreachable!(),
     }
 
+    Ok(())
+}
+
+/// Maps a CLI command to its Clearing House `(operation_name, optional_package)` pair,
+/// returning `None` for offline/meta commands and non-blocking `watch`.
+fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)> {
+    match cmd {
+        // Offline / meta / self-coordinated commands bypass transparent check-in.
+        Commands::Ch { .. }
+        | Commands::Mcp { .. }
+        | Commands::DumpConfig
+        | Commands::ApkAudit { .. }
+        | Commands::ServeApk { .. }
+        | Commands::Doctor
+        | Commands::Devices
+        | Commands::Discover { .. }
+        | Commands::PairApp { .. }
+        | Commands::CompanionStatus { .. }
+        | Commands::PairHost { .. }
+        | Commands::PairedDevices { .. }
+        | Commands::RequestLease { .. }
+        | Commands::Leases { .. }
+        | Commands::PairApprover { .. }
+        | Commands::RemoteAdmin { .. }
+        | Commands::Connect { .. }
+        | Commands::Disconnect { .. }
+        | Commands::Pair { .. }
+        | Commands::ReplayInfo { .. }
+        | Commands::Fleet { .. }
+        | Commands::Ios { .. }
+        | Commands::Watch { .. }
+        | Commands::Voice {
+            action: VoiceAction::Providers,
+        } => None,
+
+        // Read-only telemetry & inspection operations (`ReadOnlyShared`).
+        Commands::Info
+        | Commands::Packages { .. }
+        | Commands::Webviews
+        | Commands::WebviewForward { .. }
+        | Commands::Pull { .. } => Some(("info", None)),
+        Commands::Logcat { package, .. } => Some(("logs", package.clone())),
+        Commands::Crashes { package, .. } => Some(("crashes", package.clone())),
+        Commands::Health => Some(("health", None)),
+        Commands::Notifications { .. } => Some(("notifications", None)),
+        Commands::Clipboard {
+            action: ClipboardAction::Get,
+        } => Some(("status", None)),
+        Commands::Vdisplay {
+            action: VdisplayAction::List,
+        } => Some(("info", None)),
+        Commands::Perf { action } => match action {
+            PerfAction::Jank { package, .. } => Some(("gfx", package.clone())),
+            PerfAction::Meminfo { package } => Some(("meminfo", package.clone())),
+            PerfAction::Startup { target, .. } => {
+                let pkg = target.split('/').next().map(ToString::to_string);
+                Some(("launch", pkg))
+            }
+        },
+
+        // Interactive UI operations (`VirtualDisplay { package }` when package present, else `ExclusiveDevice`).
+        Commands::Snap { package, .. } => Some(("snapshot", package.clone())),
+        Commands::Shot { package, .. } => Some(("screenshot", package.clone())),
+        Commands::Annotate { .. } => Some(("screenshot", None)),
+        Commands::Tap { package, .. } => Some(("tap", package.clone())),
+        Commands::Type { package, .. } => Some(("type", package.clone())),
+        Commands::DoubleTap { .. } => Some(("tap", None)),
+        Commands::Drag { .. } | Commands::Pinch { .. } | Commands::ScrollTo { .. } => {
+            Some(("swipe", None))
+        }
+        Commands::HideKeyboard => Some(("key", None)),
+        Commands::Swipe { package, .. } => Some(("swipe", package.clone())),
+        Commands::Key { package, .. } => Some(("key", package.clone())),
+        Commands::Launch { package, .. } => Some(("launch", package.clone())),
+        Commands::Stop { package } => Some(("stop", Some(package.clone()))),
+        Commands::WaitFor { .. } => Some(("wait", None)),
+        Commands::AssertText { .. } => Some(("assert", None)),
+        Commands::AssertAudit { .. } => Some(("audit", None)),
+        Commands::Audit { package, .. } => Some(("audit", package.clone())),
+        Commands::VisualRegression { .. } => Some(("diff", None)),
+        Commands::Batch { package, .. } => Some(("batch", package.clone())),
+        Commands::Test { package, .. } => Some(("test", package.clone())),
+        Commands::FlutterTree { .. } | Commands::FlutterReload { .. } => Some(("flutter", None)),
+        Commands::RecordVideo { .. } => Some(("record", None)),
+        Commands::Replay { .. } => Some(("replay", None)),
+        Commands::A11y {
+            action: A11yAction::Talkback { .. },
+        } => Some(("talkback", None)),
+
+        // Global device-mutating operations (`ExclusiveDevice`).
+        Commands::Install { .. } => Some(("install", None)),
+        Commands::Uninstall { package } => Some(("uninstall", Some(package.clone()))),
+        Commands::AppClear { package } => Some(("clear-data", Some(package.clone()))),
+        Commands::Permission { action } => match action {
+            PermissionAction::Grant { package, .. } | PermissionAction::Revoke { package, .. } => {
+                Some(("permissions", Some(package.clone())))
+            }
+        },
+        Commands::Orientation { .. } => Some(("orientation", None)),
+        Commands::Location { .. } => Some(("location", None)),
+        Commands::Voice { .. } => Some(("voice", None)),
+        Commands::Takeover { .. } => Some(("takeover", None)),
+        Commands::QaMatrix { .. } => Some(("qa-matrix", None)),
+        Commands::DemoMode { .. }
+        | Commands::Animations { .. }
+        | Commands::Locale { .. }
+        | Commands::Push { .. }
+        | Commands::Clipboard {
+            action: ClipboardAction::Set { .. },
+        }
+        | Commands::Camera { .. }
+        | Commands::Simulate { .. }
+        | Commands::Network { .. }
+        | Commands::Vdisplay { .. } => Some(("settings", None)),
+    }
+}
+
+/// Waits for `SIGINT` (Ctrl+C) or, on Unix, `SIGTERM` so long-running CLI commands like
+/// `watch` always execute graceful device stream/display teardown on `kill <pid>`.
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Resolves a target Android device serial for Clearing House check-in without acquiring any
+/// local `MobileSession` advisory lock. Returns `None` if no unique online device is found
+/// so the underlying CLI command surfaces its normal ADB selection error.
+async fn resolve_broker_target_serial(
+    sess: &MobileSession,
+    preferred: Option<&str>,
+) -> Option<String> {
+    if let Some(serial) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(serial.to_string());
+    }
+    let devices = sess.list_devices().await.ok()?;
+    let mut online = devices
+        .into_iter()
+        .filter(|d| d.state == DeviceState::Online);
+    let first = online.next()?;
+    if online.next().is_some() {
+        return None;
+    }
+    Some(first.serial)
+}
+
+async fn run_ch_command(
+    cfg: &MobileConfig,
+    global_serial: Option<&str>,
+    ch_opts: &broker::CliBrokerOptions,
+    global_read_only: bool,
+    action: ClearingHouseCmd,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        ClearingHouseCmd::Daemon {
+            socket,
+            lan_listen,
+            lan_cidr,
+            tls_cert,
+            tls_key,
+            token_file,
+            max_vd,
+            idle_shutdown_secs,
+        } => {
+            let plan = broker::prepare_daemon_plan(
+                &cfg.clearinghouse,
+                cfg.adb.clone(),
+                socket,
+                lan_listen,
+                &lan_cidr,
+                tls_cert,
+                tls_key,
+                token_file,
+                max_vd,
+                idle_shutdown_secs,
+            )?;
+            let handle = start_broker_server(plan.server_options).await?;
+            broker::run_broker_foreground_until_signal(handle).await?;
+        }
+        ClearingHouseCmd::Start {
+            socket,
+            lan_listen,
+            lan_cidr,
+            tls_cert,
+            tls_key,
+            token_file,
+            max_vd,
+            foreground,
+        } => {
+            let plan = broker::prepare_daemon_plan(
+                &cfg.clearinghouse,
+                cfg.adb.clone(),
+                socket,
+                lan_listen,
+                &lan_cidr,
+                tls_cert,
+                tls_key,
+                token_file,
+                max_vd,
+                None,
+            )?;
+            if foreground {
+                let handle = start_broker_server(plan.server_options).await?;
+                let bound_lan = handle.lan_addr.map(|a| a.to_string());
+                let bound_pin = handle
+                    .lan_pin_sha256
+                    .clone()
+                    .or_else(|| plan.lan_pin_sha256.clone());
+                let mode_str = if bound_lan.is_some() {
+                    "unix+lan_tls"
+                } else {
+                    "unix"
+                };
+                print_ch_started(
+                    mode,
+                    &handle.socket_path,
+                    std::process::id(),
+                    mode_str,
+                    false,
+                    bound_lan.as_deref(),
+                    bound_pin.as_deref(),
+                    plan.token_path.as_deref(),
+                    &plan.allowed_cidrs,
+                )?;
+                broker::run_broker_foreground_until_signal(handle).await?;
+            } else {
+                let sock = plan.server_options.socket_path.clone();
+                let client = ClearingHouseClient::new(BrokerEndpoint::Unix(sock.clone()));
+                if let Ok(snap) = client.status(None).await {
+                    print_ch_started(
+                        mode,
+                        &sock,
+                        snap.broker.pid,
+                        &snap.broker.mode,
+                        true,
+                        snap.broker.lan_listen_addr.as_deref(),
+                        plan.lan_pin_sha256.as_deref(),
+                        plan.token_path.as_deref(),
+                        &plan.allowed_cidrs,
+                    )?;
+                    return Ok(());
+                }
+
+                let exe = std::env::current_exe()
+                    .map_err(|e| anyhow::anyhow!("failed to locate papz-mobile executable: {e}"))?;
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(["ch", "daemon", "--socket"]).arg(&sock);
+                cmd.args([
+                    "--max-vd",
+                    &plan.server_options.scheduler_config.max_virtual_displays.to_string(),
+                ]);
+                if let Some(lan_addr) = plan.server_options.lan_listen_addr {
+                    cmd.args(["--lan-listen", &lan_addr.to_string()]);
+                    for cidr in &plan.allowed_cidrs {
+                        cmd.args(["--lan-cidr", cidr]);
+                    }
+                    if let Some(cert) = &plan.cert_path {
+                        cmd.arg("--tls-cert").arg(cert);
+                    }
+                    if let Some(key) = &plan.key_path {
+                        cmd.arg("--tls-key").arg(key);
+                    }
+                    if let Some(tok) = &plan.token_path {
+                        cmd.arg("--token-file").arg(tok);
+                    }
+                }
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                cmd.spawn().map_err(|e| {
+                    anyhow::anyhow!("failed to spawn detached clearing house daemon: {e}")
+                })?;
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let mut ready_snap: Option<BrokerStatusSnapshot> = None;
+                while std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    if let Ok(snap) = client.status(None).await {
+                        ready_snap = Some(snap);
+                        break;
+                    }
+                }
+                let snap = ready_snap.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "detached clearing house daemon did not respond on {} within 3s",
+                        sock.display()
+                    )
+                })?;
+                print_ch_started(
+                    mode,
+                    &sock,
+                    snap.broker.pid,
+                    &snap.broker.mode,
+                    false,
+                    snap.broker.lan_listen_addr.as_deref(),
+                    plan.lan_pin_sha256.as_deref(),
+                    plan.token_path.as_deref(),
+                    &plan.allowed_cidrs,
+                )?;
+            }
+        }
+        ClearingHouseCmd::Status { device } => {
+            let filter = device.as_deref().or(global_serial);
+            let snap = fetch_ch_status_or_stopped(cfg, ch_opts, filter).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&snap)?),
+                OutputMode::Ai => print!("{}", format_broker_status_ai(&snap)),
+                OutputMode::Human => print_ch_status_human(&snap),
+            }
+        }
+        ClearingHouseCmd::Queue { device } => {
+            let filter = device.as_deref().or(global_serial);
+            let snap = fetch_ch_status_or_stopped(cfg, ch_opts, filter).await?;
+            print_ch_queue(mode, &snap)?;
+        }
+        ClearingHouseCmd::Claim {
+            device,
+            package,
+            ttl,
+            wait,
+            label,
+        } => {
+            if ch_opts.exclusive && global_read_only {
+                bail!("cannot specify both --exclusive and --read-only on `ch claim`");
+            }
+            let serial = match device.as_deref().or(global_serial) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    let adb = AdbClient::from_config(&cfg.adb);
+                    let devices = adb.list_devices().await?;
+                    let online: Vec<_> = devices
+                        .into_iter()
+                        .filter(|d| d.state == DeviceState::Online)
+                        .collect();
+                    match online.len() {
+                        0 => bail!("no online Android devices found; pass --device <serial>"),
+                        1 => online[0].serial.clone(),
+                        n => {
+                            let list = online
+                                .iter()
+                                .map(|d| d.serial.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            bail!("{n} online devices connected ({list}); specify --device <serial>")
+                        }
+                    }
+                }
+            };
+
+            let eff_pkg = package
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ch_opts
+                        .ch_package
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let slot_mode = if ch_opts.exclusive {
+                SlotMode::ExclusiveDevice
+            } else if global_read_only {
+                SlotMode::ReadOnlyShared
+            } else if let Some(pkg) = eff_pkg {
+                SlotMode::VirtualDisplay {
+                    package: pkg.to_string(),
+                }
+            } else {
+                SlotMode::ExclusiveDevice
+            };
+
+            let client = broker::connect_broker(
+                &cfg.clearinghouse,
+                ch_opts.broker.as_deref(),
+                ch_opts.broker_token.as_deref(),
+                ch_opts.broker_pin.as_deref(),
+                true,
+            )
+            .await?;
+
+            // Sticky manual claims intentionally set `pid: None` so the broker does not reap the
+            // lease as `DeadPid` after `papz-mobile ch claim` exits.
+            let mode_label = slot_mode.short_label();
+            let req = ClaimRequest {
+                device_serial: serial.clone(),
+                mode: slot_mode,
+                priority: ch_opts.priority,
+                agent_id: broker::resolve_default_agent_id(ch_opts.agent_id.as_deref()),
+                label: label.unwrap_or_else(|| "sticky-claim".to_string()),
+                pid: None,
+                host: broker::resolve_client_host(client.endpoint()),
+                ttl_secs: Some(ttl.unwrap_or(cfg.clearinghouse.default_ttl_secs)),
+                display_id: None,
+            };
+
+            let wait_secs = wait.unwrap_or(cfg.clearinghouse.wait_timeout_secs);
+            let mut last_pos: Option<usize> = None;
+            let lease = client
+                .claim_and_wait(
+                    req,
+                    std::time::Duration::from_secs(wait_secs),
+                    |pos, _blockers| {
+                        if last_pos != Some(pos) {
+                            last_pos = Some(pos);
+                            eprintln!(
+                                "[papz-mobile ch] queued #{pos} on {serial} ({mode_label}) — waiting..."
+                            );
+                        }
+                    },
+                )
+                .await?;
+
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&lease)?),
+                OutputMode::Ai => println!("{}", format_lease_ai(&lease)),
+                OutputMode::Human => {
+                    println!("Acquired Clearing House lease {}", lease.lease_id);
+                    println!("  device: {}", lease.device_serial);
+                    println!("  mode:   {}", lease.mode.short_label());
+                    println!("  agent:  {}", lease.agent_id);
+                    println!("  ttl:    {}s", lease.ttl_secs);
+                }
+            }
+        }
+        ClearingHouseCmd::Heartbeat { lease_id, ttl } => {
+            let client = broker::connect_broker(
+                &cfg.clearinghouse,
+                ch_opts.broker.as_deref(),
+                ch_opts.broker_token.as_deref(),
+                ch_opts.broker_pin.as_deref(),
+                false,
+            )
+            .await?;
+            let lease = client.heartbeat(&lease_id, ttl).await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&lease)?),
+                OutputMode::Ai => println!("{}", format_lease_ai(&lease)),
+                OutputMode::Human => {
+                    println!(
+                        "Refreshed lease {} on {} (mode={}, ttl={}s)",
+                        lease.lease_id,
+                        lease.device_serial,
+                        lease.mode.short_label(),
+                        lease.ttl_secs
+                    );
+                }
+            }
+        }
+        ClearingHouseCmd::Release { lease_id, force } => {
+            let client = broker::connect_broker(
+                &cfg.clearinghouse,
+                ch_opts.broker.as_deref(),
+                ch_opts.broker_token.as_deref(),
+                ch_opts.broker_pin.as_deref(),
+                false,
+            )
+            .await?;
+            let (released, promoted_count) = if force {
+                client.force_release(&lease_id).await?
+            } else {
+                client.release(&lease_id).await?
+            };
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "released": released,
+                        "promoted_count": promoted_count,
+                        "forced": force
+                    }))?
+                ),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=ch-release lease={} dev={} mode={} held_ms={} promoted={} forced={}",
+                    sanitize_field(&released.lease_id),
+                    sanitize_field(&released.device_serial),
+                    sanitize_field(&released.mode.short_label()),
+                    released.held_ms,
+                    promoted_count,
+                    force
+                ),
+                OutputMode::Human => {
+                    println!(
+                        "Released lease {} on {} (held {}ms, promoted {} queued ticket(s))",
+                        released.lease_id, released.device_serial, released.held_ms, promoted_count
+                    );
+                }
+            }
+        }
+        ClearingHouseCmd::Stop => {
+            let endpoint = broker::resolve_broker_endpoint(
+                &cfg.clearinghouse,
+                ch_opts.broker.as_deref(),
+                ch_opts.broker_token.as_deref(),
+                ch_opts.broker_pin.as_deref(),
+            )?;
+            let is_unix = matches!(endpoint, BrokerEndpoint::Unix(_));
+            let client = ClearingHouseClient::new(endpoint);
+            match client.shutdown().await {
+                Ok(()) => print_simple(
+                    mode,
+                    "ch-stop",
+                    "clearing house broker shutting down",
+                    json!({ "stopped": true, "was_running": true }),
+                )?,
+                Err(ref err) if is_unix && broker::is_local_broker_not_running(err) => {
+                    print_simple(
+                        mode,
+                        "ch-stop",
+                        "clearing house broker is not running",
+                        json!({ "stopped": true, "was_running": false }),
+                    )?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_ch_status_or_stopped(
+    cfg: &MobileConfig,
+    ch_opts: &broker::CliBrokerOptions,
+    device_filter: Option<&str>,
+) -> Result<BrokerStatusSnapshot> {
+    let endpoint = broker::resolve_broker_endpoint(
+        &cfg.clearinghouse,
+        ch_opts.broker.as_deref(),
+        ch_opts.broker_token.as_deref(),
+        ch_opts.broker_pin.as_deref(),
+    )?;
+    let is_unix = matches!(endpoint, BrokerEndpoint::Unix(_));
+    let client = ClearingHouseClient::new(endpoint.clone());
+    match client.status(device_filter).await {
+        Ok(snap) => Ok(snap),
+        Err(ref err) if is_unix && broker::is_local_broker_not_running(err) => {
+            let socket_path = match &endpoint {
+                BrokerEndpoint::Unix(p) => Some(p.display().to_string()),
+                BrokerEndpoint::LanTls { .. } => None,
+            };
+            Ok(BrokerStatusSnapshot {
+                timestamp_ms: now_unix_ms(),
+                broker: BrokerEndpointInfo {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    pid: 0,
+                    uptime_ms: 0,
+                    mode: "stopped".to_string(),
+                    socket_path,
+                    lan_listen_addr: None,
+                    local_host: DEFAULT_LOCAL_HOST.to_string(),
+                },
+                config: SchedulerConfig::from_clearinghouse_config(&cfg.clearinghouse),
+                total_active_leases: 0,
+                total_queued_tickets: 0,
+                devices: Vec::new(),
+            })
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_ch_started(
+    mode: OutputMode,
+    socket_path: &std::path::Path,
+    pid: u32,
+    broker_mode: &str,
+    already_running: bool,
+    lan_addr: Option<&str>,
+    pin_sha256: Option<&str>,
+    token_path: Option<&std::path::Path>,
+    allowed_cidrs: &[String],
+) -> Result<()> {
+    match mode {
+        OutputMode::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "socket_path": socket_path,
+                    "pid": pid,
+                    "mode": broker_mode,
+                    "already_running": already_running,
+                    "lan_addr": lan_addr,
+                    "pin_sha256": pin_sha256,
+                    "token_path": token_path,
+                    "allowed_cidrs": allowed_cidrs,
+                }))?
+            );
+        }
+        OutputMode::Ai => {
+            let mut line = format!(
+                "@papz-mobile cmd=ch-start mode={} pid={} already_running={} socket={}",
+                sanitize_field(broker_mode),
+                pid,
+                already_running,
+                sanitize_field(&socket_path.display().to_string()),
+            );
+            if let Some(addr) = lan_addr {
+                line.push_str(&format!(" lan_addr={}", sanitize_field(addr)));
+            }
+            if let Some(pin) = pin_sha256 {
+                line.push_str(&format!(" pin_sha256={}", sanitize_field(pin)));
+            }
+            if let Some(tok) = token_path {
+                line.push_str(&format!(
+                    " token_file={}",
+                    sanitize_field(&tok.display().to_string())
+                ));
+            }
+            if !allowed_cidrs.is_empty() {
+                line.push_str(&format!(
+                    " allowed_cidrs={}",
+                    sanitize_field(&allowed_cidrs.join(","))
+                ));
+            }
+            println!("{line}");
+        }
+        OutputMode::Human => {
+            let verb = if already_running {
+                "already running"
+            } else {
+                "started"
+            };
+            println!("Papz Clearing House broker {verb} (pid={pid}, mode={broker_mode})");
+            println!("  socket:        {}", socket_path.display());
+            if let Some(addr) = lan_addr {
+                println!("  lan_addr:      tls://{addr}");
+            }
+            if let Some(pin) = pin_sha256 {
+                println!("  pin_sha256:    {pin}");
+            }
+            if let Some(tok) = token_path {
+                println!("  token_file:    {}", tok.display());
+            }
+            if !allowed_cidrs.is_empty() {
+                println!("  allowed_cidrs: {}", allowed_cidrs.join(", "));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_ch_status_human(snap: &BrokerStatusSnapshot) {
+    println!(
+        "Papz Clearing House (mode={}, pid={}, uptime={}ms, active={}, queued={}, max_vd={})",
+        snap.broker.mode,
+        snap.broker.pid,
+        snap.broker.uptime_ms,
+        snap.total_active_leases,
+        snap.total_queued_tickets,
+        snap.config.max_virtual_displays
+    );
+    if let Some(sock) = &snap.broker.socket_path {
+        println!("  socket:   {sock}");
+    }
+    if let Some(lan) = &snap.broker.lan_listen_addr {
+        println!("  lan_tls:  tls://{lan}");
+    }
+    if snap.devices.is_empty() {
+        println!("  No active leases or queued tickets.");
+        return;
+    }
+    for dev in &snap.devices {
+        println!(
+            "  Device {} (vd={}/{}, exclusive={}, active={}, queued={})",
+            dev.device_serial,
+            dev.active_virtual_displays,
+            dev.max_virtual_displays,
+            dev.has_exclusive,
+            dev.active_leases.len(),
+            dev.queued_tickets.len()
+        );
+        for lease in &dev.active_leases {
+            let rem_s = lease.remaining_ms(snap.timestamp_ms) / 1_000;
+            let disp = lease
+                .display_id
+                .map_or_else(|| "-".to_string(), |d| d.to_string());
+            println!(
+                "    [ACTIVE] {:<22} mode={:<24} agent={:<14} disp={:<4} rem={}s label={}",
+                lease.lease_id,
+                lease.mode.short_label(),
+                lease.agent_id,
+                disp,
+                rem_s,
+                lease.label
+            );
+        }
+        for (idx, ticket) in dev.queued_tickets.iter().enumerate() {
+            println!(
+                "    [QUEUE #{}] {:<20} mode={:<24} prio={:<6} agent={:<14} waited={}ms",
+                idx + 1,
+                ticket.ticket_id,
+                ticket.mode.short_label(),
+                ticket.priority.as_str(),
+                ticket.agent_id,
+                ticket.waited_ms(snap.timestamp_ms)
+            );
+        }
+    }
+}
+
+fn print_ch_queue(mode: OutputMode, snap: &BrokerStatusSnapshot) -> Result<()> {
+    match mode {
+        OutputMode::Json => {
+            let entries: Vec<_> = snap
+                .devices
+                .iter()
+                .flat_map(|dev| {
+                    dev.queued_tickets
+                        .iter()
+                        .enumerate()
+                        .map(move |(idx, t)| {
+                            json!({
+                                "device_serial": dev.device_serial,
+                                "position": idx + 1,
+                                "ticket_id": t.ticket_id,
+                                "mode": t.mode,
+                                "priority": t.priority,
+                                "agent_id": t.agent_id,
+                                "host": t.host,
+                                "waited_ms": t.waited_ms(snap.timestamp_ms),
+                            })
+                        })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "broker_mode": snap.broker.mode,
+                    "total_active_leases": snap.total_active_leases,
+                    "total_queued_tickets": snap.total_queued_tickets,
+                    "queue": entries
+                }))?
+            );
+        }
+        OutputMode::Ai => {
+            println!(
+                "@papz-mobile cmd=ch-queue mode={} queued={} active={}",
+                sanitize_field(&snap.broker.mode),
+                snap.total_queued_tickets,
+                snap.total_active_leases
+            );
+            if snap.total_queued_tickets == 0 {
+                println!("queue=empty");
+            } else {
+                println!(
+                    "#queue[{}/{}]\tdevice\tpos\tticket\tmode\tprio\tagent\thost\twait_ms",
+                    snap.total_queued_tickets, snap.total_queued_tickets
+                );
+                for dev in &snap.devices {
+                    for (idx, t) in dev.queued_tickets.iter().enumerate() {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            sanitize_field(&dev.device_serial),
+                            idx + 1,
+                            sanitize_field(&t.ticket_id),
+                            sanitize_field(&t.mode.short_label()),
+                            t.priority.as_str(),
+                            sanitize_field(&t.agent_id),
+                            sanitize_field(&t.host),
+                            t.waited_ms(snap.timestamp_ms)
+                        );
+                    }
+                }
+            }
+        }
+        OutputMode::Human => {
+            if snap.total_queued_tickets == 0 {
+                println!(
+                    "Clearing House queue is empty (mode={}, {} active lease(s)).",
+                    snap.broker.mode, snap.total_active_leases
+                );
+            } else {
+                println!(
+                    "Clearing House queue ({} waiting, {} active):",
+                    snap.total_queued_tickets, snap.total_active_leases
+                );
+                for dev in &snap.devices {
+                    for (idx, t) in dev.queued_tickets.iter().enumerate() {
+                        println!(
+                            "  {} #{} {} mode={} prio={} agent={} host={} waited={}ms",
+                            dev.device_serial,
+                            idx + 1,
+                            t.ticket_id,
+                            t.mode.short_label(),
+                            t.priority.as_str(),
+                            t.agent_id,
+                            t.host,
+                            t.waited_ms(snap.timestamp_ms)
+                        );
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -6479,6 +7647,212 @@ mod tests {
                     Commands::QaMatrix { strict_density, .. } => assert!(strict_density),
                     other => panic!("unexpected command: {other:?}"),
                 }
+            })
+            .expect("spawn parser thread")
+            .join()
+            .expect("parser thread panicked");
+    }
+
+    #[test]
+    fn cli_clearinghouse_flags_subcommands_and_classification() {
+        use clap::CommandFactory;
+        use papz_mobile_core::classify_operation;
+
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                // 1. Validate entire clap Command tree has zero flag/argument collisions.
+                Cli::command().debug_assert();
+
+                // 2. Global Clearing House flags + natural `--package` on interactive subcommands.
+                let snap = Cli::try_parse_from([
+                    "papz-mobile",
+                    "--lease",
+                    "lease_123",
+                    "--no-broker",
+                    "--broker",
+                    "unix:///tmp/ch.sock",
+                    "--broker-token",
+                    "tok",
+                    "--broker-pin",
+                    &"a".repeat(64),
+                    "--agent",
+                    "qa-bot",
+                    "--priority",
+                    "high",
+                    "--exclusive",
+                    "--ch-package",
+                    "com.example.global",
+                    "--display",
+                    "4",
+                    "snap",
+                    "--package",
+                    "com.example.app",
+                ])
+                .expect("parse global clearinghouse flags");
+                assert_eq!(snap.lease.as_deref(), Some("lease_123"));
+                assert!(snap.no_broker);
+                assert_eq!(snap.broker.as_deref(), Some("unix:///tmp/ch.sock"));
+                assert_eq!(snap.broker_token.as_deref(), Some("tok"));
+                assert_eq!(snap.agent.as_deref(), Some("qa-bot"));
+                assert_eq!(snap.priority, QueuePriority::High);
+                assert!(snap.exclusive);
+                assert_eq!(snap.ch_package.as_deref(), Some("com.example.global"));
+                assert_eq!(snap.display_id, Some(4));
+                let (op, pkg) = classify_cli_command(&snap.command).expect("snap classifies");
+                assert_eq!(op, "snapshot");
+                assert_eq!(pkg.as_deref(), Some("com.example.app"));
+                assert_eq!(
+                    classify_operation(op, pkg.as_deref(), None, false),
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.app".to_string()
+                    }
+                );
+
+                // 3. All `ch` subcommands parse cleanly.
+                let start = Cli::try_parse_from([
+                    "papz-mobile",
+                    "ch",
+                    "start",
+                    "--socket",
+                    "/tmp/ch.sock",
+                    "--lan-listen",
+                    "127.0.0.1:9443",
+                    "--lan-cidr",
+                    "127.0.0.1/32",
+                    "--lan-cidr",
+                    "10.0.0.0/8",
+                    "--max-vd",
+                    "4",
+                    "--foreground",
+                ])
+                .expect("parse ch start");
+                assert!(classify_cli_command(&start.command).is_none());
+                match start.command {
+                    Commands::Ch {
+                        action:
+                            ClearingHouseCmd::Start {
+                                lan_listen,
+                                lan_cidr,
+                                max_vd,
+                                foreground,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(lan_listen.as_deref(), Some("127.0.0.1:9443"));
+                        assert_eq!(lan_cidr.len(), 2);
+                        assert_eq!(max_vd, Some(4));
+                        assert!(foreground);
+                    }
+                    other => panic!("unexpected ch start parse: {other:?}"),
+                }
+
+                let daemon = Cli::try_parse_from([
+                    "papz-mobile",
+                    "ch",
+                    "daemon",
+                    "--socket",
+                    "/tmp/ch.sock",
+                    "--idle-shutdown-secs",
+                    "600",
+                ])
+                .expect("parse ch daemon");
+                assert!(matches!(
+                    daemon.command,
+                    Commands::Ch {
+                        action: ClearingHouseCmd::Daemon {
+                            idle_shutdown_secs: Some(600),
+                            ..
+                        }
+                    }
+                ));
+
+                let claim = Cli::try_parse_from([
+                    "papz-mobile",
+                    "ch",
+                    "claim",
+                    "--device",
+                    "emulator-5554",
+                    "--package",
+                    "com.example.beta",
+                    "--exclusive",
+                    "--ttl",
+                    "240",
+                    "--wait",
+                    "45",
+                    "--priority",
+                    "low",
+                    "--label",
+                    "nightly",
+                ])
+                .expect("parse ch claim");
+                assert!(claim.exclusive);
+                assert_eq!(claim.priority, QueuePriority::Low);
+                match claim.command {
+                    Commands::Ch {
+                        action:
+                            ClearingHouseCmd::Claim {
+                                device,
+                                package,
+                                ttl,
+                                wait,
+                                label,
+                            },
+                    } => {
+                        assert_eq!(device.as_deref(), Some("emulator-5554"));
+                        assert_eq!(package.as_deref(), Some("com.example.beta"));
+                        assert_eq!(ttl, Some(240));
+                        assert_eq!(wait, Some(45));
+                        assert_eq!(label.as_deref(), Some("nightly"));
+                    }
+                    other => panic!("unexpected ch claim parse: {other:?}"),
+                }
+
+                assert!(Cli::try_parse_from(["papz-mobile", "ch", "status", "--ai"]).is_ok());
+                assert!(Cli::try_parse_from(["papz-mobile", "ch", "queue", "--json"]).is_ok());
+                assert!(
+                    Cli::try_parse_from(["papz-mobile", "ch", "heartbeat", "lease_1", "--ttl", "180"])
+                        .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from(["papz-mobile", "ch", "release", "lease_1", "--force"])
+                        .is_ok()
+                );
+                assert!(Cli::try_parse_from(["papz-mobile", "ch", "stop"]).is_ok());
+
+                // 4. Offline/meta commands and `watch` bypass broker check-in.
+                for argv in [
+                    &["papz-mobile", "doctor"][..],
+                    &["papz-mobile", "devices"][..],
+                    &["papz-mobile", "apk-audit", "app.apk"][..],
+                    &["papz-mobile", "watch"][..],
+                    &["papz-mobile", "ios", "devices"][..],
+                    &["papz-mobile", "fleet", "locks"][..],
+                    &["papz-mobile", "mcp"][..],
+                ] {
+                    let parsed = Cli::try_parse_from(argv).expect("parse bypassed cmd");
+                    assert!(
+                        classify_cli_command(&parsed.command).is_none(),
+                        "{argv:?} must bypass transparent broker check-in"
+                    );
+                }
+
+                // 5. Read-only and global-mutation commands classify accurately.
+                let logs = Cli::try_parse_from(["papz-mobile", "logcat", "--package", "com.a"])
+                    .expect("parse logcat");
+                let (logs_op, logs_pkg) = classify_cli_command(&logs.command).expect("logcat");
+                assert_eq!(
+                    classify_operation(logs_op, logs_pkg.as_deref(), None, false),
+                    SlotMode::ReadOnlyShared
+                );
+
+                let install =
+                    Cli::try_parse_from(["papz-mobile", "install", "app.apk"]).expect("install");
+                let (inst_op, inst_pkg) = classify_cli_command(&install.command).expect("install");
+                assert_eq!(
+                    classify_operation(inst_op, inst_pkg.as_deref(), None, false),
+                    SlotMode::ExclusiveDevice
+                );
             })
             .expect("spawn parser thread")
             .join()

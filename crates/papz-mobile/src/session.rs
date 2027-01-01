@@ -68,6 +68,7 @@ pub struct MobileSession {
     pub adb: AdbClient,
     active_serial: Option<String>,
     active_lease: Option<DeviceLease>,
+    broker_managed: bool,
     active_display_id: Option<u32>,
     last_snapshot: Option<UiSnapshot>,
     last_density_dpi: Option<u32>,
@@ -88,6 +89,7 @@ impl MobileSession {
             adb,
             active_serial: preferred_serial,
             active_lease: None,
+            broker_managed: false,
             active_display_id: None,
             last_snapshot: None,
             last_density_dpi: None,
@@ -107,6 +109,24 @@ impl MobileSession {
     #[must_use]
     pub const fn active_display_id(&self) -> Option<u32> {
         self.active_display_id
+    }
+
+    /// Marks whether cross-process device access is already coordinated by a Clearing House lease.
+    ///
+    /// When `true`, [`Self::select_device`] skips the legacy exclusive `dev-<serial>.lock` flock
+    /// (and any currently held local flock is released immediately) so parallel `VirtualDisplay`
+    /// and `ReadOnlyShared` sessions can run concurrently.
+    pub fn set_broker_managed(&mut self, managed: bool) {
+        self.broker_managed = managed;
+        if managed {
+            self.active_lease = None;
+        }
+    }
+
+    /// Returns `true` when cross-process device access is coordinated by a Clearing House lease.
+    #[must_use]
+    pub const fn is_broker_managed(&self) -> bool {
+        self.broker_managed
     }
 
     /// Binds or clears the active display target (`Some(id)` for a virtual display, `None` for Display 0).
@@ -337,12 +357,23 @@ impl MobileSession {
     }
 
     /// Selects a device serial (or auto-selects when exactly one online device is attached)
-    /// and acquires its exclusive `"dev"` advisory `flock` lease.
+    /// and acquires its exclusive `"dev"` advisory `flock` lease unless coordinated by the
+    /// Clearing House broker (`self.broker_managed == true`).
     pub async fn select_device(&mut self, serial: Option<&str>) -> Result<DeviceInfo> {
         let chosen = self.resolve_online_device(serial).await?;
 
-        // Acquire exclusive `"dev"` lease only when switching to a different serial.
-        if self.active_lease.as_ref().map(|l| l.serial()) != Some(chosen.serial.as_str()) {
+        if self.broker_managed {
+            // Clearing House broker already coordinates cross-process access; never contend on
+            // the legacy exclusive `dev-<serial>.lock` flock.
+            self.active_lease = None;
+            if self.active_serial.as_deref() != Some(chosen.serial.as_str()) {
+                self.last_snapshot = None;
+                self.last_density_dpi = None;
+                self.last_event_seq = 0;
+                self.invalidate_vd_frame_cache();
+            }
+        } else if self.active_lease.as_ref().map(|l| l.serial()) != Some(chosen.serial.as_str()) {
+            // Legacy exclusive `"dev"` flock fallback when running without Clearing House.
             self.active_lease = None;
             let lock_dir = self.config.resolved_lock_dir();
             let lease = DeviceLease::try_acquire_scoped(&lock_dir, &chosen.serial, "dev")?;
@@ -418,7 +449,9 @@ impl MobileSession {
     pub async fn active_device(&mut self, serial_override: Option<&str>) -> Result<AndroidDevice> {
         if let Some(s) = serial_override {
             self.select_device(Some(s)).await?;
-        } else if self.active_lease.is_none() {
+        } else if self.active_serial.is_none()
+            || (!self.broker_managed && self.active_lease.is_none())
+        {
             self.select_device(None).await?;
         }
         let serial = self
@@ -5336,5 +5369,107 @@ mod tests {
             FleetRunMode::Broadcast
         );
         assert!(FleetRunMode::from_str("invalid").is_err());
+    }
+
+    #[tokio::test]
+    async fn broker_managed_skips_legacy_dev_flock_and_avoids_reselect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. Start a minimal loopback mock ADB server answering `host:devices-l`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock adb");
+        let addr = listener.local_addr().expect("local addr");
+        let query_count = Arc::new(AtomicUsize::new(0));
+        let query_count_srv = Arc::clone(&query_count);
+        let mock_srv = tokio::spawn(async move {
+            let body = "mock-serial-42         device usb:1-1 model:Pixel_8a\n";
+            let resp = format!("OKAY{:04x}{body}", body.len());
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut len_buf = [0u8; 4];
+                if sock.read_exact(&mut len_buf).await.is_err() {
+                    continue;
+                }
+                let req_len = usize::from_str_radix(
+                    std::str::from_utf8(&len_buf).unwrap_or("0"),
+                    16,
+                )
+                .unwrap_or(0);
+                let mut payload = vec![0u8; req_len];
+                if sock.read_exact(&mut payload).await.is_err() {
+                    continue;
+                }
+                query_count_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let lock_dir = std::env::temp_dir().join(format!(
+            "papz-broker-managed-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&lock_dir).expect("mkdir lock_dir");
+
+        let mut cfg = MobileConfig::default();
+        cfg.adb.host = addr.ip().to_string();
+        cfg.adb.port = addr.port();
+        cfg.policy.lock_dir = lock_dir.display().to_string();
+
+        // 2. Hold an external legacy exclusive `dev` flock simulating a parallel process.
+        let external_lock =
+            DeviceLease::try_acquire_scoped(&lock_dir, "mock-serial-42", "dev")
+                .expect("acquire external dev lock");
+
+        // 3. Unmanaged session (`broker_managed == false`) must still respect the legacy flock.
+        let mut sess = MobileSession::new(cfg, None).expect("new session");
+        assert!(!sess.is_broker_managed());
+        let blocked = sess.select_device(None).await;
+        assert!(
+            blocked.is_err(),
+            "legacy non-broker session must fail when dev flock is held"
+        );
+
+        // 4. Broker-managed session skips the legacy flock and does not re-trigger select_device.
+        sess.set_broker_managed(true);
+        assert!(sess.is_broker_managed());
+        let info = sess
+            .select_device(None)
+            .await
+            .expect("broker-managed select_device must bypass legacy dev flock");
+        assert_eq!(info.serial, "mock-serial-42");
+        assert!(sess.active_lease.is_none());
+        assert_eq!(sess.active_serial.as_deref(), Some("mock-serial-42"));
+
+        let queries_after_select = query_count.load(Ordering::SeqCst);
+        let dev = sess
+            .active_device(None)
+            .await
+            .expect("broker-managed active_device must reuse active_serial");
+        assert_eq!(dev.serial(), "mock-serial-42");
+        assert_eq!(
+            query_count.load(Ordering::SeqCst),
+            queries_after_select,
+            "active_device must not re-trigger select_device when broker_managed is true"
+        );
+
+        // 5. Releasing external lock and switching back to unmanaged acquires the legacy flock,
+        //    and switching back to broker-managed releases it cleanly.
+        drop(external_lock);
+        sess.set_broker_managed(false);
+        assert!(!sess.is_broker_managed());
+        let _dev_legacy = sess
+            .active_device(None)
+            .await
+            .expect("unmanaged fallback acquires legacy dev flock");
+        assert!(sess.active_lease.is_some());
+
+        sess.set_broker_managed(true);
+        assert!(sess.active_lease.is_none());
+        let _reacquired =
+            DeviceLease::try_acquire_scoped(&lock_dir, "mock-serial-42", "dev")
+                .expect("legacy dev flock must be released when set_broker_managed(true)");
+
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&lock_dir);
     }
 }

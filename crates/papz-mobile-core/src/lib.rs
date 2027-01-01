@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clearinghouse;
 pub mod config;
 pub mod driver;
 pub mod fleet;
@@ -15,9 +16,19 @@ pub mod sec;
 pub mod session_lease;
 pub mod types;
 
+pub use clearinghouse::{
+    build_lan_cidr_set, classify_operation, default_broker_socket_path, default_broker_tls_dir,
+    format_broker_status_ai, format_lease_ai, is_lan_peer_allowed, verify_broker_token,
+    ActiveLease, BrokerEndpointInfo, BrokerRequest, BrokerResponse, BrokerStatusSnapshot,
+    ClaimOutcome, ClaimRequest, ClearingHouseError, ClearingHouseScheduler, DeviceSlotStatus,
+    PromotedLease, QueuePriority, QueuedTicket, ReapReason, ReapReport, ReapedLease,
+    ReleasedLease, SchedulerConfig, SlotMode, TicketPollState, DEFAULT_LEASE_TTL_SECS,
+    DEFAULT_LOCAL_HOST, DEFAULT_MAX_LEASE_TTL_SECS, DEFAULT_MAX_VIRTUAL_DISPLAYS,
+    DEFAULT_STARVATION_THRESHOLD_MS, DEFAULT_WAIT_TIMEOUT_SECS,
+};
 pub use config::{
-    AdbConfig, CaptureConfig, ConfigError, LoadedConfig, McpConfig, MobileConfig, NetworkConfig,
-    PolicyConfig,
+    AdbConfig, CaptureConfig, ClearingHouseConfig, ConfigError, LoadedConfig, McpConfig,
+    MobileConfig, NetworkConfig, PolicyConfig,
 };
 pub use driver::{
     CrashEntry, CrashKind, DeviceDriver, DeviceOrientation, DriverCapabilities, FileTransferExt,
