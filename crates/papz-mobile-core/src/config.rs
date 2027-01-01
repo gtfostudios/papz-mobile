@@ -18,6 +18,8 @@ pub struct MobileConfig {
     pub capture: CaptureConfig,
     pub mcp: McpConfig,
     pub clearinghouse: ClearingHouseConfig,
+    #[serde(default)]
+    pub farm: FarmConfig,
 }
 
 /// `[ios]` physical USB (`usbmuxd`), runner endpoint, and CoreDevice capability preferences.
@@ -248,6 +250,112 @@ impl Default for ClearingHouseConfig {
     }
 }
 
+/// `[farm]` remote Device Farm server and client configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FarmConfig {
+    /// Remote farm target URL (e.g. `tls://192.168.1.50:8469` or `farm://192.168.1.50:8469`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    /// Optional path to bearer token file for authenticating to a remote farm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_token_path: Option<String>,
+    /// Optional SHA-256 TLS certificate pin (64 hex chars, optional `sha256:` prefix) for remote farm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_tls_pin_sha256: Option<String>,
+    /// Socket address to bind when hosting a farm daemon.
+    pub listen_addr: String,
+    /// Private LAN / loopback CIDRs permitted to connect to a hosted farm daemon.
+    pub allowed_cidrs: Vec<String>,
+    /// Optional override for the hosted farm bearer token file path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_path: Option<String>,
+    /// Optional override for the hosted farm TLS certificate file path (DER).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_path: Option<String>,
+    /// Optional override for the hosted farm TLS private key file path (DER).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_path: Option<String>,
+    /// Whether the hosted farm daemon advertises itself over LAN mDNS.
+    pub advertise_mdns: bool,
+    /// Default device lease TTL in seconds for farm clients (must be `>= 10`).
+    pub default_lease_ttl_secs: u64,
+    /// Optional human-readable host name advertised by the farm daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+}
+
+impl Default for FarmConfig {
+    fn default() -> Self {
+        Self {
+            remote_url: None,
+            remote_token_path: None,
+            remote_tls_pin_sha256: None,
+            listen_addr: "0.0.0.0:8469".to_string(),
+            allowed_cidrs: vec![
+                "127.0.0.1/32".to_string(),
+                "::1/128".to_string(),
+                "10.0.0.0/8".to_string(),
+                "172.16.0.0/12".to_string(),
+                "192.168.0.0/16".to_string(),
+            ],
+            token_path: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            advertise_mdns: true,
+            default_lease_ttl_secs: 300,
+            host_name: None,
+        }
+    }
+}
+
+/// Resolves the default directory storing Device Farm runtime state (token and TLS material).
+///
+/// Precedence:
+/// 1. `$XDG_STATE_HOME/papz-mobile/farm`
+/// 2. `$HOME/.local/state/papz-mobile/farm`
+/// 3. `<std::env::temp_dir()>/papz-mobile-farm`
+#[must_use]
+pub fn default_farm_dir() -> PathBuf {
+    resolve_farm_dir(
+        std::env::var("XDG_STATE_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::temp_dir(),
+    )
+}
+
+fn resolve_farm_dir(xdg_state: Option<&str>, home: Option<&str>, temp_dir: PathBuf) -> PathBuf {
+    if let Some(state_dir) = xdg_state.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(state_dir).join("papz-mobile").join("farm");
+    }
+    if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(home_dir)
+            .join(".local")
+            .join("state")
+            .join("papz-mobile")
+            .join("farm");
+    }
+    temp_dir.join("papz-mobile-farm")
+}
+
+/// Resolves the default Device Farm bearer token file path.
+#[must_use]
+pub fn default_farm_token_path() -> PathBuf {
+    default_farm_dir().join("farm.token")
+}
+
+/// Resolves the default Device Farm TLS certificate path (DER).
+#[must_use]
+pub fn default_farm_tls_cert_path() -> PathBuf {
+    default_farm_dir().join("farm-cert.der")
+}
+
+/// Resolves the default Device Farm TLS private key path (DER).
+#[must_use]
+pub fn default_farm_tls_key_path() -> PathBuf {
+    default_farm_dir().join("farm-key.der")
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read config file {path}: {source}")]
@@ -459,10 +567,42 @@ impl MobileConfig {
         {
             cfg.ios.prefer_coredevice_native = prefer;
         }
+        // Device Farm environment overrides (`PAPZ_MOBILE_REMOTE*` / `PAPZ_MOBILE_FARM_*`).
+        if let Some(url) = env.get_string("farm_url") {
+            let trimmed = url.trim();
+            cfg.farm.remote_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(remote) = env.get_string("remote") {
+            let trimmed = remote.trim();
+            if !trimmed.is_empty() {
+                cfg.farm.remote_url = Some(trimmed.to_string());
+            }
+        }
+        if let Some(pin) = env.get_string("farm_pin") {
+            let trimmed = pin.trim();
+            cfg.farm.remote_tls_pin_sha256 = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(pin) = env.get_string("remote_pin") {
+            let trimmed = pin.trim();
+            if !trimmed.is_empty() {
+                cfg.farm.remote_tls_pin_sha256 = Some(trimmed.to_string());
+            }
+        }
+        if let Some(listen) = env.get_string("farm_listen") {
+            let trimmed = listen.trim();
+            if !trimmed.is_empty() {
+                cfg.farm.listen_addr = trimmed.to_string();
+            }
+        }
+        if let Some(mdns) = env.get_bool("farm_mdns").map_err(ConfigError::Env)? {
+            cfg.farm.advertise_mdns = mdns;
+        }
         // Consumed by CLI/MCP at runtime; never persisted into MobileConfig (keeps `--dump-config` secret-safe).
         let _ = env.get_string("lease");
         let _ = env.get_string("tab");
         let _ = env.get_string("broker_token");
+        let _ = env.get_string("remote_token");
+        let _ = env.get_string("farm_token");
         let _ = env.get_string("agent");
         let _ = env.get_string("ios_auto_start");
         env.finish_strict().map_err(ConfigError::Env)?;
@@ -592,6 +732,41 @@ impl MobileConfig {
             if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
                 errors.push(format!(
                     "clearinghouse.lan_tls_pin_sha256: must be 64 hex chars (optional 'sha256:' prefix), got {pin:?}"
+                ));
+            }
+        }
+
+        for cidr in &self.farm.allowed_cidrs {
+            if IpCidr::parse(cidr).is_none() {
+                errors.push(format!(
+                    "farm.allowed_cidrs: invalid CIDR entry: {cidr:?}"
+                ));
+            }
+        }
+        if self.farm.default_lease_ttl_secs < 10 {
+            errors.push(format!(
+                "farm.default_lease_ttl_secs: {} must be >= 10",
+                self.farm.default_lease_ttl_secs
+            ));
+        }
+        if let Some(pin) = &self.farm.remote_tls_pin_sha256 {
+            let trimmed = pin.trim();
+            if !trimmed.is_empty() {
+                let clean = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+                if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    errors.push(format!(
+                        "farm.remote_tls_pin_sha256: must be 64 hex chars (optional 'sha256:' prefix), got {pin:?}"
+                    ));
+                }
+            }
+        }
+        if let Some(url) = &self.farm.remote_url {
+            let trimmed = url.trim();
+            if !trimmed.is_empty()
+                && !(trimmed.starts_with("tls://") || trimmed.starts_with("farm://"))
+            {
+                errors.push(format!(
+                    "farm.remote_url: must start with \"tls://\" or \"farm://\", got {url:?}"
                 ));
             }
         }
@@ -935,5 +1110,172 @@ usbmuxd_addr = "127.0.0.1:27015"
         .expect("parse ios.runner_url alias");
         assert_eq!(parsed.ios.runner_addr.as_deref(), Some("127.0.0.1:8468"));
         assert_eq!(parsed.ios.usbmuxd_addr.as_deref(), Some("127.0.0.1:27015"));
+    }
+
+    #[test]
+    fn farm_config_defaults_and_toml_roundtrip() {
+        let cfg = MobileConfig::default();
+        cfg.validate().expect("default farm config must validate");
+        assert_eq!(cfg.farm.listen_addr, "0.0.0.0:8469");
+        assert_eq!(cfg.farm.allowed_cidrs.len(), 5);
+        assert!(cfg.farm.advertise_mdns);
+        assert_eq!(cfg.farm.default_lease_ttl_secs, 300);
+        assert!(cfg.farm.remote_url.is_none());
+        assert!(cfg.farm.remote_token_path.is_none());
+        assert!(cfg.farm.remote_tls_pin_sha256.is_none());
+        assert!(cfg.farm.token_path.is_none());
+        assert!(cfg.farm.tls_cert_path.is_none());
+        assert!(cfg.farm.tls_key_path.is_none());
+        assert!(cfg.farm.host_name.is_none());
+
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize MobileConfig");
+        assert!(serialized.contains("[farm]"));
+        assert!(serialized.contains("listen_addr = \"0.0.0.0:8469\""));
+        assert!(serialized.contains("default_lease_ttl_secs = 300"));
+
+        let roundtripped: MobileConfig =
+            toml::from_str(&serialized).expect("roundtrip default MobileConfig");
+        roundtripped
+            .validate()
+            .expect("roundtripped config must validate");
+        assert_eq!(roundtripped.farm.listen_addr, cfg.farm.listen_addr);
+        assert_eq!(roundtripped.farm.allowed_cidrs, cfg.farm.allowed_cidrs);
+        assert_eq!(roundtripped.farm.advertise_mdns, cfg.farm.advertise_mdns);
+        assert_eq!(
+            roundtripped.farm.default_lease_ttl_secs,
+            cfg.farm.default_lease_ttl_secs
+        );
+
+        let pin = "b".repeat(64);
+        let custom_toml = format!(
+            r#"
+[farm]
+remote_url = "farm://192.168.1.50:8469"
+remote_tls_pin_sha256 = "sha256:{pin}"
+listen_addr = "127.0.0.1:9469"
+advertise_mdns = false
+default_lease_ttl_secs = 600
+host_name = "lab-rack-1"
+"#
+        );
+        let custom: MobileConfig = toml::from_str(&custom_toml).expect("parse custom [farm]");
+        custom.validate().expect("custom [farm] must validate");
+        assert_eq!(
+            custom.farm.remote_url.as_deref(),
+            Some("farm://192.168.1.50:8469")
+        );
+        assert_eq!(custom.farm.listen_addr, "127.0.0.1:9469");
+        assert!(!custom.farm.advertise_mdns);
+        assert_eq!(custom.farm.default_lease_ttl_secs, 600);
+        assert_eq!(custom.farm.host_name.as_deref(), Some("lab-rack-1"));
+    }
+
+    #[test]
+    fn farm_config_validation_rejects_invalid_pin_url_ttl_and_cidr() {
+        let mut bad = MobileConfig::default();
+        bad.farm.allowed_cidrs.push("not-a-cidr".to_string());
+        bad.farm.default_lease_ttl_secs = 9;
+        bad.farm.remote_tls_pin_sha256 = Some("sha256:short".to_string());
+        bad.farm.remote_url = Some("http://192.168.1.50:8469".to_string());
+
+        let err = bad.validate().expect_err("must reject invalid farm config");
+        let msg = err.to_string();
+        assert!(msg.contains("farm.allowed_cidrs"));
+        assert!(msg.contains("farm.default_lease_ttl_secs"));
+        assert!(msg.contains("farm.remote_tls_pin_sha256"));
+        assert!(msg.contains("farm.remote_url"));
+    }
+
+    #[test]
+    fn mobile_config_load_accepts_farm_env_vars_strictly() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "PAPZ_MOBILE_REMOTE",
+            "PAPZ_MOBILE_FARM_URL",
+            "PAPZ_MOBILE_REMOTE_TOKEN",
+            "PAPZ_MOBILE_FARM_TOKEN",
+            "PAPZ_MOBILE_REMOTE_PIN",
+            "PAPZ_MOBILE_FARM_PIN",
+            "PAPZ_MOBILE_FARM_LISTEN",
+            "PAPZ_MOBILE_FARM_MDNS",
+        ];
+        let saved = keys
+            .iter()
+            .map(|&k| (k, std::env::var(k).ok()))
+            .collect::<Vec<_>>();
+        let _guard = EnvGuard(saved);
+
+        let pin = "c".repeat(64);
+        std::env::set_var("PAPZ_MOBILE_FARM_URL", "farm://192.168.1.20:8469");
+        std::env::set_var("PAPZ_MOBILE_REMOTE", "tls://192.168.1.50:8469");
+        std::env::set_var("PAPZ_MOBILE_REMOTE_TOKEN", "ephemeral-remote-secret");
+        std::env::set_var("PAPZ_MOBILE_FARM_TOKEN", "ephemeral-farm-secret");
+        std::env::set_var("PAPZ_MOBILE_FARM_PIN", "d".repeat(64));
+        std::env::set_var("PAPZ_MOBILE_REMOTE_PIN", format!("sha256:{pin}"));
+        std::env::set_var("PAPZ_MOBILE_FARM_LISTEN", "127.0.0.1:8470");
+        std::env::set_var("PAPZ_MOBILE_FARM_MDNS", "false");
+
+        let loaded = MobileConfig::load(None).expect("load must accept farm env vars strictly");
+        assert_eq!(
+            loaded.config.farm.remote_url.as_deref(),
+            Some("tls://192.168.1.50:8469")
+        );
+        assert_eq!(
+            loaded.config.farm.remote_tls_pin_sha256.as_deref(),
+            Some(format!("sha256:{pin}").as_str())
+        );
+        assert_eq!(loaded.config.farm.listen_addr, "127.0.0.1:8470");
+        assert!(!loaded.config.farm.advertise_mdns);
+
+        // Secret tokens must never be persisted into MobileConfig dumps.
+        let dumped = loaded.config.dump_redacted_toml();
+        assert!(!dumped.contains("ephemeral-remote-secret"));
+        assert!(!dumped.contains("ephemeral-farm-secret"));
+
+        // Verify PAPZ_MOBILE_FARM_URL and PAPZ_MOBILE_FARM_PIN work standalone too.
+        std::env::remove_var("PAPZ_MOBILE_REMOTE");
+        std::env::remove_var("PAPZ_MOBILE_REMOTE_PIN");
+        let loaded_farm = MobileConfig::load(None).expect("load must accept FARM_URL/FARM_PIN");
+        assert_eq!(
+            loaded_farm.config.farm.remote_url.as_deref(),
+            Some("farm://192.168.1.20:8469")
+        );
+        assert_eq!(
+            loaded_farm.config.farm.remote_tls_pin_sha256.as_deref(),
+            Some("d".repeat(64).as_str())
+        );
+    }
+
+    #[test]
+    fn default_farm_paths_follow_xdg_state_precedence() {
+        let tmp = PathBuf::from("/tmp/fallback");
+        assert_eq!(
+            resolve_farm_dir(Some("/var/state"), Some("/home/alice"), tmp.clone()),
+            PathBuf::from("/var/state/papz-mobile/farm")
+        );
+        assert_eq!(
+            resolve_farm_dir(None, Some("/home/alice"), tmp.clone()),
+            PathBuf::from("/home/alice/.local/state/papz-mobile/farm")
+        );
+        assert_eq!(
+            resolve_farm_dir(Some("  "), Some(""), tmp),
+            PathBuf::from("/tmp/fallback/papz-mobile-farm")
+        );
+        assert_eq!(
+            default_farm_token_path().file_name().and_then(|s| s.to_str()),
+            Some("farm.token")
+        );
+        assert_eq!(
+            default_farm_tls_cert_path()
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("farm-cert.der")
+        );
+        assert_eq!(
+            default_farm_tls_key_path()
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("farm-key.der")
+        );
     }
 }

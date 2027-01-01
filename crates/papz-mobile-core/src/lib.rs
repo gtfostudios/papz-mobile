@@ -27,8 +27,9 @@ pub use clearinghouse::{
     DEFAULT_STARVATION_THRESHOLD_MS, DEFAULT_WAIT_TIMEOUT_SECS,
 };
 pub use config::{
-    AdbConfig, CaptureConfig, ClearingHouseConfig, ConfigError, IosConfig, LoadedConfig, McpConfig,
-    MobileConfig, NetworkConfig, PolicyConfig,
+    default_farm_dir, default_farm_tls_cert_path, default_farm_tls_key_path,
+    default_farm_token_path, AdbConfig, CaptureConfig, ClearingHouseConfig, ConfigError,
+    FarmConfig, IosConfig, LoadedConfig, McpConfig, MobileConfig, NetworkConfig, PolicyConfig,
 };
 pub use driver::{
     CrashEntry, CrashKind, DeviceDriver, DeviceOrientation, DriverCapabilities, FileTransferExt,
