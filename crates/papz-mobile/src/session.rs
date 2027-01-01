@@ -33,12 +33,13 @@ use papz_mobile_ios::{
         parse_usbmuxd_target, HostProviderConfig,
     },
     inspect_local_ddi_cache, is_memory_constrained_product, negotiate_ios_capabilities,
-    product_type_default_scale, scale_rect_pt_to_px, simctl as ios_simctl, usbmux as ios_usbmux,
-    DdiCacheStatus, DdiTrain, IosCapabilities, IosDevice, IosDeviceDetails, IosDisplayBackend,
-    IosInputBackend, IosSimulator, IosTarget, IosVoiceSttBackend, LockdownClient,
-    PapzIosRunnerClient, PrivacyAction, RunnerHealth, SimAppearance, UsbmuxEndpoint,
-    DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT, LOCKDOWN_PORT,
-    PAPZ_IOS_DDI_DIR_ENV, USBMUXD_ADDR_ENV,
+    parse_mobileprovision_expiry, parse_mobileprovision_expiry_at, product_type_default_scale,
+    scale_rect_pt_to_px, simctl as ios_simctl, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain,
+    IosCapabilities, IosDevice, IosDeviceDetails, IosDisplayBackend, IosInputBackend, IosSimulator,
+    IosTarget, IosVoiceSttBackend, LockdownClient, PapzIosRunnerClient, PrivacyAction,
+    RunnerHealth, SimAppearance, UsbmuxEndpoint, DDI_TRAIN_IOS17_18_BUILD,
+    DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT, LOCKDOWN_PORT, PAPZ_IOS_DDI_DIR_ENV,
+    USBMUXD_ADDR_ENV,
 };
 use papz_mobile_media::watch::{
     default_takeover_state_path, read_takeover_state, request_takeover_file, resolve_takeover_file,
@@ -61,7 +62,7 @@ use papz_mobile_proto::{
     default_paired_store_path, fetch_companion_status, PairedDeviceStore,
 };
 use papz_mobile_ui::{
-    annotate_set_of_mark, audit_mobile_ui_with_options, build_contact_sheet,
+    annotate_set_of_mark_for_snapshot, audit_mobile_ui_with_options, build_contact_sheet,
     compare_and_build_diff_strip, compare_visual_regression, compute_coord_scale_hint,
     compute_dhash, crop_and_prepare_screenshot, crop_png_bytes, dhash_distance, encode_for_agent,
     find_by_selector, format_best_delta, format_snapshot, format_snapshot_diff,
@@ -614,6 +615,32 @@ impl MobileSession {
                 (768, 1024)
             }
         }
+    }
+
+    /// Resolves `(logical_width, logical_height, optional_device_info)` for starting the
+    /// cross-platform `DeviceDriver` live watch server on an [`IosDevice`].
+    pub async fn resolve_ios_watch_metadata(
+        &self,
+        ios: &IosDevice,
+    ) -> (u32, u32, Option<DeviceInfo>) {
+        let mut device_info = None;
+        let mut dims = None;
+        if let Ok(details) = DeviceDriver::device_details(ios).await {
+            if let (Some(w), Some(h)) = (details.screen_width, details.screen_height) {
+                if w > 0 && h > 0 {
+                    dims = Some((w, h));
+                }
+            }
+            device_info = Some(details.info);
+        }
+        let (w, h) = match dims {
+            Some(d) => d,
+            None => {
+                self.resolve_driver_geometry(&ActiveDriver::Ios(ios.clone()))
+                    .await
+            }
+        };
+        (w, h, device_info)
     }
 
     /// Resolves a target device serial (or auto-selects when exactly one online Android or iOS
@@ -2210,23 +2237,10 @@ impl MobileSession {
         let qual = quality.unwrap_or(self.config.capture.default_quality);
         let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
 
-        // Scale iOS logical-point node bounds into physical PNG pixels for accurate badge placement.
-        let render_nodes: Vec<UiNode> = if snap.coord_unit == Some(CoordUnit::LogicalPt) {
-            let sf = snap.scale_factor.unwrap_or(2.0);
-            snap.nodes
-                .iter()
-                .cloned()
-                .map(|mut n| {
-                    n.bounds = scale_rect_pt_to_px(n.bounds, sf);
-                    n
-                })
-                .collect()
-        } else {
-            snap.nodes.clone()
-        };
-
+        // Render boxes at physical Retina pixel coordinates while preserving tap-ready
+        // logical-point `(x, y)` centers on iOS (and 1:1 physical pixels on Android).
         let annotated =
-            annotate_set_of_mark(&raw_png, &render_nodes, fmt, qual, max_dim, max_marks)?;
+            annotate_set_of_mark_for_snapshot(&raw_png, &snap, fmt, qual, max_dim, max_marks)?;
         if let Some(path) = save_path {
             save_output_bytes(path, &annotated.image.bytes)?;
         }
@@ -3462,7 +3476,11 @@ impl MobileSession {
 
         match &driver {
             ActiveDriver::Android(dev) => {
-                let (sw, sh, vd_dpi) = self.resolve_display_geometry(dev).await;
+                let (mut sw, mut sh, vd_dpi) = self.resolve_display_geometry(dev).await;
+                if snap.screen_width > 0 && snap.screen_height > 0 {
+                    sw = snap.screen_width;
+                    sh = snap.screen_height;
+                }
                 let dpi = if let Some(d) = vd_dpi {
                     d
                 } else if let Some(cached) = self.last_density_dpi {
@@ -3487,14 +3505,11 @@ impl MobileSession {
                 } else {
                     self.resolve_driver_geometry(&driver).await
                 };
-                // iOS snapshot bounds are already in logical points (1 pt == 1 dp at 160 dpi);
-                // keeping `snap` unscaled avoids double-scaling both before and after iOS HIG audit updates.
-                let dpi = if snap.coord_unit == Some(CoordUnit::LogicalPt) {
-                    160
-                } else {
-                    let sf = snap.scale_factor.unwrap_or_else(|| ios.scale_factor());
-                    (sf * 160.0).round().max(160.0) as u32
-                };
+                // Pass true Retina DPI (`scale * 160`); `audit_mobile_ui_with_options` honors
+                // `CoordUnit::LogicalPt` internally (`bounds_dpi = 160`) while using `dpi` for
+                // report metadata and physical-to-logical fallback scaling.
+                let sf = snap.scale_factor.unwrap_or_else(|| ios.scale_factor());
+                let dpi = (sf * 160.0).round().max(160.0) as u32;
                 Ok(audit_mobile_ui_with_options(
                     &snap,
                     dpi,
@@ -6587,15 +6602,38 @@ pub struct IosProvisioningProfileStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_id_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_identifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiration_date_unix: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days_remaining: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_expiring_soon: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_expired: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
 
-/// Inspects an explicit profile path (or `PAPZ_IOS_MOBILEPROVISION` env var if set).
+/// Inspects an explicit profile path (or `PAPZ_IOS_MOBILEPROVISION` env var if set),
+/// parsing the embedded CMS XML plist via [`parse_mobileprovision_expiry`] when readable.
 ///
 /// Returns `None` when neither a configured path nor `PAPZ_IOS_MOBILEPROVISION` is set.
 #[must_use]
 pub fn inspect_ios_provisioning_profile(
     configured_path: Option<&Path>,
+) -> Option<IosProvisioningProfileStatus> {
+    inspect_ios_provisioning_profile_at(configured_path, None)
+}
+
+#[must_use]
+fn inspect_ios_provisioning_profile_at(
+    configured_path: Option<&Path>,
+    now_unix: Option<i64>,
 ) -> Option<IosProvisioningProfileStatus> {
     let (source, path) = if let Some(p) = configured_path.filter(|p| !p.as_os_str().is_empty()) {
         ("config".to_string(), p.to_path_buf())
@@ -6615,7 +6653,20 @@ pub fn inspect_ios_provisioning_profile(
         .as_ref()
         .filter(|m| m.is_file())
         .map(std::fs::Metadata::len);
-    let readable = is_file && std::fs::File::open(&path).is_ok();
+    let bytes_res = if is_file {
+        std::fs::read(&path).ok()
+    } else {
+        None
+    };
+    let readable = bytes_res.is_some();
+
+    let mut app_id_name = None;
+    let mut team_identifier = None;
+    let mut team_name = None;
+    let mut expiration_date_unix = None;
+    let mut days_remaining = None;
+    let mut is_expiring_soon = None;
+    let mut is_expired = None;
 
     let warning = if !exists {
         Some(format!(
@@ -6637,6 +6688,49 @@ pub fn inspect_ios_provisioning_profile(
             "{source} provisioning profile '{}' is empty (0 bytes)",
             path.display()
         ))
+    } else if let Some(bytes) = bytes_res.as_deref() {
+        let parsed = match now_unix {
+            Some(ts) => parse_mobileprovision_expiry_at(bytes, ts),
+            None => parse_mobileprovision_expiry(bytes),
+        };
+        match parsed {
+            Ok(info) => {
+                let team_ctx = info
+                    .team_identifier
+                    .as_deref()
+                    .map(|t| format!(" (team {t})"))
+                    .unwrap_or_default();
+                let expiry_warning = if info.is_expired {
+                    Some(format!(
+                        "iOS provisioning profile '{}'{} has EXPIRED ({} day(s) overdue): re-sign and reinstall PapzIosRunner before launching XCTest (7-day personal-team profiles require weekly renewal)",
+                        path.display(),
+                        team_ctx,
+                        info.days_remaining.unsigned_abs()
+                    ))
+                } else if info.is_expiring_soon {
+                    Some(format!(
+                        "iOS provisioning profile '{}'{} expires in {} day(s) (<= 2 days remaining): re-sign and reinstall PapzIosRunner soon to avoid 7-day personal-team signing interruption",
+                        path.display(),
+                        team_ctx,
+                        info.days_remaining.max(0)
+                    ))
+                } else {
+                    None
+                };
+                app_id_name = info.app_id_name;
+                team_identifier = info.team_identifier;
+                team_name = info.team_name;
+                expiration_date_unix = Some(info.expiration_date_unix);
+                days_remaining = Some(info.days_remaining);
+                is_expiring_soon = Some(info.is_expiring_soon);
+                is_expired = Some(info.is_expired);
+                expiry_warning
+            }
+            Err(parse_err) => Some(format!(
+                "{source} provisioning profile '{}' could not be parsed for expiry ({parse_err})",
+                path.display()
+            )),
+        }
     } else {
         None
     };
@@ -6647,6 +6741,13 @@ pub fn inspect_ios_provisioning_profile(
         exists,
         readable,
         size_bytes,
+        app_id_name,
+        team_identifier,
+        team_name,
+        expiration_date_unix,
+        days_remaining,
+        is_expiring_soon,
+        is_expired,
         warning,
     })
 }
@@ -8403,12 +8504,47 @@ mod tests {
             (40, 80, 160, 60)
         );
 
-        // Set-of-Mark annotate scales logical pt nodes by 2.0x onto the 384x512 px screenshot.
+        // Set-of-Mark annotate renders boxes at 2.0x Retina physical pixels while preserving
+        // tap-ready logical-point `(x, y)` centers (`e1` [20,40..100,70] -> (60, 55) pt).
         let (_, annotated) = sess
             .annotate(None, Some("png"), None, Some(0), 10, None)
             .await
             .expect("iOS annotate");
         assert_eq!(annotated.marks.len(), 2);
+        assert_eq!(annotated.coord_unit, CoordUnit::LogicalPt);
+        assert!((annotated.scale_factor - 2.0).abs() < 0.01);
+        assert_eq!(
+            (annotated.marks[0].center_x, annotated.marks[0].center_y),
+            (60, 55)
+        );
+
+        // Audit on 2.0x Retina iOS reports true 320 DPI while checking 44pt HIG targets cleanly.
+        let audit_report = sess
+            .audit_with_options(None, AuditOptions::default())
+            .await
+            .expect("iOS audit");
+        assert_eq!(audit_report.density_dpi, 320);
+        // `e1` is 80x30 pt (< 32pt critical Apple HIG minimum), so it MUST trigger tap-target-too-small.
+        assert!(
+            audit_report
+                .findings
+                .iter()
+                .any(|f| f.ref_id == "e1" && f.rule == "tap-target-too-small"),
+            "expected HIG tap-target-too-small finding on 80x30pt button, got {:?}",
+            audit_report.findings
+        );
+
+        // Watch metadata resolves logical dimensions (192x256) and Platform::Ios DeviceInfo.
+        let active = sess.active_driver(None).await.expect("active_driver");
+        let ActiveDriver::Ios(ios_dev) = active else {
+            panic!("expected ActiveDriver::Ios");
+        };
+        let (watch_w, watch_h, watch_info) = sess.resolve_ios_watch_metadata(&ios_dev).await;
+        assert_eq!((watch_w, watch_h), (192, 256));
+        assert_eq!(
+            watch_info.as_ref().map(|i| i.platform),
+            Some(Platform::Ios)
+        );
 
         // Read-only policy must block mutating actions on iOS just like Android.
         sess.policy.read_only = true;
@@ -8811,16 +8947,86 @@ mod tests {
             assert_eq!(sess.auto_start_candidate_udid(&usb), None);
         }
 
-        // Provisioning profile doctor check: valid, empty, and missing paths.
+        // Provisioning profile doctor check: fresh, expiring-soon (<=2d), expired, corrupt, empty, missing.
         let dir = temp_ios_cache_dir("profile");
+        let make_cms_profile = |created: &str, expires: &str| -> Vec<u8> {
+            let mut bytes = vec![0x30, 0x82, 0x01, 0x00]; // mock CMS DER prefix
+            bytes.extend_from_slice(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>AppIDName</key><string>PapzIosRunner</string>
+  <key>CreationDate</key><date>{created}</date>
+  <key>ExpirationDate</key><date>{expires}</date>
+  <key>TeamIdentifier</key><array><string>ABC1234DEF</string></array>
+  <key>TeamName</key><string>Example Personal Team</string>
+</dict>
+</plist>"#
+                )
+                .as_bytes(),
+            );
+            bytes.extend_from_slice(&[0x31, 0x00]); // mock CMS trailer
+            bytes
+        };
+
         let valid_path = dir.join("dev.mobileprovision");
-        std::fs::write(&valid_path, b"mock-mobileprovision-bytes").expect("write profile");
-        let ok_status =
-            inspect_ios_provisioning_profile(Some(&valid_path)).expect("valid profile status");
+        let cms_bytes = make_cms_profile("2026-04-10T12:00:00Z", "2026-04-17T12:00:00Z");
+        std::fs::write(&valid_path, &cms_bytes).expect("write profile");
+        // 2026-04-11T12:00:00Z -> 6 days remaining (healthy, no warning).
+        let fresh_ts = 1_775_908_800i64;
+        let ok_status = inspect_ios_provisioning_profile_at(Some(&valid_path), Some(fresh_ts))
+            .expect("valid profile status");
         assert!(ok_status.exists);
         assert!(ok_status.readable);
-        assert_eq!(ok_status.size_bytes, Some(26));
+        assert_eq!(ok_status.size_bytes, Some(cms_bytes.len() as u64));
+        assert_eq!(ok_status.team_identifier.as_deref(), Some("ABC1234DEF"));
+        assert_eq!(ok_status.app_id_name.as_deref(), Some("PapzIosRunner"));
+        assert_eq!(ok_status.days_remaining, Some(6));
+        assert_eq!(ok_status.is_expiring_soon, Some(false));
+        assert_eq!(ok_status.is_expired, Some(false));
         assert!(ok_status.warning.is_none());
+
+        // 2026-04-15T12:00:00Z -> 2 days remaining (<=2 days triggers actionable warning).
+        let soon_ts = 1_776_254_400i64;
+        let soon_status = inspect_ios_provisioning_profile_at(Some(&valid_path), Some(soon_ts))
+            .expect("expiring-soon status");
+        assert_eq!(soon_status.days_remaining, Some(2));
+        assert_eq!(soon_status.is_expiring_soon, Some(true));
+        assert_eq!(soon_status.is_expired, Some(false));
+        assert!(soon_status
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("expires in 2 day(s)"));
+
+        // 2026-04-18T12:00:00Z -> 1 day overdue (expired warning).
+        let expired_ts = 1_776_513_600i64;
+        let expired_status =
+            inspect_ios_provisioning_profile_at(Some(&valid_path), Some(expired_ts))
+                .expect("expired status");
+        assert_eq!(expired_status.days_remaining, Some(-1));
+        assert_eq!(expired_status.is_expiring_soon, Some(false));
+        assert_eq!(expired_status.is_expired, Some(true));
+        assert!(expired_status
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("EXPIRED"));
+
+        let corrupt_path = dir.join("corrupt.mobileprovision");
+        std::fs::write(&corrupt_path, b"not-a-valid-cms-plist").expect("write corrupt");
+        let corrupt_status =
+            inspect_ios_provisioning_profile(Some(&corrupt_path)).expect("corrupt status");
+        assert!(corrupt_status.exists);
+        assert!(corrupt_status.readable);
+        assert!(corrupt_status.days_remaining.is_none());
+        assert!(corrupt_status
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("could not be parsed"));
 
         let empty_path = dir.join("empty.mobileprovision");
         std::fs::write(&empty_path, b"").expect("write empty profile");

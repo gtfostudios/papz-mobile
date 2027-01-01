@@ -64,7 +64,10 @@ pub use voice::{
     VoiceTranscript,
 };
 pub use watch::{
-    encode_lmi1_webp_frame, run_watch_server, run_watch_server_with_config, start_watch_server,
-    ClearingHouseStatusProvider, WatchError, WatchHandle, WatchOptions, WatchServerConfig,
-    WatchVideoMode,
+    encode_lmi1_webp_frame, map_normalized_to_logical, run_watch_server,
+    run_watch_server_with_config, serve_watch_backend, serve_watch_driver, start_watch_backend,
+    start_watch_driver, start_watch_server, AndroidWatchBackend, ClearingHouseStatusProvider,
+    DeviceDriverWatchBackend, DisplayChangeCallback, DisplayFrameProvider, TakeoverState,
+    WatchBackend, WatchCaptureOutcome, WatchDisplayFrame, WatchError, WatchHandle, WatchOptions,
+    WatchServerConfig, WatchVideoMode,
 };

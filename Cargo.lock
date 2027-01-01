@@ -1599,6 +1599,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
+ "image",
  "papz-mobile-adb",
  "papz-mobile-core",
  "papz-mobile-ui",

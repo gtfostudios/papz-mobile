@@ -43,8 +43,9 @@ use papz_mobile_ios::{
     PapzIosRunnerClient, PrivacyAction, SimAppearance, DEFAULT_RUNNER_PORT,
 };
 use papz_mobile_media::{
-    inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchHandle,
-    WatchOptions, WatchServerConfig, WatchVideoMode,
+    inspect_lmirec, run_watch_server_with_config, serve_watch_backend, start_watch_server,
+    DeviceDriverWatchBackend, Pmv1Packet, WatchHandle, WatchOptions, WatchServerConfig,
+    WatchVideoMode,
 };
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status,
@@ -60,9 +61,10 @@ use session::{
     inspect_managed_ios_runners, ios_runner_log_path, ios_runner_state_path,
     parse_ios_runner_client, parse_virtual_display_spec, read_ios_runner_state,
     read_live_ios_runner_state, remove_ios_runner_state, run_fleet_suites, save_output_bytes,
-    stop_managed_ios_runners, terminate_managed_pid, AudioCaptureRequest, AudioRouteKind,
-    DeviceSimulateAction, FleetRunMode, FleetRunOptions, IosDoctorReport, IosRunnerState,
-    IosRunnerStateGuard, MobileSession, VoiceSpeakRequest, PAPZ_MOBILE_IOS_AUTO_START_ENV,
+    stop_managed_ios_runners, terminate_managed_pid, ActiveDriver, AudioCaptureRequest,
+    AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions, IosDoctorReport,
+    IosRunnerState, IosRunnerStateGuard, MobileSession, VoiceSpeakRequest,
+    PAPZ_MOBILE_IOS_AUTO_START_ENV,
 };
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -4248,7 +4250,7 @@ async fn run_cli_command(
                 "webp" => (WatchVideoMode::WebPOnly, false),
                 other => bail!("invalid --stream '{other}' (expected auto, h264, or webp)"),
             };
-            let dev = sess.active_device(None).await?;
+            let driver = sess.active_driver(None).await?;
             let opts = WatchOptions {
                 bind_addr: bind,
                 fps,
@@ -4265,105 +4267,133 @@ async fn run_cli_command(
                 ch_opts.broker_pin.clone(),
                 ch_opts.no_broker,
             );
-            let config = WatchServerConfig {
-                options: opts,
-                prefer_h264,
-                video_mode,
-                ..WatchServerConfig::default()
-            }
-            .with_initial_display(sess.active_display_id())
-            .with_clearinghouse_status(ch_provider);
+            match driver {
+                ActiveDriver::Ios(ios) => {
+                    if video_mode == WatchVideoMode::H264Preferred {
+                        bail!(
+                            "H.264 hardware streaming (`--stream h264`) is Android-only; use `--stream auto` or `--stream webp` for iOS live watch"
+                        );
+                    }
+                    let (logical_w, logical_h, device_info) =
+                        sess.resolve_ios_watch_metadata(&ios).await;
+                    let mut backend = DeviceDriverWatchBackend::new(Arc::new(ios))
+                        .with_platform(Platform::Ios)
+                        .with_logical_size(logical_w, logical_h);
+                    if let Some(info) = device_info {
+                        backend = backend.with_device_info(info);
+                    }
+                    let config = WatchServerConfig {
+                        options: opts,
+                        prefer_h264: false,
+                        video_mode: WatchVideoMode::WebPOnly,
+                        ..WatchServerConfig::default()
+                    }
+                    .with_clearinghouse_status(ch_provider);
+                    serve_watch_backend(Arc::new(backend), config).await?;
+                }
+                ActiveDriver::Android(dev) => {
+                    let config = WatchServerConfig {
+                        options: opts,
+                        prefer_h264,
+                        video_mode,
+                        ..WatchServerConfig::default()
+                    }
+                    .with_initial_display(sess.active_display_id())
+                    .with_clearinghouse_status(ch_provider);
 
-            if video_mode == WatchVideoMode::WebPOnly {
-                run_watch_server_with_config(dev, config).await?;
-            } else {
-                let (handle, mut server_task) = start_watch_server(dev.clone(), config).await?;
-                let h264_fps = if fps >= 10.0 {
-                    (fps.round() as u32).clamp(10, 60)
-                } else {
-                    30
-                };
-                let h264_max_width = max_dimension.clamp(240, 1920);
-                let mut display_rx = handle.subscribe_display();
-                let initial_display = *display_rx.borrow_and_update();
+                    if video_mode == WatchVideoMode::WebPOnly {
+                        run_watch_server_with_config(dev, config).await?;
+                    } else {
+                        let (handle, mut server_task) =
+                            start_watch_server(dev.clone(), config).await?;
+                        let h264_fps = if fps >= 10.0 {
+                            (fps.round() as u32).clamp(10, 60)
+                        } else {
+                            30
+                        };
+                        let h264_max_width = max_dimension.clamp(240, 1920);
+                        let mut display_rx = handle.subscribe_display();
+                        let initial_display = *display_rx.borrow_and_update();
 
-                let (mut video_started, mut pump_stop_tx, mut pump_task) =
-                    match start_watch_h264_pump(
-                        &dev,
-                        &handle,
-                        initial_display,
-                        h264_max_width,
-                        h264_fps,
-                    )
-                    .await
-                    {
-                        Ok((tx, task)) => (true, Some(tx), Some(task)),
-                        Err(e) => {
-                            if video_mode == WatchVideoMode::H264Preferred {
-                                handle.shutdown();
-                                let _ = server_task.await;
-                                bail!("{e}");
-                            }
-                            eprintln!(
-                                "[papz-mobile] H.264 video stream unavailable ({e}); falling back to WebP watch mode"
-                            );
-                            (false, None, None)
-                        }
-                    };
-
-                // Wait for watch server exit, SIGINT/SIGTERM, or live display tab switches so
-                // `papz-video-mirror` always restarts onto the chosen display and tears down cleanly.
-                let server_res = loop {
-                    tokio::select! {
-                        biased;
-                        res = &mut server_task => break res,
-                        _ = wait_shutdown_signal() => {
-                            handle.shutdown();
-                            break server_task.await;
-                        }
-                        changed = display_rx.changed() => {
-                            if changed.is_err() {
-                                break server_task.await;
-                            }
-                            let next_display = *display_rx.borrow_and_update();
-                            stop_watch_h264_pump(
-                                &dev,
-                                video_started,
-                                pump_stop_tx.take(),
-                                pump_task.take(),
-                            )
-                            .await;
-                            video_started = false;
-                            handle.reset_video_stream_state().await;
+                        let (mut video_started, mut pump_stop_tx, mut pump_task) =
                             match start_watch_h264_pump(
                                 &dev,
                                 &handle,
-                                next_display,
+                                initial_display,
                                 h264_max_width,
                                 h264_fps,
                             )
                             .await
                             {
-                                Ok((tx, task)) => {
-                                    video_started = true;
-                                    pump_stop_tx = Some(tx);
-                                    pump_task = Some(task);
-                                }
+                                Ok((tx, task)) => (true, Some(tx), Some(task)),
                                 Err(e) => {
+                                    if video_mode == WatchVideoMode::H264Preferred {
+                                        handle.shutdown();
+                                        let _ = server_task.await;
+                                        bail!("{e}");
+                                    }
                                     eprintln!(
-                                        "[papz-mobile] H.264 stream restart for display {:?} failed ({e}); WebP fallback active",
-                                        next_display
+                                        "[papz-mobile] H.264 video stream unavailable ({e}); falling back to WebP watch mode"
                                     );
+                                    (false, None, None)
+                                }
+                            };
+
+                        // Wait for watch server exit, SIGINT/SIGTERM, or live display tab switches so
+                        // `papz-video-mirror` always restarts onto the chosen display and tears down cleanly.
+                        let server_res = loop {
+                            tokio::select! {
+                                biased;
+                                res = &mut server_task => break res,
+                                _ = wait_shutdown_signal() => {
+                                    handle.shutdown();
+                                    break server_task.await;
+                                }
+                                changed = display_rx.changed() => {
+                                    if changed.is_err() {
+                                        break server_task.await;
+                                    }
+                                    let next_display = *display_rx.borrow_and_update();
+                                    stop_watch_h264_pump(
+                                        &dev,
+                                        video_started,
+                                        pump_stop_tx.take(),
+                                        pump_task.take(),
+                                    )
+                                    .await;
+                                    video_started = false;
+                                    handle.reset_video_stream_state().await;
+                                    match start_watch_h264_pump(
+                                        &dev,
+                                        &handle,
+                                        next_display,
+                                        h264_max_width,
+                                        h264_fps,
+                                    )
+                                    .await
+                                    {
+                                        Ok((tx, task)) => {
+                                            video_started = true;
+                                            pump_stop_tx = Some(tx);
+                                            pump_task = Some(task);
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[papz-mobile] H.264 stream restart for display {:?} failed ({e}); WebP fallback active",
+                                                next_display
+                                            );
+                                        }
+                                    }
                                 }
                             }
+                        };
+                        stop_watch_h264_pump(&dev, video_started, pump_stop_tx, pump_task).await;
+                        match server_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => return Err(e.into()),
+                            Err(e) => bail!("watch server task panicked: {e}"),
                         }
                     }
-                };
-                stop_watch_h264_pump(&dev, video_started, pump_stop_tx, pump_task).await;
-                match server_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(e.into()),
-                    Err(e) => bail!("watch server task panicked: {e}"),
                 }
             }
         }
@@ -8864,16 +8894,27 @@ fn format_doctor_ai(
         }
     }
     if let Some(prof) = ios.provisioning_profile.as_ref() {
+        let expiry_state = match (prof.is_expired, prof.is_expiring_soon) {
+            (Some(true), _) => "expired",
+            (_, Some(true)) => "expiring_soon",
+            (Some(false), Some(false)) => "ok",
+            _ => "unknown",
+        };
         let _ = writeln!(
             out,
-            "> ios_provisioning={} source={} exists={} readable={} bytes={}",
+            "> ios_provisioning={} source={} exists={} readable={} bytes={} team={} days_left={} status={}",
             sanitize_field(&prof.path.display().to_string()),
             sanitize_field(&prof.source),
             prof.exists,
             prof.readable,
             prof.size_bytes
                 .map(|b| b.to_string())
-                .unwrap_or_else(|| "-".to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            sanitize_field(prof.team_identifier.as_deref().unwrap_or("-")),
+            prof.days_remaining
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            expiry_state
         );
         if let Some(warn) = prof.warning.as_deref() {
             let _ = writeln!(out, "> warning={:?}", warn);
@@ -9043,16 +9084,36 @@ fn format_doctor_human(
         }
     }
     if let Some(prof) = ios.provisioning_profile.as_ref() {
+        let mut extras = Vec::new();
+        if let Some(team) = prof.team_identifier.as_deref() {
+            extras.push(format!("team={team}"));
+        }
+        if let Some(days) = prof.days_remaining {
+            let tag = if prof.is_expired == Some(true) {
+                "EXPIRED"
+            } else if prof.is_expiring_soon == Some(true) {
+                "expiring soon"
+            } else {
+                "ok"
+            };
+            extras.push(format!("days_remaining={days} ({tag})"));
+        }
+        let extra_suffix = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", extras.join(", "))
+        };
         let _ = writeln!(
             out,
-            "    provisioning:    {} (source={}, exists={}, readable={}, bytes={})",
+            "    provisioning:    {} (source={}, exists={}, readable={}, bytes={}{})",
             prof.path.display(),
             prof.source,
             prof.exists,
             prof.readable,
             prof.size_bytes
                 .map(|b| b.to_string())
-                .unwrap_or_else(|| "-".to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            extra_suffix
         );
         if let Some(warn) = prof.warning.as_deref() {
             let _ = writeln!(out, "                     WARNING: {warn}");

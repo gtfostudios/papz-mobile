@@ -1,10 +1,11 @@
 //! Live browser watch & human takeover server (`papz-mobile watch`) with `LMI1` framing,
-//! 30-60 FPS WebCodecs H.264 (`PMV1`) streaming, automatic WebP fallback, and live GOP replay.
+//! cross-platform [`DeviceDriver`] support (Android + iOS), 30-60 FPS WebCodecs H.264 (`PMV1`)
+//! streaming on Android, automatic EXIF-oriented WebP polling, and live GOP replay.
 //!
 //! Serves a zero-CDN Dark Zinc mobile viewport over HTTP/1.1 + WebSocket on loopback/LAN,
 //! gated by constant-time token auth, with `dHash` idle deduplication, interactive
-//! click/swipe takeover, hardware Back, Home, and Recents controls, `/api/takeover` banner,
-//! and optional `.lmirec` / `.mp4` replay capture.
+//! click/swipe/text takeover in logical device coordinates, hardware navigation & volume/power
+//! controls, `/api/takeover` banner, and optional `.lmirec` / `.mp4` replay capture.
 
 use crate::mp4_mux::mux_h264_mp4_to_file;
 use crate::recorder::{Frame, MobileRecorder, SessionEncoder, TileCodec};
@@ -16,8 +17,14 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use papz_mobile_adb::{AndroidDevice, SmartFrame};
 use papz_mobile_core::clearinghouse::{ActiveLease, BrokerStatusSnapshot, SlotMode};
-use papz_mobile_core::{atomic_write_file, ct_eq_str, now_unix_secs, random_token_b64url, MobileKey};
-use papz_mobile_ui::{dhash_distance, encode_for_agent, html_escape, wrap_preencoded_webp};
+use papz_mobile_core::{
+    atomic_write_file, ct_eq_str, now_unix_secs, random_token_b64url, DeviceDriver, DeviceInfo,
+    MobileKey, Platform,
+};
+use papz_mobile_ui::{
+    compute_dhash, dhash_distance, encode_for_agent, html_escape, wrap_preencoded_webp,
+    EncodedImage,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -250,6 +257,7 @@ pub struct WatchServerConfig {
     pub initial_display_id: Option<u32>,
     pub frame_provider: Option<DisplayFrameProvider>,
     pub on_display_change: Option<DisplayChangeCallback>,
+    pub takeover_state_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for WatchServerConfig {
@@ -273,6 +281,7 @@ impl fmt::Debug for WatchServerConfig {
                 "on_display_change",
                 &self.on_display_change.as_ref().map(|_| "<callback>"),
             )
+            .field("takeover_state_path", &self.takeover_state_path)
             .finish()
     }
 }
@@ -305,6 +314,14 @@ impl WatchServerConfig {
         self.on_display_change = Some(callback);
         self
     }
+
+    /// Overrides the cross-process human takeover JSON state file path (defaults to
+    /// [`default_takeover_state_path`]).
+    #[must_use]
+    pub fn with_takeover_state_path(mut self, path: PathBuf) -> Self {
+        self.takeover_state_path = Some(path);
+        self
+    }
 }
 
 impl Default for WatchServerConfig {
@@ -319,6 +336,7 @@ impl Default for WatchServerConfig {
             initial_display_id: None,
             frame_provider: None,
             on_display_change: None,
+            takeover_state_path: None,
         }
     }
 }
@@ -335,7 +353,608 @@ impl From<WatchOptions> for WatchServerConfig {
             initial_display_id: None,
             frame_provider: None,
             on_display_change: None,
+            takeover_state_path: None,
         }
+    }
+}
+
+/// Maps normalized browser viewport coordinates (`0.0..=1.0`) into a target device's logical
+/// coordinate space (`logical_width` × `logical_height`), clamping non-finite or out-of-range
+/// values to `[0.0, 1.0]`.
+///
+/// Critical for high-DPI iOS devices (e.g. `2.0x` Retina iPad `768×1024` logical / `1536×2048` px,
+/// `3.0x` iPhone `393×852` logical / `1179×2556` px) where screenshots arrive in physical pixels
+/// while touch injection expects logical points.
+#[must_use]
+pub fn map_normalized_to_logical(
+    nx: f64,
+    ny: f64,
+    logical_width: u32,
+    logical_height: u32,
+) -> (i32, i32) {
+    let cx = if nx.is_finite() {
+        nx.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cy = if ny.is_finite() {
+        ny.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let w = logical_width.max(1) as f64;
+    let h = logical_height.max(1) as f64;
+    ((cx * w).round() as i32, (cy * h).round() as i32)
+}
+
+/// Aligns cached logical dimensions `(logical_w, logical_h)` to match the orientation
+/// (portrait vs landscape) of a newly captured upright frame `(frame_w, frame_h)`.
+#[must_use]
+const fn orient_logical_dimensions(
+    logical_w: u32,
+    logical_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+) -> (u32, u32) {
+    let logical_landscape = logical_w > logical_h;
+    let logical_portrait = logical_h > logical_w;
+    let frame_landscape = frame_w > frame_h;
+    let frame_portrait = frame_h > frame_w;
+    if (logical_portrait && frame_landscape) || (logical_landscape && frame_portrait) {
+        (logical_h, logical_w)
+    } else {
+        (logical_w, logical_h)
+    }
+}
+
+#[must_use]
+const fn pack_dims(w: u32, h: u32) -> u64 {
+    let cw = if w == 0 { 1 } else { w };
+    let ch = if h == 0 { 1 } else { h };
+    ((cw as u64) << 32) | (ch as u64)
+}
+
+#[must_use]
+const fn unpack_dims(packed: u64) -> (u32, u32) {
+    let w = (packed >> 32) as u32;
+    let h = (packed & 0xffff_ffff) as u32;
+    (if w == 0 { 1 } else { w }, if h == 0 { 1 } else { h })
+}
+
+/// Parses browser key strings (snake_case, kebab-case, or PascalCase like `"VolumeUp"`).
+#[must_use]
+fn parse_viewer_key(input: &str) -> Option<MobileKey> {
+    if let Some(k) = MobileKey::parse(input) {
+        return Some(k);
+    }
+    match input.trim().to_ascii_lowercase().as_str() {
+        "volumeup" | "volup" => Some(MobileKey::VolumeUp),
+        "volumedown" | "voldown" => Some(MobileKey::VolumeDown),
+        "appswitch" | "switcher" => Some(MobileKey::Recents),
+        _ => None,
+    }
+}
+
+/// Result of a single polling capture tick from a [`WatchBackend`].
+#[derive(Debug, Clone)]
+pub enum WatchCaptureOutcome {
+    /// Captured a fresh encoded WebP frame paired with the logical coordinate dimensions
+    /// used to map browser pointer interactions.
+    Frame {
+        encoded: EncodedImage,
+        logical_width: u32,
+        logical_height: u32,
+    },
+    /// Screen content has not changed since the previous broadcast (e.g. `dHash` or sequence match).
+    Unchanged,
+    /// Capture temporarily failed; the watch loop will retry on the next tick.
+    Unavailable,
+}
+
+/// Object-safe backend abstraction powering the live watch & human takeover server across
+/// Android (`AndroidWatchBackend`) and cross-platform [`DeviceDriver`] targets (`IosDevice`,
+/// `AndroidDevice`, or mock drivers via [`DeviceDriverWatchBackend`]).
+pub trait WatchBackend: Send + Sync {
+    /// Stable serial or UDID identifying the watched device.
+    fn serial(&self) -> &str;
+
+    /// Target mobile operating system (`Platform::Android` or `Platform::Ios`).
+    fn platform(&self) -> Platform;
+
+    /// Optional device metadata (model, display name, transport) for headers and logs.
+    fn device_info(&self) -> Option<&DeviceInfo> {
+        None
+    }
+
+    /// Whether this backend supports Android-style virtual displays (`POST /api/display`).
+    fn supports_virtual_displays(&self) -> bool {
+        false
+    }
+
+    /// Whether this backend can emit hardware H.264 `PMV1` video streams.
+    fn supports_h264(&self) -> bool {
+        false
+    }
+
+    /// Resolves the initial logical coordinate space `(width, height)` for touch/swipe mapping.
+    fn initial_logical_size(&self) -> Pin<Box<dyn Future<Output = (u32, u32)> + Send + '_>>;
+
+    /// Captures and encodes a WebP frame for `display_id`, optionally skipping unchanged frames
+    /// against `last_dhash` / `last_vd_seq` so idle screens consume near-zero CPU and bandwidth.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_webp_frame<'a>(
+        &'a self,
+        display_id: Option<u32>,
+        max_dimension: u32,
+        quality: u8,
+        logical_fallback: (u32, u32),
+        last_dhash: &'a str,
+        last_vd_seq: &'a mut u64,
+        cached_vd_dims: &'a mut Option<(u32, u32)>,
+    ) -> Pin<Box<dyn Future<Output = WatchCaptureOutcome> + Send + 'a>>;
+
+    /// Checks whether `display_id` is an active virtual display on this device.
+    fn has_virtual_display(
+        &self,
+        _display_id: u32,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { false })
+    }
+
+    /// Injects a tap at logical device coordinates `(x, y)`.
+    fn tap(
+        &self,
+        x: i32,
+        y: i32,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    /// Injects a linear swipe between logical device coordinates `(x1, y1)` and `(x2, y2)`.
+    fn swipe(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    /// Enters UTF-8 text into the currently focused editable field.
+    fn input_text<'a>(
+        &'a self,
+        text: &'a str,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    /// Dispatches a normalized hardware or navigation key event.
+    fn press_key(
+        &self,
+        key: MobileKey,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// High-speed Android watch backend preserving on-device scaled WebP helper capture,
+/// smart virtual-display frame sequencing, and H.264 `PMV1` streaming compatibility.
+#[derive(Clone)]
+pub struct AndroidWatchBackend {
+    device: AndroidDevice,
+}
+
+impl AndroidWatchBackend {
+    /// Wraps an [`AndroidDevice`] as a [`WatchBackend`].
+    #[must_use]
+    pub const fn new(device: AndroidDevice) -> Self {
+        Self { device }
+    }
+
+    /// Returns the underlying [`AndroidDevice`].
+    #[must_use]
+    pub const fn device(&self) -> &AndroidDevice {
+        &self.device
+    }
+}
+
+impl WatchBackend for AndroidWatchBackend {
+    fn serial(&self) -> &str {
+        self.device.serial()
+    }
+
+    fn platform(&self) -> Platform {
+        Platform::Android
+    }
+
+    fn supports_virtual_displays(&self) -> bool {
+        true
+    }
+
+    fn supports_h264(&self) -> bool {
+        true
+    }
+
+    fn initial_logical_size(&self) -> Pin<Box<dyn Future<Output = (u32, u32)> + Send + '_>> {
+        Box::pin(async move { self.device.screen_size().await.unwrap_or((1080, 2400)) })
+    }
+
+    fn capture_webp_frame<'a>(
+        &'a self,
+        display_id: Option<u32>,
+        max_dimension: u32,
+        quality: u8,
+        logical_fallback: (u32, u32),
+        _last_dhash: &'a str,
+        last_vd_seq: &'a mut u64,
+        cached_vd_dims: &'a mut Option<(u32, u32)>,
+    ) -> Pin<Box<dyn Future<Output = WatchCaptureOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            let (device_w, device_h) = logical_fallback;
+            if let Some(vd_id) = display_id {
+                // VirtualDisplay path: resolve VD dimensions once per switch & capture via smart WebP.
+                let (vd_w, vd_h) = match *cached_vd_dims {
+                    Some(dims) => dims,
+                    None => {
+                        let resolved = self
+                            .device
+                            .list_virtual_displays()
+                            .await
+                            .ok()
+                            .and_then(|list| {
+                                list.into_iter()
+                                    .find(|d| d.display_id == vd_id)
+                                    .map(|d| (d.width.max(1), d.height.max(1)))
+                            });
+                        if let Some(dims) = resolved {
+                            *cached_vd_dims = Some(dims);
+                            dims
+                        } else {
+                            (device_w, device_h)
+                        }
+                    }
+                };
+
+                let encoded = match self
+                    .device
+                    .screencap_webp_if_newer(Some(vd_id), quality, max_dimension, *last_vd_seq)
+                    .await
+                {
+                    Ok(SmartFrame { unchanged: true, .. }) => {
+                        return WatchCaptureOutcome::Unchanged;
+                    }
+                    Ok(SmartFrame {
+                        seq,
+                        unchanged: false,
+                        webp: Some(webp_bytes),
+                    }) => {
+                        *last_vd_seq = seq;
+                        let (w, h) = parse_webp_dimensions(&webp_bytes).unwrap_or((vd_w, vd_h));
+                        wrap_preencoded_webp(w, h, webp_bytes)
+                    }
+                    _ => {
+                        let Ok(raw_png) = self
+                            .device
+                            .helper_screencap_png_for_display(Some(vd_id))
+                            .await
+                        else {
+                            return WatchCaptureOutcome::Unavailable;
+                        };
+                        let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dimension)
+                        else {
+                            return WatchCaptureOutcome::Unavailable;
+                        };
+                        enc
+                    }
+                };
+                WatchCaptureOutcome::Frame {
+                    encoded,
+                    logical_width: vd_w,
+                    logical_height: vd_h,
+                }
+            } else {
+                // Fast path (Display 0): on-device scaled WebP (~25 KB over Wi-Fi vs ~2 MB raw PNG).
+                let encoded = if let Ok((w, h, webp)) = self
+                    .device
+                    .helper_screencap_webp(max_dimension, quality)
+                    .await
+                {
+                    wrap_preencoded_webp(w, h, webp)
+                } else {
+                    let Ok(raw_png) = self.device.screencap_png().await else {
+                        return WatchCaptureOutcome::Unavailable;
+                    };
+                    let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dimension) else {
+                        return WatchCaptureOutcome::Unavailable;
+                    };
+                    enc
+                };
+                WatchCaptureOutcome::Frame {
+                    encoded,
+                    logical_width: device_w,
+                    logical_height: device_h,
+                }
+            }
+        })
+    }
+
+    fn has_virtual_display(
+        &self,
+        display_id: u32,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            self.device
+                .list_virtual_displays()
+                .await
+                .map(|vds| vds.iter().any(|d| d.display_id == display_id))
+                .unwrap_or(false)
+        })
+    }
+
+    fn tap(
+        &self,
+        x: i32,
+        y: i32,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            match display_id {
+                Some(id) => {
+                    let _ = self.device.tap_on_display(x, y, id).await;
+                }
+                None => {
+                    let _ = self.device.tap(x, y).await;
+                }
+            }
+        })
+    }
+
+    fn swipe(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            match display_id {
+                Some(id) => {
+                    let _ = self
+                        .device
+                        .swipe_on_display(x1, y1, x2, y2, duration_ms, id)
+                        .await;
+                }
+                None => {
+                    let _ = self.device.swipe(x1, y1, x2, y2, duration_ms).await;
+                }
+            }
+        })
+    }
+
+    fn input_text<'a>(
+        &'a self,
+        text: &'a str,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = DeviceDriver::input_text(&self.device, text, display_id).await;
+        })
+    }
+
+    fn press_key(
+        &self,
+        key: MobileKey,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            match display_id {
+                Some(id) => {
+                    let _ = self.device.key_on_display(key, id).await;
+                }
+                None => {
+                    let _ = self.device.key_event(key).await;
+                }
+            }
+        })
+    }
+}
+
+/// Cross-platform [`WatchBackend`] wrapping any [`DeviceDriver`] (`IosDevice`, `AndroidDevice`,
+/// or mock test drivers).
+///
+/// Captures PNG frames via [`DeviceDriver::capture_screenshot_png`], deduplicates idle frames
+/// via `dHash` before WebP encoding, encodes changed frames with [`encode_for_agent`] (honoring
+/// PNG EXIF orientation automatically), and maps interactive browser clicks/swipes into the
+/// driver's logical coordinate space.
+pub struct DeviceDriverWatchBackend<D: DeviceDriver + 'static> {
+    driver: Arc<D>,
+    device_info: Option<DeviceInfo>,
+    platform_override: Option<Platform>,
+    logical_size: Option<(u32, u32)>,
+}
+
+impl<D: DeviceDriver + 'static> DeviceDriverWatchBackend<D> {
+    /// Creates a new cross-platform watch backend backed by `driver`.
+    #[must_use]
+    pub fn new(driver: Arc<D>) -> Self {
+        Self {
+            driver,
+            device_info: None,
+            platform_override: None,
+            logical_size: None,
+        }
+    }
+
+    /// Attaches discovered [`DeviceInfo`] metadata (serial, platform, model, transport).
+    #[must_use]
+    pub fn with_device_info(mut self, info: DeviceInfo) -> Self {
+        self.device_info = Some(info);
+        self
+    }
+
+    /// Overrides the reported [`Platform`] metadata shown in the viewer toolbar and frames.
+    #[must_use]
+    pub const fn with_platform(mut self, platform: Platform) -> Self {
+        self.platform_override = Some(platform);
+        self
+    }
+
+    /// Sets explicit logical viewport dimensions `(width, height)` for coordinate mapping
+    /// (e.g. `(768, 1024)` for a `2.0x` Retina iPad or `(393, 852)` for a `3.0x` iPhone).
+    #[must_use]
+    pub const fn with_logical_size(mut self, width: u32, height: u32) -> Self {
+        let w = if width == 0 { 1 } else { width };
+        let h = if height == 0 { 1 } else { height };
+        self.logical_size = Some((w, h));
+        self
+    }
+
+    /// Returns the wrapped [`DeviceDriver`].
+    #[must_use]
+    pub fn driver(&self) -> &Arc<D> {
+        &self.driver
+    }
+}
+
+impl<D: DeviceDriver + 'static> WatchBackend for DeviceDriverWatchBackend<D> {
+    fn serial(&self) -> &str {
+        self.device_info
+            .as_ref()
+            .filter(|info| !info.serial.trim().is_empty())
+            .map_or_else(|| self.driver.serial(), |info| info.serial.as_str())
+    }
+
+    fn platform(&self) -> Platform {
+        self.platform_override
+            .or_else(|| self.device_info.as_ref().map(|info| info.platform))
+            .unwrap_or_else(|| self.driver.platform())
+    }
+
+    fn device_info(&self) -> Option<&DeviceInfo> {
+        self.device_info.as_ref()
+    }
+
+    fn supports_virtual_displays(&self) -> bool {
+        self.driver.capabilities().virtual_displays
+    }
+
+    fn supports_h264(&self) -> bool {
+        self.driver.capabilities().video_stream
+    }
+
+    fn initial_logical_size(&self) -> Pin<Box<dyn Future<Output = (u32, u32)> + Send + '_>> {
+        Box::pin(async move {
+            if let Some((w, h)) = self.logical_size {
+                return (w.max(1), h.max(1));
+            }
+            if let Ok(details) = self.driver.device_details().await {
+                if let (Some(w), Some(h)) = (details.screen_width, details.screen_height) {
+                    if w > 0 && h > 0 {
+                        return (w, h);
+                    }
+                }
+            }
+            match self.platform() {
+                Platform::Ios => (393, 852),
+                Platform::Android => (1080, 2400),
+            }
+        })
+    }
+
+    fn capture_webp_frame<'a>(
+        &'a self,
+        display_id: Option<u32>,
+        max_dimension: u32,
+        quality: u8,
+        logical_fallback: (u32, u32),
+        last_dhash: &'a str,
+        _last_vd_seq: &'a mut u64,
+        _cached_vd_dims: &'a mut Option<(u32, u32)>,
+    ) -> Pin<Box<dyn Future<Output = WatchCaptureOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            // 1. Capture raw PNG from the cross-platform DeviceDriver.
+            let Ok(raw_png) = self.driver.capture_screenshot_png(display_id).await else {
+                return WatchCaptureOutcome::Unavailable;
+            };
+
+            // 2. Offload CPU-heavy dHash idle check + EXIF-aware WebP encoding to blocking pool
+            //    so WebSocket/HTTP takeover stays responsive even on 2x/3x Retina PNGs.
+            let prev_dhash = last_dhash.to_string();
+            let encode_res = tokio::task::spawn_blocking(move || {
+                if !prev_dhash.is_empty() {
+                    if let Ok(new_dhash) = compute_dhash(&raw_png) {
+                        if dhash_distance(&prev_dhash, &new_dhash) == 0 {
+                            return WatchCaptureOutcome::Unchanged;
+                        }
+                    }
+                }
+                let Ok(encoded) = encode_for_agent(&raw_png, "webp", quality, max_dimension) else {
+                    return WatchCaptureOutcome::Unavailable;
+                };
+                let (logical_width, logical_height) = orient_logical_dimensions(
+                    logical_fallback.0,
+                    logical_fallback.1,
+                    encoded.width,
+                    encoded.height,
+                );
+                WatchCaptureOutcome::Frame {
+                    encoded,
+                    logical_width,
+                    logical_height,
+                }
+            })
+            .await;
+
+            encode_res.unwrap_or(WatchCaptureOutcome::Unavailable)
+        })
+    }
+
+    fn tap(
+        &self,
+        x: i32,
+        y: i32,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = self.driver.tap(x, y, display_id).await;
+        })
+    }
+
+    fn swipe(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = self
+                .driver
+                .swipe(x1, y1, x2, y2, duration_ms, display_id)
+                .await;
+        })
+    }
+
+    fn input_text<'a>(
+        &'a self,
+        text: &'a str,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.driver.input_text(text, display_id).await;
+        })
+    }
+
+    fn press_key(
+        &self,
+        key: MobileKey,
+        display_id: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = self.driver.press_key(key, display_id).await;
+        })
     }
 }
 
@@ -437,6 +1056,18 @@ impl WatchHandle {
         self.state.reset_video_caches().await;
     }
 
+    /// Returns the target mobile platform (`Platform::Android` or `Platform::Ios`).
+    #[must_use]
+    pub fn platform(&self) -> Platform {
+        self.state.backend.platform()
+    }
+
+    /// Returns the current logical coordinate space `(width, height)` used for input mapping.
+    #[must_use]
+    pub fn logical_size(&self) -> (u32, u32) {
+        self.state.current_logical_size()
+    }
+
     /// Signals the watch server to shut down gracefully.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -472,6 +1103,7 @@ struct BroadcastFrame {
     device_width: u32,
     device_height: u32,
     display_id: Option<u32>,
+    platform: Platform,
     mime: &'static str,
     b64: String,
     paused: bool,
@@ -517,15 +1149,36 @@ struct SetDisplayApiResponse {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ViewerCommand {
     Tap {
-        x: i32,
-        y: i32,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        nx: Option<f64>,
+        #[serde(default)]
+        ny: Option<f64>,
     },
     Swipe {
-        x1: i32,
-        y1: i32,
-        x2: i32,
-        y2: i32,
+        #[serde(default)]
+        x1: Option<i32>,
+        #[serde(default)]
+        y1: Option<i32>,
+        #[serde(default)]
+        x2: Option<i32>,
+        #[serde(default)]
+        y2: Option<i32>,
+        #[serde(default)]
+        nx1: Option<f64>,
+        #[serde(default)]
+        ny1: Option<f64>,
+        #[serde(default)]
+        nx2: Option<f64>,
+        #[serde(default)]
+        ny2: Option<f64>,
         duration_ms: Option<u32>,
+    },
+    Text {
+        text: String,
     },
     Key {
         key: String,
@@ -553,7 +1206,8 @@ struct ClearingHouseApiResponse {
 
 struct WatchState {
     expected_token: String,
-    device: AndroidDevice,
+    backend: Arc<dyn WatchBackend>,
+    logical_dims: AtomicU64,
     webp_tx: broadcast::Sender<Arc<String>>,
     latest_webp: Mutex<Option<Arc<String>>>,
     video_tx: broadcast::Sender<Bytes>,
@@ -570,12 +1224,30 @@ struct WatchState {
     active_display_tx: watch::Sender<Option<u32>>,
     frame_provider: Option<DisplayFrameProvider>,
     on_display_change: Option<DisplayChangeCallback>,
+    takeover_state_path: Option<PathBuf>,
 }
 
 impl WatchState {
     #[must_use]
     fn current_display(&self) -> Option<u32> {
         *self.active_display_tx.borrow()
+    }
+
+    #[must_use]
+    fn current_logical_size(&self) -> (u32, u32) {
+        unpack_dims(self.logical_dims.load(Ordering::Relaxed))
+    }
+
+    fn set_logical_size(&self, w: u32, h: u32) {
+        self.logical_dims
+            .store(pack_dims(w, h), Ordering::Relaxed);
+    }
+
+    #[must_use]
+    fn resolved_takeover_path(&self) -> PathBuf {
+        self.takeover_state_path
+            .clone()
+            .unwrap_or_else(default_takeover_state_path)
     }
 
     async fn reset_video_caches(&self) {
@@ -660,8 +1332,12 @@ async fn collect_available_displays(state: &WatchState) -> Vec<DisplayTabEntry> 
         lease_id: None,
     }];
 
+    if !state.backend.supports_virtual_displays() {
+        return entries;
+    }
+
     let mut vd_map: BTreeMap<u32, DisplayTabEntry> = BTreeMap::new();
-    let watched_serial = state.device.serial();
+    let watched_serial = state.backend.serial();
 
     if let Some(provider) = &state.clearinghouse_status {
         if let Some(snap) = (provider)().await {
@@ -720,7 +1396,13 @@ async fn validate_display_target(
     let Some(id) = normalize_display_id(display_id) else {
         return Ok(());
     };
-    let watched_serial = state.device.serial();
+    let watched_serial = state.backend.serial();
+    if !state.backend.supports_virtual_displays() {
+        return Err(format!(
+            "virtual displays are not supported on {} device '{watched_serial}'",
+            state.backend.platform()
+        ));
+    }
 
     if let Some(provider) = &state.clearinghouse_status {
         if let Some(snap) = (provider)().await {
@@ -749,10 +1431,8 @@ async fn validate_display_target(
         return Ok(());
     }
 
-    if let Ok(vds) = state.device.list_virtual_displays().await {
-        if vds.iter().any(|d| d.display_id == id) {
-            return Ok(());
-        }
+    if state.backend.has_virtual_display(id).await {
+        return Ok(());
     }
 
     Err(format!(
@@ -884,10 +1564,10 @@ async fn read_http_body(
     Ok(body)
 }
 
-/// Starts the live watch HTTP + WebSocket server in the background and returns a [`WatchHandle`]
-/// plus the server task handle (runs until `WatchHandle::shutdown()` or `Ctrl+C`).
-pub async fn start_watch_server(
-    device: AndroidDevice,
+/// Starts the live watch HTTP + WebSocket server backed by any [`WatchBackend`] and returns
+/// a [`WatchHandle`] plus the server task handle (runs until [`WatchHandle::shutdown`] or `Ctrl+C`).
+pub async fn start_watch_backend(
+    backend: Arc<dyn WatchBackend>,
     config: WatchServerConfig,
 ) -> Result<(WatchHandle, tokio::task::JoinHandle<Result<(), WatchError>>), WatchError> {
     let opts = &config.options;
@@ -913,18 +1593,25 @@ pub async fn start_watch_server(
         None
     };
 
-    let (device_w, device_h) = device.screen_size().await.unwrap_or((1080, 2400));
+    let (device_w, device_h) = backend.initial_logical_size().await;
     let (webp_tx, _) = broadcast::channel::<Arc<String>>(8);
     let (video_tx, _) = broadcast::channel::<Bytes>(64);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let initial_display_id = normalize_display_id(config.initial_display_id);
+    let initial_display_id = if backend.supports_virtual_displays() {
+        normalize_display_id(config.initial_display_id)
+    } else {
+        None
+    };
     let (active_display_tx, _) = watch::channel(initial_display_id);
 
-    let h264_enabled = config.prefer_h264 && config.video_mode != WatchVideoMode::WebPOnly;
+    let h264_enabled = backend.supports_h264()
+        && config.prefer_h264
+        && config.video_mode != WatchVideoMode::WebPOnly;
 
     let state = Arc::new(WatchState {
         expected_token: token.clone(),
-        device: device.clone(),
+        backend: Arc::clone(&backend),
+        logical_dims: AtomicU64::new(pack_dims(device_w, device_h)),
         webp_tx,
         latest_webp: Mutex::new(None),
         video_tx,
@@ -944,19 +1631,23 @@ pub async fn start_watch_server(
         active_display_tx,
         frame_provider: config.frame_provider.clone(),
         on_display_change: config.on_display_change.clone(),
+        takeover_state_path: config.takeover_state_path.clone(),
     });
 
     eprintln!(
-        "papz-mobile live watch listening on http://{local_addr}/?token={token} (device={}, display={}, read_only={}, h264={})",
-        device.serial(),
+        "papz-mobile live watch listening on http://{local_addr}/?token={token} (platform={}, device={}, logical={}x{}, display={}, read_only={}, h264={})",
+        backend.platform(),
+        backend.serial(),
+        device_w,
+        device_h,
         initial_display_id.map_or_else(|| "0".to_string(), |id| id.to_string()),
         opts.read_only,
         h264_enabled
     );
 
-    // 1. Background WebP capture loop: active always in WebP-only mode, or as automatic fallback
-    //    when no live H.264 stream is flowing or when any browser client falls back from WebCodecs.
-    //    Dynamically follows `active_display_tx` so switching tabs streams the selected display.
+    // 1. Background WebP capture loop: active always in WebP-only / iOS polling mode, or as
+    //    automatic fallback when no live H.264 stream is flowing or when any browser client falls
+    //    back from WebCodecs. Dynamically follows `active_display_tx` on VD-capable backends.
     let cap_state = Arc::clone(&state);
     let interval_ms = (1000.0 / opts.fps.clamp(0.5, 15.0)) as u64;
     let max_dim = opts.max_dimension;
@@ -969,6 +1660,8 @@ pub async fn start_watch_server(
         let mut display_rx = cap_state.active_display_tx.subscribe();
         let mut current_display = *display_rx.borrow();
         let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+        // Delay missed ticks so slow captures never burst-spin and starve WebSocket/HTTP tasks.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -1002,76 +1695,27 @@ pub async fn start_watch_server(
                 };
                 let enc = wrap_preencoded_webp(frame.width, frame.height, frame.webp_bytes);
                 (enc, frame.device_width, frame.device_height)
-            } else if let Some(vd_id) = current_display {
-                // VirtualDisplay path: resolve VD dimensions once per switch & capture via smart WebP.
-                let (vd_w, vd_h) = match cached_vd_dims {
-                    Some(dims) => dims,
-                    None => {
-                        let resolved = cap_state
-                            .device
-                            .list_virtual_displays()
-                            .await
-                            .ok()
-                            .and_then(|list| {
-                                list.into_iter()
-                                    .find(|d| d.display_id == vd_id)
-                                    .map(|d| (d.width.max(1), d.height.max(1)))
-                            });
-                        if let Some(dims) = resolved {
-                            cached_vd_dims = Some(dims);
-                            dims
-                        } else {
-                            (device_w, device_h)
-                        }
-                    }
-                };
-
-                let enc = match cap_state
-                    .device
-                    .screencap_webp_if_newer(Some(vd_id), quality, max_dim, last_vd_seq)
+            } else {
+                match cap_state
+                    .backend
+                    .capture_webp_frame(
+                        current_display,
+                        max_dim,
+                        quality,
+                        (device_w, device_h),
+                        &last_dhash,
+                        &mut last_vd_seq,
+                        &mut cached_vd_dims,
+                    )
                     .await
                 {
-                    Ok(SmartFrame { unchanged: true, .. }) => continue,
-                    Ok(SmartFrame {
-                        seq,
-                        unchanged: false,
-                        webp: Some(webp_bytes),
-                    }) => {
-                        last_vd_seq = seq;
-                        let (w, h) = parse_webp_dimensions(&webp_bytes).unwrap_or((vd_w, vd_h));
-                        wrap_preencoded_webp(w, h, webp_bytes)
-                    }
-                    _ => {
-                        let Ok(raw_png) = cap_state
-                            .device
-                            .helper_screencap_png_for_display(Some(vd_id))
-                            .await
-                        else {
-                            continue;
-                        };
-                        let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dim) else {
-                            continue;
-                        };
-                        enc
-                    }
-                };
-                (enc, vd_w, vd_h)
-            } else {
-                // Fast path (Display 0): on-device scaled WebP (~25 KB over Wi-Fi vs ~2 MB raw PNG).
-                let enc = if let Ok((w, h, webp)) =
-                    cap_state.device.helper_screencap_webp(max_dim, quality).await
-                {
-                    wrap_preencoded_webp(w, h, webp)
-                } else {
-                    let Ok(raw_png) = cap_state.device.screencap_png().await else {
-                        continue;
-                    };
-                    let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dim) else {
-                        continue;
-                    };
-                    enc
-                };
-                (enc, device_w, device_h)
+                    WatchCaptureOutcome::Frame {
+                        encoded,
+                        logical_width,
+                        logical_height,
+                    } => (encoded, logical_width, logical_height),
+                    WatchCaptureOutcome::Unchanged | WatchCaptureOutcome::Unavailable => continue,
+                }
             };
 
             // Drop stale frame if operator switched displays while capture was in flight.
@@ -1083,6 +1727,7 @@ pub async fn start_watch_server(
                 continue;
             }
             last_dhash = encoded.dhash.clone();
+            cap_state.set_logical_size(frame_dev_w, frame_dev_h);
 
             if let Some(rec) = &cap_state.recorder {
                 let mut guard = rec.lock().await;
@@ -1096,6 +1741,7 @@ pub async fn start_watch_server(
                 device_width: frame_dev_w,
                 device_height: frame_dev_h,
                 display_id: current_display,
+                platform: cap_state.backend.platform(),
                 mime: encoded.mime_type,
                 b64: base64::engine::general_purpose::STANDARD.encode(&encoded.bytes),
                 paused: false,
@@ -1159,6 +1805,57 @@ pub async fn start_watch_server(
     Ok((handle, server_task))
 }
 
+/// Runs the live watch HTTP + WebSocket server backed by any [`WatchBackend`] until `SIGINT`/`SIGTERM`.
+pub async fn serve_watch_backend(
+    backend: Arc<dyn WatchBackend>,
+    config: WatchServerConfig,
+) -> Result<(), WatchError> {
+    let (_handle, task) = start_watch_backend(backend, config).await?;
+    task.await
+        .map_err(|e| WatchError::Io(std::io::Error::other(format!("watch task join: {e}"))))?
+}
+
+/// Starts the live watch HTTP + WebSocket server for any cross-platform [`DeviceDriver`]
+/// (e.g. `IosDevice`, `AndroidDevice`, or mock drivers) and returns a [`WatchHandle`] plus
+/// the background server task.
+///
+/// Captures PNG frames via [`DeviceDriver::capture_screenshot_png`], deduplicates idle frames
+/// via `dHash`, encodes EXIF-oriented WebP frames via [`encode_for_agent`], and maps normalized
+/// browser viewport events into the driver's logical coordinate space.
+pub async fn start_watch_driver<D: DeviceDriver + 'static>(
+    driver: Arc<D>,
+    device_info: Option<DeviceInfo>,
+    config: WatchServerConfig,
+) -> Result<(WatchHandle, tokio::task::JoinHandle<Result<(), WatchError>>), WatchError> {
+    let mut backend = DeviceDriverWatchBackend::new(driver);
+    if let Some(info) = device_info {
+        backend = backend.with_device_info(info);
+    }
+    start_watch_backend(Arc::new(backend), config).await
+}
+
+/// Runs the live watch HTTP + WebSocket server for any cross-platform [`DeviceDriver`]
+/// until `SIGINT`/`SIGTERM`.
+pub async fn serve_watch_driver<D: DeviceDriver + 'static>(
+    driver: Arc<D>,
+    device_info: Option<DeviceInfo>,
+    config: WatchServerConfig,
+) -> Result<(), WatchError> {
+    let (_handle, task) = start_watch_driver(driver, device_info, config).await?;
+    task.await
+        .map_err(|e| WatchError::Io(std::io::Error::other(format!("watch task join: {e}"))))?
+}
+
+/// Starts the live watch HTTP + WebSocket server in the background for an [`AndroidDevice`] and
+/// returns a [`WatchHandle`] plus the server task handle (runs until `WatchHandle::shutdown()`
+/// or `Ctrl+C`). Preserves the fast Android helper WebP and `PMV1` H.264 streaming path.
+pub async fn start_watch_server(
+    device: AndroidDevice,
+    config: WatchServerConfig,
+) -> Result<(WatchHandle, tokio::task::JoinHandle<Result<(), WatchError>>), WatchError> {
+    start_watch_backend(Arc::new(AndroidWatchBackend::new(device)), config).await
+}
+
 /// Waits for `SIGINT` (Ctrl+C) or, on Unix, `SIGTERM` so `papz-mobile watch` tears down
 /// hardware H.264 streams and virtual displays cleanly on `kill <pid>`.
 #[cfg(unix)]
@@ -1187,9 +1884,7 @@ pub async fn run_watch_server_with_config(
     device: AndroidDevice,
     config: WatchServerConfig,
 ) -> Result<(), WatchError> {
-    let (_handle, task) = start_watch_server(device, config).await?;
-    task.await
-        .map_err(|e| WatchError::Io(std::io::Error::other(format!("watch task join: {e}"))))?
+    serve_watch_backend(Arc::new(AndroidWatchBackend::new(device)), config).await
 }
 
 /// Starts the live watch HTTP + WebSocket server until `Ctrl+C` (returns bound URL + token).
@@ -1326,7 +2021,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Res
 
     // Cross-process human takeover status and resolution API.
     if route_path == "/api/takeover" && method.eq_ignore_ascii_case("GET") {
-        let state_path = default_takeover_state_path();
+        let state_path = state.resolved_takeover_path();
         let now = now_unix_secs();
         let mut tstate = read_takeover_state(&state_path).unwrap_or_default();
         if !tstate.is_pending_at(now) {
@@ -1339,7 +2034,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Res
     }
 
     if route_path == "/api/takeover/resolve" && method.eq_ignore_ascii_case("POST") {
-        let state_path = default_takeover_state_path();
+        let state_path = state.resolved_takeover_path();
         let resolved = resolve_takeover_file(&state_path)?;
         let body = serde_json::to_string(&serde_json::json!({
             "ok": true,
@@ -1451,9 +2146,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Res
         return Ok(());
     }
 
-    // Plain HTTP GET / -> serve embedded live watch HTML page.
-    let safe_serial = html_escape(state.device.serial());
-    let body = WATCH_HTML.replace("__SERIAL__", &safe_serial);
+    // Plain HTTP GET / -> serve embedded live watch HTML page adapted for Android or iOS.
+    let body = render_watch_html(&state);
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -1461,6 +2155,48 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Res
     );
     stream.write_all(resp.as_bytes()).await?;
     Ok(())
+}
+
+/// Renders the embedded zero-CDN Dark Zinc HTML viewer adapted for the backend's platform
+/// (`Platform::Ios` vs `Platform::Android`) and virtual-display capability.
+#[must_use]
+fn render_watch_html(state: &WatchState) -> String {
+    let platform = state.backend.platform();
+    let safe_serial = html_escape(state.backend.serial());
+    let (platform_slug, platform_label, back_label, back_title, recents_label, recents_title) =
+        match platform {
+            Platform::Ios => (
+                "ios",
+                "iOS",
+                "Back",
+                "Send Back / Escape key",
+                "Switcher",
+                "App Switcher",
+            ),
+            Platform::Android => (
+                "android",
+                "Android",
+                "Back",
+                "Android Back",
+                "Recents",
+                "Android Recents",
+            ),
+        };
+    let vd_attr = if state.backend.supports_virtual_displays() {
+        "true"
+    } else {
+        "false"
+    };
+
+    WATCH_HTML
+        .replace("__SERIAL__", &safe_serial)
+        .replace("__PLATFORM__", platform_slug)
+        .replace("__PLATFORM_LABEL__", platform_label)
+        .replace("__VIRTUAL_DISPLAYS__", vd_attr)
+        .replace("__BACK_LABEL__", back_label)
+        .replace("__BACK_TITLE__", back_title)
+        .replace("__RECENTS_LABEL__", recents_label)
+        .replace("__RECENTS_TITLE__", recents_title)
 }
 
 async fn write_json_response(
@@ -1477,23 +2213,42 @@ async fn write_json_response(
     Ok(())
 }
 
+/// Resolves a browser pointer event into logical device coordinates, preferring server-authoritative
+/// normalized coordinates (`nx`, `ny` in `[0.0, 1.0]`) and falling back to explicit `(x, y)`.
+#[must_use]
+fn resolve_viewer_point(
+    nx: Option<f64>,
+    ny: Option<f64>,
+    x: Option<i32>,
+    y: Option<i32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Option<(i32, i32)> {
+    if let (Some(norm_x), Some(norm_y)) = (nx, ny) {
+        return Some(map_normalized_to_logical(
+            norm_x, norm_y, logical_w, logical_h,
+        ));
+    }
+    match (x, y) {
+        (Some(px), Some(py)) => Some((px, py)),
+        _ => None,
+    }
+}
+
 async fn handle_viewer_cmd(cmd: ViewerCommand, state: &WatchState) {
     let target_display = state.current_display();
+    let (logical_w, logical_h) = state.current_logical_size();
     match cmd {
         ViewerCommand::SetPaused { paused: p } => {
             state.paused.store(p, Ordering::Relaxed);
         }
-        ViewerCommand::Tap { x, y } if !state.read_only => {
-            match target_display {
-                Some(id) => {
-                    let _ = state.device.tap_on_display(x, y, id).await;
-                }
-                None => {
-                    let _ = state.device.tap(x, y).await;
-                }
-            }
+        ViewerCommand::Tap { x, y, nx, ny } if !state.read_only => {
+            let Some((tx, ty)) = resolve_viewer_point(nx, ny, x, y, logical_w, logical_h) else {
+                return;
+            };
+            state.backend.tap(tx, ty, target_display).await;
             if let Some(rec) = &state.recorder {
-                let _ = rec.lock().await.record_tap(x, y);
+                let _ = rec.lock().await.record_tap(tx, ty);
             }
         }
         ViewerCommand::Swipe {
@@ -1501,28 +2256,34 @@ async fn handle_viewer_cmd(cmd: ViewerCommand, state: &WatchState) {
             y1,
             x2,
             y2,
+            nx1,
+            ny1,
+            nx2,
+            ny2,
             duration_ms,
         } if !state.read_only => {
+            let Some((sx1, sy1)) = resolve_viewer_point(nx1, ny1, x1, y1, logical_w, logical_h)
+            else {
+                return;
+            };
+            let Some((sx2, sy2)) = resolve_viewer_point(nx2, ny2, x2, y2, logical_w, logical_h)
+            else {
+                return;
+            };
             let dur = duration_ms.unwrap_or(280);
-            match target_display {
-                Some(id) => {
-                    let _ = state.device.swipe_on_display(x1, y1, x2, y2, dur, id).await;
-                }
-                None => {
-                    let _ = state.device.swipe(x1, y1, x2, y2, dur).await;
-                }
+            state
+                .backend
+                .swipe(sx1, sy1, sx2, sy2, dur, target_display)
+                .await;
+        }
+        ViewerCommand::Text { text } if !state.read_only => {
+            if !text.is_empty() {
+                state.backend.input_text(&text, target_display).await;
             }
         }
         ViewerCommand::Key { key } if !state.read_only => {
-            if let Some(k) = MobileKey::parse(&key) {
-                match target_display {
-                    Some(id) => {
-                        let _ = state.device.key_on_display(k, id).await;
-                    }
-                    None => {
-                        let _ = state.device.key_event(k).await;
-                    }
-                }
+            if let Some(k) = parse_viewer_key(&key) {
+                state.backend.press_key(k, target_display).await;
                 if let Some(rec) = &state.recorder {
                     let _ = rec.lock().await.record_key(k.to_android_keycode());
                 }
@@ -1571,6 +2332,12 @@ const WATCH_HTML: &str = r#"<!doctype html>
   .controls { display:flex; gap:8px; flex-wrap:wrap; }
   button { background:#18181b; color:#fafafa; border:1px solid #3f3f46; border-radius:8px; padding:6px 12px; cursor:pointer; }
   button:hover { background:#27272a; }
+  body[data-platform="ios"] #homeBtn { background:#2563eb; border-color:#3b82f6; color:#eff6ff; font-weight:600; }
+  body[data-platform="ios"] #homeBtn:hover { background:#3b82f6; }
+  body[data-virtual-displays="false"] #displayTabs { display:none; }
+  .text-bar { width:100%; max-width:900px; padding:8px 16px; display:flex; gap:8px; align-items:center; border-bottom:1px solid #27272a; box-sizing:border-box; }
+  .text-bar input { flex:1; min-width:160px; background:#18181b; color:#fafafa; border:1px solid #3f3f46; border-radius:8px; padding:6px 10px; font:inherit; }
+  .text-bar input:focus { outline:none; border-color:#6366f1; }
   .display-tabs { width:100%; max-width:900px; padding:8px 16px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; border-bottom:1px solid #27272a; box-sizing:border-box; }
   .display-tab-list { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
   .display-tab { display:inline-flex; align-items:center; gap:6px; background:#18181b; color:#d4d4d8; border:1px solid #3f3f46; border-radius:999px; padding:4px 11px; font-size:12px; line-height:1.3; cursor:pointer; }
@@ -1627,16 +2394,23 @@ const WATCH_HTML: &str = r#"<!doctype html>
   .nav { display:flex; gap:12px; }
 </style>
 </head>
-<body>
+<body data-platform="__PLATFORM__" data-virtual-displays="__VIRTUAL_DISPLAYS__">
 <header>
-  <div><strong>papz-mobile</strong> <span id="deviceSerial" class="pill">__SERIAL__</span> <span id="status" class="pill">connecting...</span></div>
+  <div><strong>papz-mobile</strong> <span id="platformBadge" class="pill">__PLATFORM_LABEL__</span> <span id="deviceSerial" class="pill">__SERIAL__</span> <span id="status" class="pill">connecting...</span></div>
   <div class="controls">
-    <button id="pauseBtn">Pause</button>
-    <button onclick="sendKey('back')">Back</button>
-    <button onclick="sendKey('home')">Home</button>
-    <button onclick="sendKey('recents')">Recents</button>
+    <button id="pauseBtn" type="button">Pause</button>
+    <button id="homeBtn" type="button" onclick="sendKey('home')" title="Home">Home</button>
+    <button id="backBtn" type="button" onclick="sendKey('back')" title="__BACK_TITLE__">__BACK_LABEL__</button>
+    <button id="recentsBtn" type="button" onclick="sendKey('recents')" title="__RECENTS_TITLE__">__RECENTS_LABEL__</button>
+    <button id="volUpBtn" type="button" onclick="sendKey('volume_up')" title="Volume Up">Vol+</button>
+    <button id="volDownBtn" type="button" onclick="sendKey('volume_down')" title="Volume Down">Vol-</button>
+    <button id="powerBtn" type="button" onclick="sendKey('power')" title="Power / Lock">Power</button>
   </div>
 </header>
+<form id="textForm" class="text-bar" autocomplete="off">
+  <input id="textInput" type="text" placeholder="Type text to send to focused field..." aria-label="Text input for device" />
+  <button id="sendTextBtn" type="submit">Send Text</button>
+</form>
 <nav id="displayTabs" class="display-tabs" aria-label="Watched display tabs">
   <div id="displayTabList" class="display-tab-list"></div>
   <span id="displayTabError" class="display-tab-error" role="status" aria-live="polite"></span>
@@ -2285,11 +3059,34 @@ pauseBtn.onclick = () => {
   ws.send(JSON.stringify({ type: 'set_paused', paused }));
 };
 
+const textForm = document.getElementById('textForm');
+const textInput = document.getElementById('textInput');
+const sendTextBtn = document.getElementById('sendTextBtn');
+if (textForm && textInput) {
+  textForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const text = textInput.value;
+    if (!text) return;
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'text', text }));
+      textInput.value = '';
+    }
+  });
+}
+
 function toDeviceCoords(ev, el) {
   const r = el.getBoundingClientRect();
+  const w = r.width > 0 ? r.width : 1;
+  const h = r.height > 0 ? r.height : 1;
+  const nx = Math.min(1, Math.max(0, (ev.clientX - r.left) / w));
+  const ny = Math.min(1, Math.max(0, (ev.clientY - r.top) / h));
   return {
-    x: Math.round(((ev.clientX - r.left) / r.width) * devW),
-    y: Math.round(((ev.clientY - r.top) / r.height) * devH),
+    nx,
+    ny,
+    x: Math.round(nx * devW),
+    y: Math.round(ny * devH),
+    clientX: ev.clientX,
+    clientY: ev.clientY,
   };
 }
 function bindPointerTarget(el) {
@@ -2297,11 +3094,22 @@ function bindPointerTarget(el) {
   el.onpointerup = (ev) => {
     if (!downPt) return;
     const up = toDeviceCoords(ev, el);
-    const dx = up.x - downPt.x, dy = up.y - downPt.y;
-    if (Math.hypot(dx, dy) > 36) {
-      ws.send(JSON.stringify({ type: 'swipe', x1: downPt.x, y1: downPt.y, x2: up.x, y2: up.y, duration_ms: 260 }));
+    const cssDist = Math.hypot(up.clientX - downPt.clientX, up.clientY - downPt.clientY);
+    if (cssDist > 14) {
+      ws.send(JSON.stringify({
+        type: 'swipe',
+        x1: downPt.x,
+        y1: downPt.y,
+        x2: up.x,
+        y2: up.y,
+        nx1: downPt.nx,
+        ny1: downPt.ny,
+        nx2: up.nx,
+        ny2: up.ny,
+        duration_ms: 260,
+      }));
     } else {
-      ws.send(JSON.stringify({ type: 'tap', x: up.x, y: up.y }));
+      ws.send(JSON.stringify({ type: 'tap', x: up.x, y: up.y, nx: up.nx, ny: up.ny }));
     }
     downPt = null;
   };
@@ -2530,7 +3338,8 @@ mod tests {
         let (active_display_tx, _) = watch::channel(normalized_init);
         Arc::new(WatchState {
             expected_token: token.to_string(),
-            device,
+            backend: Arc::new(AndroidWatchBackend::new(device)),
+            logical_dims: AtomicU64::new(pack_dims(1080, 2400)),
             webp_tx,
             latest_webp: Mutex::new(None),
             video_tx,
@@ -2550,6 +3359,7 @@ mod tests {
             active_display_tx,
             frame_provider,
             on_display_change,
+            takeover_state_path: None,
         })
     }
 
@@ -2966,6 +3776,800 @@ mod tests {
         assert!(seen_displays.lock().await.contains(&Some(2)));
         assert!(saw_vd2_frame, "expected WebP frame broadcast for display_id=2");
 
+        handle.shutdown();
+        let _ = server_task.await;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum MockInputEvent {
+        Tap(i32, i32, Option<u32>),
+        Swipe(i32, i32, i32, i32, u32, Option<u32>),
+        InputText(String, Option<u32>),
+        PressKey(MobileKey, Option<u32>),
+    }
+
+    #[derive(Debug, Error)]
+    #[error("mock driver error: {0}")]
+    struct MockDriverError(String);
+
+    struct MockIosDriver {
+        serial: String,
+        logical_w: Option<u32>,
+        logical_h: Option<u32>,
+        png_frame: std::sync::Mutex<Vec<u8>>,
+        screenshot_calls: AtomicUsize,
+        events: Mutex<Vec<MockInputEvent>>,
+    }
+
+    impl MockIosDriver {
+        fn new(serial: &str, logical_w: Option<u32>, logical_h: Option<u32>, initial_png: Vec<u8>) -> Self {
+            Self {
+                serial: serial.to_string(),
+                logical_w,
+                logical_h,
+                png_frame: std::sync::Mutex::new(initial_png),
+                screenshot_calls: AtomicUsize::new(0),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_png(&self, png: Vec<u8>) {
+            *self.png_frame.lock().expect("png lock") = png;
+        }
+
+        fn screenshot_count(&self) -> usize {
+            self.screenshot_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl DeviceDriver for MockIosDriver {
+        type Error = MockDriverError;
+
+        fn platform(&self) -> Platform {
+            Platform::Ios
+        }
+
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+
+        fn capabilities(&self) -> papz_mobile_core::DriverCapabilities {
+            papz_mobile_core::DriverCapabilities {
+                ios_native: true,
+                clipboard: true,
+                telemetry: true,
+                ..papz_mobile_core::DriverCapabilities::default()
+            }
+        }
+
+        async fn device_details(&self) -> Result<papz_mobile_core::DeviceDetails, Self::Error> {
+            Ok(papz_mobile_core::DeviceDetails {
+                info: DeviceInfo {
+                    serial: self.serial.clone(),
+                    platform: Platform::Ios,
+                    transport: papz_mobile_core::Transport::Usb,
+                    state: papz_mobile_core::DeviceState::Online,
+                    model: Some("iPad14,3".to_string()),
+                    product: Some("iPad".to_string()),
+                    device_name: Some("Test Retina iPad".to_string()),
+                    transport_id: None,
+                },
+                os_version: Some("18.4".to_string()),
+                api_level: None,
+                screen_width: self.logical_w,
+                screen_height: self.logical_h,
+                density_dpi: Some(320),
+                foreground_package: Some("com.example.demo".to_string()),
+                foreground_activity: None,
+            })
+        }
+
+        async fn capture_screenshot_png(
+            &self,
+            _display_id: Option<u32>,
+        ) -> Result<Vec<u8>, Self::Error> {
+            self.screenshot_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.png_frame.lock().expect("png lock").clone())
+        }
+
+        async fn dump_ui_hierarchy(&self, _display_id: Option<u32>) -> Result<String, Self::Error> {
+            Ok("{}".to_string())
+        }
+
+        async fn tap(&self, x: i32, y: i32, display_id: Option<u32>) -> Result<(), Self::Error> {
+            self.events
+                .lock()
+                .await
+                .push(MockInputEvent::Tap(x, y, display_id));
+            Ok(())
+        }
+
+        async fn swipe(
+            &self,
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            duration_ms: u32,
+            display_id: Option<u32>,
+        ) -> Result<(), Self::Error> {
+            self.events
+                .lock()
+                .await
+                .push(MockInputEvent::Swipe(x1, y1, x2, y2, duration_ms, display_id));
+            Ok(())
+        }
+
+        async fn input_text(
+            &self,
+            text: &str,
+            display_id: Option<u32>,
+        ) -> Result<(), Self::Error> {
+            self.events
+                .lock()
+                .await
+                .push(MockInputEvent::InputText(text.to_string(), display_id));
+            Ok(())
+        }
+
+        async fn press_key(
+            &self,
+            key: MobileKey,
+            display_id: Option<u32>,
+        ) -> Result<(), Self::Error> {
+            self.events
+                .lock()
+                .await
+                .push(MockInputEvent::PressKey(key, display_id));
+            Ok(())
+        }
+    }
+
+    /// Generates a real PNG with distinct directional gradients so `dHash` reliably separates
+    /// `variant = 0` from `variant = 1` while matching identical variants with distance `0`.
+    fn make_distinct_pattern_png(width: u32, height: u32, variant: u8) -> Vec<u8> {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let mut img = RgbaImage::new(width, height);
+        let w = width.max(1);
+        let h = height.max(1);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let luma = match variant {
+                0 => {
+                    // Horizontal bright-left-to-dark-right bands + top highlight.
+                    let gx = ((w - 1 - x) * 255 / w) as u8;
+                    if y < h / 2 {
+                        gx
+                    } else {
+                        gx / 3
+                    }
+                }
+                _ => {
+                    // Inverted horizontal dark-left-to-bright-right bands + bottom highlight.
+                    let gx = (x * 255 / w) as u8;
+                    if y >= h / 2 {
+                        gx
+                    } else {
+                        gx / 3
+                    }
+                }
+            };
+            *px = Rgba([luma, luma.saturating_add(10), 255 - luma / 2, 255]);
+        }
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png)
+            .expect("encode test png");
+        buf.into_inner()
+    }
+
+    async fn http_raw_exchange(addr: SocketAddr, raw_req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("connect watch server");
+        stream
+            .write_all(raw_req.as_bytes())
+            .await
+            .expect("write http request");
+        let mut resp = Vec::new();
+        stream
+            .read_to_end(&mut resp)
+            .await
+            .expect("read http response");
+        String::from_utf8(resp).expect("utf8 http response")
+    }
+
+    #[test]
+    fn map_normalized_to_logical_retina_ipad_and_iphone_and_clamping() {
+        // 2.0x Retina iPad: 768x1024 logical (1536x2048 px) -> (0.5, 0.25) MUST be (384, 256), NOT (768, 512).
+        let ipad_pt = map_normalized_to_logical(0.5, 0.25, 768, 1024);
+        assert_eq!(ipad_pt, (384, 256));
+        assert_ne!(ipad_pt, (768, 512));
+
+        // 3.0x iPhone: 393x852 logical (1179x2556 px).
+        assert_eq!(map_normalized_to_logical(0.5, 0.5, 393, 852), (197, 426));
+        assert_eq!(map_normalized_to_logical(0.25, 0.75, 393, 852), (98, 639));
+
+        // Clamping out-of-range and non-finite coordinates.
+        assert_eq!(map_normalized_to_logical(-0.5, 1.5, 768, 1024), (0, 1024));
+        assert_eq!(
+            map_normalized_to_logical(f64::NAN, f64::INFINITY, 768, 1024),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn orient_logical_dimensions_handles_portrait_and_landscape() {
+        assert_eq!(orient_logical_dimensions(768, 1024, 540, 720), (768, 1024));
+        assert_eq!(orient_logical_dimensions(768, 1024, 720, 540), (1024, 768));
+        assert_eq!(orient_logical_dimensions(1024, 768, 540, 720), (768, 1024));
+        assert_eq!(orient_logical_dimensions(768, 1024, 500, 500), (768, 1024));
+    }
+
+    #[test]
+    fn parse_viewer_key_handles_ios_and_android_variants() {
+        assert_eq!(parse_viewer_key("Home"), Some(MobileKey::Home));
+        assert_eq!(parse_viewer_key("Back"), Some(MobileKey::Back));
+        assert_eq!(parse_viewer_key("VolumeUp"), Some(MobileKey::VolumeUp));
+        assert_eq!(parse_viewer_key("volume_up"), Some(MobileKey::VolumeUp));
+        assert_eq!(parse_viewer_key("VolumeDown"), Some(MobileKey::VolumeDown));
+        assert_eq!(parse_viewer_key("volume_down"), Some(MobileKey::VolumeDown));
+        assert_eq!(parse_viewer_key("Power"), Some(MobileKey::Power));
+        assert_eq!(parse_viewer_key("Recents"), Some(MobileKey::Recents));
+        assert_eq!(parse_viewer_key("switcher"), Some(MobileKey::Recents));
+        assert_eq!(parse_viewer_key("unknown_key"), None);
+    }
+
+    #[test]
+    fn render_watch_html_adapts_toolbar_for_ios_and_android() {
+        let android_state = make_test_watch_state("tok-android", None);
+        let android_html = render_watch_html(&android_state);
+        assert!(android_html.contains(r#"data-platform="android""#));
+        assert!(android_html.contains(r#"data-virtual-displays="true""#));
+        assert!(android_html.contains(">Android<"));
+        assert!(android_html.contains(">Recents<"));
+        assert!(android_html.contains("textInput"));
+
+        let ios_driver = Arc::new(MockIosDriver::new(
+            "00008110-RETINA-IPAD",
+            Some(768),
+            Some(1024),
+            Vec::new(),
+        ));
+        let ios_backend = Arc::new(DeviceDriverWatchBackend::new(ios_driver));
+        let (webp_tx, _) = broadcast::channel::<Arc<String>>(4);
+        let (video_tx, _) = broadcast::channel::<Bytes>(4);
+        let (active_display_tx, _) = watch::channel(None);
+        let ios_state = WatchState {
+            expected_token: "tok-ios".to_string(),
+            backend: ios_backend,
+            logical_dims: AtomicU64::new(pack_dims(768, 1024)),
+            webp_tx,
+            latest_webp: Mutex::new(None),
+            video_tx,
+            h264_init: Mutex::new(H264InitCache::default()),
+            gop_ring: Mutex::new(GopRingBuffer::new(
+                DEFAULT_GOP_MAX_DURATION_SECS,
+                DEFAULT_GOP_MAX_BYTES,
+            )),
+            last_h264_unix: AtomicU64::new(0),
+            webp_fallback_clients: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            recorder: None,
+            read_only: false,
+            h264_enabled: false,
+            clearinghouse_status: None,
+            initial_display_id: None,
+            active_display_tx,
+            frame_provider: None,
+            on_display_change: None,
+            takeover_state_path: None,
+        };
+        let ios_html = render_watch_html(&ios_state);
+        assert!(ios_html.contains(r#"data-platform="ios""#));
+        assert!(ios_html.contains(r#"data-virtual-displays="false""#));
+        assert!(ios_html.contains(">iOS<"));
+        assert!(ios_html.contains("id=\"homeBtn\""));
+        assert!(ios_html.contains(">Switcher<"));
+        assert!(ios_html.contains("Vol+"));
+        assert!(ios_html.contains("Vol-"));
+        assert!(ios_html.contains("Power"));
+        assert!(ios_html.contains("00008110-RETINA-IPAD"));
+        assert!(!ios_html.contains("innerHTML"));
+    }
+
+    #[tokio::test]
+    async fn ios_driver_watch_ws_frames_dhash_dedup_logical_coords_and_takeover() {
+        // 1. Create mock 2.0x Retina iPad driver: 768x1024 logical points, 1536x2048 physical PNGs.
+        let png_a = make_distinct_pattern_png(1536, 2048, 0);
+        let png_b = make_distinct_pattern_png(1536, 2048, 1);
+        assert!(
+            dhash_distance(
+                &compute_dhash(&png_a).expect("dhash a"),
+                &compute_dhash(&png_b).expect("dhash b")
+            ) > 0,
+            "test fixture PNGs must have distinct dHash values"
+        );
+
+        let driver = Arc::new(MockIosDriver::new(
+            "00008110-IPAD-TEST",
+            Some(768),
+            Some(1024),
+            png_a,
+        ));
+        let info = DeviceInfo {
+            serial: "00008110-IPAD-TEST".to_string(),
+            platform: Platform::Ios,
+            transport: papz_mobile_core::Transport::Usb,
+            state: papz_mobile_core::DeviceState::Online,
+            model: Some("iPad14,3".to_string()),
+            product: Some("iPad".to_string()),
+            device_name: Some("Test Retina iPad".to_string()),
+            transport_id: None,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "papz-mobile-ios-watch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let lmirec_path = tmp_dir.join("ios-session.lmirec");
+        let takeover_path = tmp_dir.join("takeover.json");
+        let _ = std::fs::remove_file(&lmirec_path);
+        let _ = std::fs::remove_file(&takeover_path);
+
+        let token = "tok-ios-retina-42";
+        let opts = WatchOptions {
+            bind_addr: "127.0.0.1:0".to_string(),
+            fps: 15.0,
+            max_dimension: 720,
+            quality: 75,
+            read_only: false,
+            token: Some(token.to_string()),
+            record_lmirec: Some(lmirec_path.clone()),
+        };
+        let cfg = WatchServerConfig::default()
+            .with_takeover_state_path(takeover_path.clone());
+        let cfg = WatchServerConfig { options: opts, ..cfg };
+
+        let (handle, server_task) = start_watch_driver(Arc::clone(&driver), Some(info), cfg)
+            .await
+            .expect("start_watch_driver");
+        assert_eq!(handle.platform(), Platform::Ios);
+        assert_eq!(handle.logical_size(), (768, 1024));
+
+        // 2. Connect real WebSocket client and verify first BroadcastFrame + LMI1 WebP payload.
+        let ws_url = format!("ws://{}/ws?token={token}", handle.local_addr());
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect ws");
+        let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+        let mut first_frame: Option<serde_json::Value> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(500), ws_rx.next()).await
+            {
+                let val: serde_json::Value = serde_json::from_str(&txt).expect("ws json");
+                if val.get("b64").is_some() {
+                    first_frame = Some(val);
+                    break;
+                }
+            }
+        }
+        let frame1 = first_frame.expect("expected initial WebP frame over WebSocket");
+        assert_eq!(frame1["platform"], serde_json::json!("ios"));
+        assert_eq!(frame1["device_width"], serde_json::json!(768));
+        assert_eq!(frame1["device_height"], serde_json::json!(1024));
+        assert_eq!(frame1["mime"], serde_json::json!("image/webp"));
+        let w1 = frame1["width"].as_u64().expect("width") as u32;
+        let h1 = frame1["height"].as_u64().expect("height") as u32;
+        assert!(w1 <= 720 && h1 <= 720 && h1 > w1);
+        let webp_bytes1 = base64::engine::general_purpose::STANDARD
+            .decode(frame1["b64"].as_str().expect("b64"))
+            .expect("decode webp b64");
+        assert!(webp_bytes1.starts_with(b"RIFF") && &webp_bytes1[8..12] == b"WEBP");
+
+        // Verify LMI1 framing encodes the captured WebP cleanly.
+        let mut lmi_enc = SessionEncoder::new(false).expect("lmi1 encoder");
+        let lmi_bytes = encode_lmi1_webp_frame(&mut lmi_enc, w1, h1, webp_bytes1)
+            .expect("encode LMI1 WebP frame");
+        assert!(lmi_bytes.len() > 16);
+
+        // 3. Verify dHash idle deduplication: wait for >= 3 more capture polls while idle;
+        //    ZERO duplicate frames must be broadcast over WebSocket.
+        let before_polls = driver.screenshot_count();
+        let poll_wait = tokio::time::Instant::now() + Duration::from_secs(10);
+        while driver.screenshot_count() < before_polls + 3
+            && tokio::time::Instant::now() < poll_wait
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            driver.screenshot_count() >= before_polls + 3,
+            "expected capture loop to keep polling while idle"
+        );
+        let dup = tokio::time::timeout(Duration::from_millis(120), ws_rx.next()).await;
+        assert!(
+            dup.is_err(),
+            "idle screen with identical dHash must NOT broadcast duplicate WebSocket frames"
+        );
+
+        // 4. Switch mock PNG to visually distinct variant B -> verify new frame IS broadcast.
+        driver.set_png(png_b);
+        let mut saw_frame2 = false;
+        let frame2_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < frame2_deadline {
+            if let Ok(Some(Ok(Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(500), ws_rx.next()).await
+            {
+                let val: serde_json::Value = serde_json::from_str(&txt).expect("ws json");
+                if val.get("b64").is_some() {
+                    assert_eq!(val["device_width"], serde_json::json!(768));
+                    assert_eq!(val["device_height"], serde_json::json!(1024));
+                    assert_ne!(val["b64"], frame1["b64"]);
+                    saw_frame2 = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_frame2, "expected WebSocket broadcast after frame content changed");
+
+        // 5. Send normalized tap (0.5, 0.25) -> MUST map to logical (384, 256), NOT (768, 512)!
+        ws_sink
+            .send(Message::Text(
+                serde_json::json!({ "type": "tap", "nx": 0.5, "ny": 0.25 }).to_string(),
+            ))
+            .await
+            .expect("send tap");
+
+        // 6. Send normalized drag/swipe (0.25, 0.75) -> (0.75, 0.25) -> logical (192, 768) -> (576, 256).
+        ws_sink
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "swipe",
+                    "nx1": 0.25,
+                    "ny1": 0.75,
+                    "nx2": 0.75,
+                    "ny2": 0.25,
+                    "duration_ms": 320
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send swipe");
+
+        // 7. Send text input + hardware keys (Home, Back, VolumeUp, VolumeDown, Power).
+        ws_sink
+            .send(Message::Text(
+                serde_json::json!({ "type": "text", "text": "Hello Retina iPad" }).to_string(),
+            ))
+            .await
+            .expect("send text");
+        for key in ["Home", "Back", "VolumeUp", "VolumeDown", "Power"] {
+            ws_sink
+                .send(Message::Text(
+                    serde_json::json!({ "type": "key", "key": key }).to_string(),
+                ))
+                .await
+                .expect("send key");
+        }
+
+        // Wait for all 8 input events to arrive on the mock driver.
+        let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while driver.events.lock().await.len() < 8 && tokio::time::Instant::now() < ev_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let recorded_events = driver.events.lock().await.clone();
+        assert_eq!(
+            recorded_events,
+            vec![
+                MockInputEvent::Tap(384, 256, None),
+                MockInputEvent::Swipe(192, 768, 576, 256, 320, None),
+                MockInputEvent::InputText("Hello Retina iPad".to_string(), None),
+                MockInputEvent::PressKey(MobileKey::Home, None),
+                MockInputEvent::PressKey(MobileKey::Back, None),
+                MockInputEvent::PressKey(MobileKey::VolumeUp, None),
+                MockInputEvent::PressKey(MobileKey::VolumeDown, None),
+                MockInputEvent::PressKey(MobileKey::Power, None),
+            ]
+        );
+
+        // 8. Verify /api/takeover status + resolve flow on the iOS watch server.
+        request_takeover_file(
+            &takeover_path,
+            "Approve Face ID prompt on iPad",
+            Some("00008110-IPAD-TEST"),
+            120,
+        )
+        .expect("write takeover");
+        let get_to = http_raw_exchange(
+            handle.local_addr(),
+            &format!("GET /api/takeover?token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert!(get_to.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, body) = get_to.split_once("\r\n\r\n").expect("takeover body");
+        let to_json: serde_json::Value = serde_json::from_str(body).expect("takeover json");
+        assert_eq!(to_json["active"], serde_json::json!(true));
+        assert_eq!(
+            to_json["reason"],
+            serde_json::json!("Approve Face ID prompt on iPad")
+        );
+
+        let resolve_to = http_raw_exchange(
+            handle.local_addr(),
+            &format!(
+                "POST /api/takeover/resolve?token={token} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resolve_to.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, res_body) = resolve_to.split_once("\r\n\r\n").expect("resolve body");
+        let res_json: serde_json::Value = serde_json::from_str(res_body).expect("resolve json");
+        assert_eq!(res_json["ok"], serde_json::json!(true));
+        assert_eq!(res_json["resolved"], serde_json::json!(true));
+
+        let get_after = http_raw_exchange(
+            handle.local_addr(),
+            &format!("GET /api/takeover?token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        let (_, after_body) = get_after.split_once("\r\n\r\n").expect("after body");
+        let after_json: serde_json::Value = serde_json::from_str(after_body).expect("after json");
+        assert_eq!(after_json["active"], serde_json::json!(false));
+
+        // 9. Verify iOS HTML viewer page and fail-closed virtual display rejection.
+        let html_resp = http_raw_exchange(
+            handle.local_addr(),
+            &format!("GET /?token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert!(html_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(html_resp.contains(r#"data-platform="ios""#));
+        assert!(html_resp.contains("id=\"homeBtn\""));
+
+        let vd_body = r#"{"display_id":2}"#;
+        let vd_resp = http_raw_exchange(
+            handle.local_addr(),
+            &format!(
+                "POST /api/display?token={token} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                vd_body.len(),
+                vd_body
+            ),
+        )
+        .await;
+        assert!(vd_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // 10. Shutdown cleanly and verify `.lmirec` recorded deduplicated LMI1 frames + input events.
+        let _ = ws_sink.close().await;
+        handle.shutdown();
+        server_task
+            .await
+            .expect("join server")
+            .expect("server ok");
+
+        let summary = crate::recorder::inspect_lmirec(&lmirec_path).expect("inspect lmirec");
+        assert_eq!(
+            summary.display_frames, 2,
+            "expected exactly 2 deduplicated LMI1 WebP frames in .lmirec"
+        );
+        assert_eq!(summary.pointer_events, 1);
+        assert_eq!(summary.key_events, 5);
+
+        let _ = std::fs::remove_file(&lmirec_path);
+        let _ = std::fs::remove_file(&takeover_path);
+        let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn ios_driver_watch_read_only_blocks_interactive_input() {
+        let png = make_distinct_pattern_png(393, 852, 0);
+        let driver = Arc::new(MockIosDriver::new(
+            "00008110-RO-TEST",
+            Some(393),
+            Some(852),
+            png,
+        ));
+        let token = "tok-ro-ios";
+        let opts = WatchOptions {
+            bind_addr: "127.0.0.1:0".to_string(),
+            fps: 10.0,
+            read_only: true,
+            token: Some(token.to_string()),
+            ..WatchOptions::default()
+        };
+        let (handle, server_task) = start_watch_driver(
+            Arc::clone(&driver),
+            None,
+            WatchServerConfig::from(opts),
+        )
+        .await
+        .expect("start read-only driver watch");
+
+        let ws_url = format!("ws://{}/ws?token={token}", handle.local_addr());
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect ws");
+
+        for cmd in [
+            serde_json::json!({ "type": "tap", "nx": 0.5, "ny": 0.5 }),
+            serde_json::json!({ "type": "swipe", "nx1": 0.2, "ny1": 0.8, "nx2": 0.8, "ny2": 0.2 }),
+            serde_json::json!({ "type": "text", "text": "blocked" }),
+            serde_json::json!({ "type": "key", "key": "Home" }),
+        ] {
+            ws.send(Message::Text(cmd.to_string()))
+                .await
+                .expect("send ws cmd");
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            driver.events.lock().await.is_empty(),
+            "read-only watch must block all interactive input commands"
+        );
+
+        let _ = ws.close(None).await;
+        handle.shutdown();
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn ios_driver_watch_explicit_logical_size_iphone_3x() {
+        // Simulate 3.0x iPhone where driver.device_details omits screen dims, so caller supplies
+        // explicit logical size 393x852 on DeviceDriverWatchBackend while PNGs are 1179x2556.
+        let png = make_distinct_pattern_png(1179, 2556, 0);
+        let driver = Arc::new(MockIosDriver::new(
+            "00008110-IPHONE-3X",
+            None,
+            None,
+            png,
+        ));
+        let backend = DeviceDriverWatchBackend::new(Arc::clone(&driver))
+            .with_platform(Platform::Ios)
+            .with_logical_size(393, 852);
+        let token = "tok-iphone-3x";
+        let opts = WatchOptions {
+            bind_addr: "127.0.0.1:0".to_string(),
+            fps: 10.0,
+            token: Some(token.to_string()),
+            ..WatchOptions::default()
+        };
+        let (handle, server_task) =
+            start_watch_backend(Arc::new(backend), WatchServerConfig::from(opts))
+                .await
+                .expect("start_watch_backend");
+        assert_eq!(handle.logical_size(), (393, 852));
+
+        let ws_url = format!("ws://{}/ws?token={token}", handle.local_addr());
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect ws");
+        ws.send(Message::Text(
+            serde_json::json!({ "type": "tap", "nx": 0.5, "ny": 0.25 }).to_string(),
+        ))
+        .await
+        .expect("send tap");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while driver.events.lock().await.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            *driver.events.lock().await,
+            vec![MockInputEvent::Tap(197, 213, None)]
+        );
+
+        let _ = ws.close(None).await;
+        handle.shutdown();
+        let _ = server_task.await;
+    }
+
+    fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in chunk_type.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn inject_png_exif_orientation(png: &[u8], orientation: u16) -> Vec<u8> {
+        let mut data = Vec::with_capacity(26);
+        data.extend_from_slice(b"MM\x00\x2A\x00\x00\x00\x08");
+        data.extend_from_slice(&1u16.to_be_bytes());
+        data.extend_from_slice(&0x0112u16.to_be_bytes());
+        data.extend_from_slice(&3u16.to_be_bytes());
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(&orientation.to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut chunk = Vec::with_capacity(12 + data.len());
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"eXIf");
+        chunk.extend_from_slice(&data);
+        chunk.extend_from_slice(&png_crc32(b"eXIf", &data).to_be_bytes());
+
+        // Insert right before IEND (post-IDAT), matching Apple ImageIO PNG screenshots.
+        let insert_at = png.len() - 12;
+        let mut out = Vec::with_capacity(png.len() + chunk.len());
+        out.extend_from_slice(&png[..insert_at]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&png[insert_at..]);
+        out
+    }
+
+    #[tokio::test]
+    async fn ios_driver_watch_honors_png_exif_orientation_and_flips_logical_dims() {
+        // Raw portrait buffer (384x512) with EXIF Orientation=6 (Rotate 90° CW -> landscape 512x384).
+        let base_png = make_distinct_pattern_png(384, 512, 0);
+        let exif_landscape_png = inject_png_exif_orientation(&base_png, 6);
+
+        let driver = Arc::new(MockIosDriver::new(
+            "00008110-EXIF-IPAD",
+            Some(768),
+            Some(1024),
+            exif_landscape_png,
+        ));
+        let token = "tok-exif-rot";
+        let opts = WatchOptions {
+            bind_addr: "127.0.0.1:0".to_string(),
+            fps: 10.0,
+            max_dimension: 720,
+            token: Some(token.to_string()),
+            ..WatchOptions::default()
+        };
+        let (handle, server_task) =
+            start_watch_driver(Arc::clone(&driver), None, WatchServerConfig::from(opts))
+                .await
+                .expect("start exif watch");
+
+        let ws_url = format!("ws://{}/ws?token={token}", handle.local_addr());
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect ws");
+        let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+        let mut frame: Option<serde_json::Value> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(Message::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(500), ws_rx.next()).await
+            {
+                let val: serde_json::Value = serde_json::from_str(&txt).expect("ws json");
+                if val.get("b64").is_some() {
+                    frame = Some(val);
+                    break;
+                }
+            }
+        }
+        let f = frame.expect("expected EXIF-oriented landscape frame");
+        let fw = f["width"].as_u64().expect("width") as u32;
+        let fh = f["height"].as_u64().expect("height") as u32;
+        assert!(fw > fh, "EXIF orientation=6 must rotate frame to landscape ({fw}x{fh})");
+        assert_eq!(f["device_width"], serde_json::json!(1024));
+        assert_eq!(f["device_height"], serde_json::json!(768));
+        assert_eq!(handle.logical_size(), (1024, 768));
+
+        // Tap at normalized (0.5, 0.25) -> landscape logical (512, 192).
+        ws_sink
+            .send(Message::Text(
+                serde_json::json!({ "type": "tap", "nx": 0.5, "ny": 0.25 }).to_string(),
+            ))
+            .await
+            .expect("send tap");
+        let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while driver.events.lock().await.is_empty() && tokio::time::Instant::now() < ev_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            *driver.events.lock().await,
+            vec![MockInputEvent::Tap(512, 192, None)]
+        );
+
+        let _ = ws_sink.close().await;
         handle.shutdown();
         let _ = server_task.await;
     }

@@ -20,3 +20,6 @@ sqwsh.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+image.workspace = true
