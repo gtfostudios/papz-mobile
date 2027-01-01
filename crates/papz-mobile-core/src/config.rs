@@ -464,6 +464,7 @@ impl MobileConfig {
         let _ = env.get_string("tab");
         let _ = env.get_string("broker_token");
         let _ = env.get_string("agent");
+        let _ = env.get_string("ios_auto_start");
         env.finish_strict().map_err(ConfigError::Env)?;
 
         cfg.validate()?;
@@ -903,6 +904,23 @@ mod tests {
         // Secret token must never appear in redacted config dumps.
         let dumped = loaded.config.dump_redacted_toml();
         assert!(!dumped.contains("ephemeral-secret-token"));
+    }
+
+    #[test]
+    fn mobile_config_load_accepts_ios_auto_start_env_var() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = vec![(
+            "PAPZ_MOBILE_IOS_AUTO_START",
+            std::env::var("PAPZ_MOBILE_IOS_AUTO_START").ok(),
+        )];
+        let _guard = EnvGuard(saved);
+
+        for val in ["0", "1", "false", "true"] {
+            std::env::set_var("PAPZ_MOBILE_IOS_AUTO_START", val);
+            MobileConfig::load(None).unwrap_or_else(|err| {
+                panic!("MobileConfig::load must accept PAPZ_MOBILE_IOS_AUTO_START={val}: {err}")
+            });
+        }
     }
 
     #[test]

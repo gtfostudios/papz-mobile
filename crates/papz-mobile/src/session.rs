@@ -582,6 +582,21 @@ impl MobileSession {
         }
     }
 
+    /// Resolves the target device platform (`Android` vs `Ios`) without acquiring advisory locks
+    /// or mutating session state. Returns `None` when no unique online target can be determined.
+    pub async fn resolve_target_platform(
+        &self,
+        serial_override: Option<&str>,
+    ) -> Option<Platform> {
+        if self.active_ios.is_some() {
+            return Some(Platform::Ios);
+        }
+        self.resolve_online_device(serial_override)
+            .await
+            .ok()
+            .map(|(info, _)| info.platform)
+    }
+
     /// Resolves `(width, height)` in the driver's native input coordinate space (Android physical
     /// pixels; iOS logical points such as `768x1024` on iPad 6th gen).
     async fn resolve_driver_geometry(&self, driver: &ActiveDriver) -> (u32, u32) {

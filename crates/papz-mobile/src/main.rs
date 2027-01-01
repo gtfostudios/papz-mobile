@@ -1800,6 +1800,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
     let ch_classification = classify_cli_command(&cli.command);
     let is_watch_cmd = matches!(cli.command, Commands::Watch { .. });
     let mut ch_lease: Option<broker::CliBrokerLease> = None;
+    let mut ch_target_platform: Option<Platform> = None;
     if let Some(ref tab_name) = cli.tab {
         if ch_classification.is_some() || is_watch_cmd {
             if ch_opts.no_broker || !sess.config.clearinghouse.enabled {
@@ -1822,8 +1823,10 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             ch_lease = Some(warm);
         }
     } else if let Some((ch_op, ref cmd_pkg)) = ch_classification {
-        let resolved_serial = resolve_broker_target_serial(&sess, serial_hint.as_deref()).await;
-        if let Some(target_serial) = resolved_serial {
+        if let Some((target_serial, platform)) =
+            resolve_broker_target(&sess, serial_hint.as_deref()).await
+        {
+            ch_target_platform = platform;
             ch_lease = broker::CliBrokerLease::acquire(
                 &sess.config.clearinghouse,
                 &ch_opts,
@@ -1893,46 +1896,56 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                     .as_ref()
                     .is_some_and(|(op, _)| broker::is_auto_vdisplay_op(op));
                 if eligible && !sess.policy.read_only {
-                    let spec = broker::default_auto_virtual_display_spec(
-                        &sess.config.clearinghouse,
-                        &package,
-                    );
-                    match sess.create_virtual_display(None, &spec, true).await {
-                        Ok(did) => {
-                            sess.set_active_display(Some(did));
-                            if let Err(err) = lease.attach_display(did).await {
-                                eprintln!(
-                                    "[papz-mobile ch] warning: failed to attach auto virtual display {did} to lease: {err}"
+                    // Auto virtual displays are Android-only (`papz-helper.dex`); skip on iOS
+                    // targets so `launch`/`snap`/`audit` do not emit a spurious warning.
+                    let target_platform = match ch_target_platform {
+                        Some(p) => Some(p),
+                        None => sess.resolve_target_platform(serial_hint.as_deref()).await,
+                    };
+                    if should_attempt_auto_virtual_display(target_platform) {
+                        let spec = broker::default_auto_virtual_display_spec(
+                            &sess.config.clearinghouse,
+                            &package,
+                        );
+                        match sess.create_virtual_display(None, &spec, true).await {
+                            Ok(did) => {
+                                sess.set_active_display(Some(did));
+                                if let Err(err) = lease.attach_display(did).await {
+                                    eprintln!(
+                                        "[papz-mobile ch] warning: failed to attach auto virtual display {did} to lease: {err}"
+                                    );
+                                }
+                                auto_vd = Some(did);
+                                // Standalone inspection commands do not launch the package themselves;
+                                // launch onto the freshly created virtual display so `snap`/`shot`/`audit`
+                                // captures the target app instead of an empty black display.
+                                let standalone_inspect = matches!(
+                                    cli.command,
+                                    Commands::Snap { .. }
+                                        | Commands::Shot { .. }
+                                        | Commands::Audit { .. }
                                 );
-                            }
-                            auto_vd = Some(did);
-                            // Standalone inspection commands do not launch the package themselves;
-                            // launch onto the freshly created virtual display so `snap`/`shot`/`audit`
-                            // captures the target app instead of an empty black display.
-                            let standalone_inspect = matches!(
-                                cli.command,
-                                Commands::Snap { .. }
-                                    | Commands::Shot { .. }
-                                    | Commands::Audit { .. }
-                            );
-                            if standalone_inspect {
-                                match sess.launch(None, Some(&package), None, None).await {
-                                    Ok(_) => {
-                                        tokio::time::sleep(std::time::Duration::from_millis(500))
+                                if standalone_inspect {
+                                    match sess.launch(None, Some(&package), None, None).await {
+                                        Ok(_) => {
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                500,
+                                            ))
                                             .await;
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "[papz-mobile ch] warning: auto-launch of {package} on virtual display {did} failed: {err}"
-                                        );
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[papz-mobile ch] warning: auto-launch of {package} on virtual display {did} failed: {err}"
+                                            );
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "[papz-mobile ch] warning: auto virtual display creation failed for {package} ({err}); continuing on Display 0"
-                            );
+                            Err(err) => {
+                                eprintln!(
+                                    "[papz-mobile ch] warning: auto virtual display creation failed for {package} ({err}); continuing on Display 0"
+                                );
+                            }
                         }
                     }
                 }
@@ -5403,18 +5416,24 @@ async fn wait_shutdown_signal() {
     }
 }
 
-/// Resolves a target Android device serial for Clearing House check-in without acquiring any
-/// local `MobileSession` advisory lock. Returns `None` if no unique online device is found
-/// so the underlying CLI command surfaces its normal ADB selection error.
-async fn resolve_broker_target_serial(
+/// Returns `true` when automatic Clearing House virtual-display provisioning should be attempted.
+/// Focus-isolated virtual displays are Android-only (`papz-helper.dex`), so iOS targets skip them.
+const fn should_attempt_auto_virtual_display(platform: Option<Platform>) -> bool {
+    !matches!(platform, Some(Platform::Ios))
+}
+
+/// Resolves a target device serial (and known platform, if already determined) for Clearing House
+/// check-in without acquiring any local `MobileSession` advisory lock. Returns `None` if no unique
+/// online device is found so the underlying CLI command surfaces its normal selection error.
+async fn resolve_broker_target(
     sess: &MobileSession,
     preferred: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, Option<Platform>)> {
     if let Some(serial) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(serial.to_string());
+        return Some((serial.to_string(), None));
     }
     if let Some(runner) = sess.ios_runner_override() {
-        return Some(format!("ios-runner:{runner}"));
+        return Some((format!("ios-runner:{runner}"), Some(Platform::Ios)));
     }
     let devices = sess.list_all_devices().await.ok()?;
     let mut online = devices
@@ -5424,7 +5443,18 @@ async fn resolve_broker_target_serial(
     if online.next().is_some() {
         return None;
     }
-    Some(first.serial)
+    Some((first.serial, Some(first.platform)))
+}
+
+/// Resolves a target device serial for Clearing House check-in without acquiring any local
+/// `MobileSession` advisory lock.
+async fn resolve_broker_target_serial(
+    sess: &MobileSession,
+    preferred: Option<&str>,
+) -> Option<String> {
+    resolve_broker_target(sess, preferred)
+        .await
+        .map(|(serial, _)| serial)
 }
 
 async fn run_ch_command(
@@ -10411,5 +10441,21 @@ mod tests {
         assert!(doc_json["empty_devices_hint"].as_str().unwrap().contains("--ios-runner"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_virtual_display_skips_ios_targets() {
+        assert!(!should_attempt_auto_virtual_display(Some(Platform::Ios)));
+        assert!(should_attempt_auto_virtual_display(Some(Platform::Android)));
+        assert!(should_attempt_auto_virtual_display(None));
+
+        let mut cfg = MobileConfig::default();
+        cfg.ios.runner_addr = Some("127.0.0.1:8468".to_string());
+        let sess = MobileSession::new(cfg, None).expect("session");
+        let resolved = resolve_broker_target(&sess, None).await;
+        assert_eq!(
+            resolved,
+            Some(("ios-runner:127.0.0.1:8468".to_string(), Some(Platform::Ios)))
+        );
     }
 }
