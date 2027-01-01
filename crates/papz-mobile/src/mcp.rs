@@ -2,14 +2,14 @@
 //!
 //! Invariant: `stdout` is strictly reserved for MCP JSON-RPC frames; all diagnostics go to `stderr`.
 //! Supports modular `--caps` profiles (`core` = 20 tools by default, plus opt-in `device`,
-//! `flutter`, `webview`, `media`, `perf`, or `all` = 35 tools) and `--mode code` (2-tool batch profile).
+//! `flutter`, `webview`, `media`, `perf`, or `all` = 37 tools) and `--mode code` (2-tool batch profile).
 
 use crate::session::MobileSession;
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use papz_mobile_core::{
     default_lease_store_path, parse_duration_secs, CidrSet, CropRegion, LeaseScope,
-    SessionLeaseStore, SwipeDirection,
+    SessionLeaseStore, SwipeDirection, VirtualDisplaySpec,
 };
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status, request_and_wait_lease,
@@ -751,6 +751,24 @@ fn device_tool_defs() -> Vec<Value> {
                 }
             }),
         ),
+        tool_def(
+            "mobile_virtual_display",
+            "Create, resize, destroy, list, bind (use), or clear focus-isolated Android virtual displays.",
+            json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "action": { "type": "string", "enum": ["create", "resize", "destroy", "list", "use", "clear"] },
+                    "width": { "type": "integer", "minimum": 128, "maximum": 4096 },
+                    "height": { "type": "integer", "minimum": 128, "maximum": 4096 },
+                    "density_dpi": { "type": "integer", "minimum": 72, "maximum": 640, "default": 420 },
+                    "name": { "type": "string" },
+                    "display_id": { "type": "integer", "minimum": 0 },
+                    "bind": { "type": "boolean", "default": true, "description": "Bind newly created virtual display as active session display (action=create)" }
+                }
+            }),
+        ),
     ]
 }
 
@@ -854,6 +872,22 @@ fn media_tool_defs() -> Vec<Value> {
                     "dark_mode": { "type": "boolean" },
                     "font_scale": { "type": "number" },
                     "list_webviews": { "type": "boolean" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_replay_save",
+            "Capture a hardware MediaCodec H.264 instant replay (.mp4) or redacted .papztrace bundle (video + screenshot + UI tree + crashes).",
+            json!({
+                "type": "object",
+                "required": ["out_path"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "out_path": { "type": "string" },
+                    "duration_secs": { "type": "integer", "default": 3, "minimum": 1, "maximum": 60 },
+                    "max_width": { "type": "integer", "default": 720, "minimum": 240, "maximum": 1920 },
+                    "fps": { "type": "integer", "default": 30, "minimum": 5, "maximum": 60 },
+                    "format": { "type": "string", "enum": ["mp4", "papztrace"], "default": "mp4" }
                 }
             }),
         ),
@@ -1057,6 +1091,9 @@ async fn dispatch_tool(
     match name {
         "mobile_device_ctl" => return Box::pin(dispatch_device_ctl(args, serial, session)).await,
         "mobile_files" => return Box::pin(dispatch_files(args, serial, session)).await,
+        "mobile_virtual_display" => {
+            return Box::pin(dispatch_virtual_display(args, serial, session)).await;
+        }
         "mobile_companion" | "mobile_paired_devices" => {
             return Box::pin(dispatch_companion(name, args, session)).await;
         }
@@ -1066,6 +1103,7 @@ async fn dispatch_tool(
         | "mobile_flutter_tree"
         | "mobile_flutter_reload"
         | "mobile_record_video"
+        | "mobile_replay_save"
         | "mobile_webview_forward"
         | "mobile_discover" => {
             return Box::pin(dispatch_ext_tool(name, args, serial, session)).await;
@@ -1763,6 +1801,131 @@ async fn dispatch_files(
     }
 }
 
+async fn dispatch_virtual_display(
+    args: &Value,
+    serial: Option<&str>,
+    session: &Arc<Mutex<MobileSession>>,
+) -> Result<Vec<Value>> {
+    let mut sess = session.lock().await;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required argument 'action'"))?;
+    match action {
+        "create" => {
+            let width = args
+                .get("width")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("create requires numeric 'width'"))? as u32;
+            let height = args
+                .get("height")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("create requires numeric 'height'"))? as u32;
+            let density_dpi = args
+                .get("density_dpi")
+                .and_then(Value::as_u64)
+                .unwrap_or(420) as u32;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("papz-vd-{width}x{height}"));
+            let bind = args.get("bind").and_then(Value::as_bool).unwrap_or(true);
+            let spec = VirtualDisplaySpec {
+                width,
+                height,
+                density_dpi,
+                name: name.clone(),
+            };
+            let display_id = sess.create_virtual_display(serial, &spec, bind).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "create",
+                "display_id": display_id,
+                "width": width,
+                "height": height,
+                "density_dpi": density_dpi,
+                "name": name,
+                "active_display_id": sess.active_display_id()
+            }))?)])
+        }
+        "resize" => {
+            let display_id = args
+                .get("display_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("resize requires numeric 'display_id'"))?
+                as u32;
+            let width = args
+                .get("width")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("resize requires numeric 'width'"))? as u32;
+            let height = args
+                .get("height")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("resize requires numeric 'height'"))? as u32;
+            let density_dpi = args
+                .get("density_dpi")
+                .and_then(Value::as_u64)
+                .unwrap_or(420) as u32;
+            sess.resize_virtual_display(serial, display_id, width, height, density_dpi)
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "resize",
+                "display_id": display_id,
+                "width": width,
+                "height": height,
+                "density_dpi": density_dpi
+            }))?)])
+        }
+        "destroy" => {
+            let display_id = args
+                .get("display_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("destroy requires numeric 'display_id'"))?
+                as u32;
+            sess.destroy_virtual_display(serial, display_id).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "destroy",
+                "display_id": display_id,
+                "active_display_id": sess.active_display_id()
+            }))?)])
+        }
+        "list" => {
+            let displays = sess.list_virtual_displays(serial).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "active_display_id": sess.active_display_id(),
+                "displays": displays
+            }))?)])
+        }
+        "use" => {
+            let display_id = args
+                .get("display_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("use requires numeric 'display_id'"))? as u32;
+            sess.set_active_display(Some(display_id));
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "use",
+                "active_display_id": sess.active_display_id()
+            }))?)])
+        }
+        "clear" => {
+            sess.set_active_display(None);
+            Ok(vec![text_block(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "action": "clear",
+                "active_display_id": sess.active_display_id()
+            }))?)])
+        }
+        other => Err(anyhow!(
+            "unknown mobile_virtual_display action '{other}' (expected create, resize, destroy, list, use, or clear)"
+        )),
+    }
+}
+
 async fn dispatch_companion(
     name: &str,
     args: &Value,
@@ -2038,6 +2201,45 @@ async fn dispatch_ext_tool(
                 .await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&outcome)?)])
         }
+        "mobile_replay_save" => {
+            let out_path = args
+                .get("out_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required argument 'out_path'"))?;
+            let duration_secs = args
+                .get("duration_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(3);
+            let max_width = args
+                .get("max_width")
+                .and_then(Value::as_u64)
+                .unwrap_or(720) as u32;
+            let fps = args.get("fps").and_then(Value::as_u64).unwrap_or(30) as u32;
+            let fmt = args
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("mp4");
+            let as_trace = match fmt.to_ascii_lowercase().as_str() {
+                "mp4" => false,
+                "papztrace" => true,
+                other => {
+                    bail!(
+                        "invalid mobile_replay_save format '{other}' (expected 'mp4' or 'papztrace')"
+                    );
+                }
+            };
+            let outcome = sess
+                .save_replay(
+                    serial,
+                    Path::new(out_path),
+                    duration_secs,
+                    max_width,
+                    fps,
+                    as_trace,
+                )
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&outcome)?)])
+        }
         "mobile_webview_forward" => {
             let socket = args.get("socket").and_then(Value::as_str);
             let local_port = args
@@ -2224,7 +2426,7 @@ mod tests {
         );
         assert_eq!(core_tools.len(), 20);
 
-        // `all` profile includes every group (20 core + 3 device + 2 flutter + 1 webview + 3 media + 6 perf = 35).
+        // `all` profile includes every group (20 core + 4 device + 2 flutter + 1 webview + 4 media + 6 perf = 37).
         let all_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
             &sess,
@@ -2237,7 +2439,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(all_tools.len(), 35);
+        assert_eq!(all_tools.len(), 37);
         let all_names: Vec<&str> = all_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -2250,12 +2452,14 @@ mod tests {
             "mobile_device_ctl",
             "mobile_files",
             "mobile_install",
+            "mobile_virtual_display",
             "mobile_flutter_tree",
             "mobile_flutter_reload",
             "mobile_webview_forward",
             "mobile_visual_diff",
             "mobile_record_video",
             "mobile_display",
+            "mobile_replay_save",
             "mobile_perf_jank",
             "mobile_perf_startup",
             "mobile_perf_meminfo",
@@ -2310,7 +2514,21 @@ mod tests {
         assert!(
             combo.core && combo.device && combo.flutter && !combo.webview && !combo.media && !combo.perf
         );
-        assert_eq!(tool_defs_for_caps(combo).len(), 25);
+        assert_eq!(tool_defs_for_caps(combo).len(), 26);
+
+        let device_only = McpCapabilities::parse("device").unwrap();
+        let device_tools = tool_defs_for_caps(device_only);
+        assert_eq!(device_tools.len(), 4);
+        assert!(device_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_virtual_display"));
+
+        let media_only = McpCapabilities::parse("media").unwrap();
+        let media_tools = tool_defs_for_caps(media_only);
+        assert_eq!(media_tools.len(), 4);
+        assert!(media_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_replay_save"));
 
         let perf_combo = McpCapabilities::parse("core,perf").unwrap();
         assert!(perf_combo.core && perf_combo.perf && !perf_combo.device);
@@ -2322,6 +2540,7 @@ mod tests {
 
         let all = McpCapabilities::parse("all").unwrap();
         assert_eq!(all, McpCapabilities::all());
+        assert_eq!(tool_defs_for_caps(all).len(), 37);
 
         assert!(McpCapabilities::parse("core,bogus").is_err());
     }

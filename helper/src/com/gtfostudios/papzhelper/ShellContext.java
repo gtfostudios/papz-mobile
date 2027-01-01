@@ -1,22 +1,28 @@
 package com.gtfostudios.papzhelper;
 
+import android.app.Application;
+import android.app.Instrumentation;
 import android.content.AttributionSource;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.pm.ApplicationInfo;
 import android.os.Build;
 import android.os.Process;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.List;
 
 /**
  * Clean-room {@code com.android.shell} {@link ContextWrapper} bootstrap for {@code app_process}
  * running under ADB {@code shell} UID (2000).
  *
- * <p>Provides valid package attribution ({@code com.android.shell}) and {@link AttributionSource}
- * on Android 12+ so system services such as {@code ClipboardManager} and {@code InputMethodManager}
- * work without root or an installed APK. Every reflection hook degrades safely across API 26–36.
+ * <p>Provides valid package attribution ({@code com.android.shell}), {@link AttributionSource}
+ * (API 31+), and full {@code ActivityThread} initialization ({@code mSystemThread},
+ * {@code mConfigurationController}, {@code mBoundApplication}, {@code mInitialApplication}) so
+ * {@code DisplayManager}, {@code ClipboardManager}, {@code InputMethodManager}, and
+ * {@code AudioPolicy} work across Android API 26–37 without root or an installed APK.
  */
 final class ShellContext extends ContextWrapper {
     static final String SHELL_PACKAGE = "com.android.shell";
@@ -46,7 +52,9 @@ final class ShellContext extends ContextWrapper {
 
     /**
      * Initializes an {@code ActivityThread} system context and wraps it with {@code ShellContext}.
-     * Returns {@code null} (never throws) if the platform blocks reflection.
+     * Populates {@code mConfigurationController}, {@code mBoundApplication}, and
+     * {@code mInitialApplication} cleanly for Android 17 (API 37) compatibility while degrading
+     * safely on older Android releases. Returns {@code null} (never throws) on failure.
      */
     static ShellContext bootstrap() {
         try {
@@ -80,11 +88,6 @@ final class ShellContext extends ContextWrapper {
                         curField.setAccessible(true);
                         curField.set(null, activityThread);
                     } catch (Throwable ignored) {}
-                    try {
-                        Field sysField = atClass.getDeclaredField("mSystemThread");
-                        sysField.setAccessible(true);
-                        sysField.setBoolean(activityThread, true);
-                    } catch (Throwable ignored) {}
                 } catch (Throwable ignored) {}
             }
 
@@ -92,16 +95,115 @@ final class ShellContext extends ContextWrapper {
                 return null;
             }
 
+            // 4. Mark mSystemThread = true and ensure mConfigurationController (API 31+) exists.
+            try {
+                Field sysField = atClass.getDeclaredField("mSystemThread");
+                sysField.setAccessible(true);
+                sysField.setBoolean(activityThread, true);
+            } catch (Throwable ignored) {}
+
+            ensureConfigurationController(atClass, activityThread);
+            ensureBoundApplication(atClass, activityThread);
+
+            // 5. Obtain system context and wrap with ShellContext.
             Method getSysCtx = atClass.getDeclaredMethod("getSystemContext");
             getSysCtx.setAccessible(true);
             Context base = (Context) getSysCtx.invoke(activityThread);
             if (base == null) {
                 return null;
             }
-            return new ShellContext(base);
+            ShellContext shell = new ShellContext(base);
+
+            // 6. Populate ActivityThread.mInitialApplication so API 37 AudioPolicy/Context checks succeed.
+            ensureInitialApplication(atClass, activityThread, shell);
+            return shell;
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static void ensureConfigurationController(Class<?> atClass, Object activityThread) {
+        try {
+            Field ccField = atClass.getDeclaredField("mConfigurationController");
+            ccField.setAccessible(true);
+            if (ccField.get(activityThread) != null) {
+                return;
+            }
+            Class<?> ccClass = ccField.getType();
+            Constructor<?> ccCtor = ccClass.getDeclaredConstructor(atClass);
+            ccCtor.setAccessible(true);
+            ccField.set(activityThread, ccCtor.newInstance(activityThread));
+        } catch (Throwable ignored) {}
+    }
+
+    private static void ensureBoundApplication(Class<?> atClass, Object activityThread) {
+        try {
+            Field boundField = atClass.getDeclaredField("mBoundApplication");
+            boundField.setAccessible(true);
+            Object bindData = boundField.get(activityThread);
+            if (bindData == null) {
+                Class<?> bindDataClass = boundField.getType();
+                Constructor<?> ctor = bindDataClass.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                bindData = ctor.newInstance();
+                boundField.set(activityThread, bindData);
+            }
+
+            try {
+                Field procField = bindData.getClass().getDeclaredField("processName");
+                procField.setAccessible(true);
+                procField.set(bindData, SHELL_PACKAGE);
+            } catch (Throwable ignored) {}
+
+            Field appInfoField = bindData.getClass().getDeclaredField("appInfo");
+            appInfoField.setAccessible(true);
+            ApplicationInfo appInfo = (ApplicationInfo) appInfoField.get(bindData);
+            if (appInfo == null) {
+                appInfo = new ApplicationInfo();
+                appInfoField.set(bindData, appInfo);
+            }
+            appInfo.packageName = SHELL_PACKAGE;
+            appInfo.processName = SHELL_PACKAGE;
+            appInfo.uid = Process.SHELL_UID;
+            if (appInfo.targetSdkVersion == 0) {
+                appInfo.targetSdkVersion = Build.VERSION.SDK_INT;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void ensureInitialApplication(Class<?> atClass, Object activityThread, Context shell) {
+        try {
+            Field initAppField = atClass.getDeclaredField("mInitialApplication");
+            initAppField.setAccessible(true);
+            Application app = null;
+            try {
+                app = Instrumentation.newApplication(Application.class, shell);
+            } catch (Throwable ignored) {
+                try {
+                    app = new Application();
+                    Method attach = Application.class.getDeclaredMethod("attach", Context.class);
+                    attach.setAccessible(true);
+                    attach.invoke(app, shell);
+                } catch (Throwable ignored2) {
+                    app = null;
+                }
+            }
+            if (app != null) {
+                initAppField.set(activityThread, app);
+                try {
+                    Field allAppsField = atClass.getDeclaredField("mAllApplications");
+                    allAppsField.setAccessible(true);
+                    Object listObj = allAppsField.get(activityThread);
+                    if (listObj instanceof List) {
+                        List<Object> allApps = (List<Object>) listObj;
+                        if (!allApps.contains(app)) {
+                            allApps.add(app);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
     }
 
     @Override

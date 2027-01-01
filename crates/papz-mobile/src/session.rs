@@ -4,13 +4,16 @@
 //! `UiSnapshot` state (for `diff: true` and `tap(ref_id)`), and `dHash` settle waits.
 
 use anyhow::{anyhow, bail, Context, Result};
-use papz_mobile_adb::{AdbClient, AndroidDevice, DeviceNotification, HelperEvent};
+use papz_mobile_adb::{
+    AdbClient, AndroidDevice, DeviceNotification, HelperEvent, VirtualDisplayInfo,
+};
 use papz_mobile_core::{
     atomic_write_file, default_lease_store_path, default_local_approver_key_path,
     ensure_confined_output_path, now_unix_secs, CidrSet, CoordScaleHint, CrashEntry, CropRegion,
-    DeviceDetails, DeviceInfo, DeviceLease, DeviceState, GfxStats, LeaseScope, LocalApproverKey,
-    MemInfoMetrics, MobileConfig, MobileKey, PolicyGuard, Rect, SessionLeaseStore, StartupMetrics,
-    SwipeDirection, SystemHealth, TrustedApprover, UiNode, UiSnapshot,
+    DeviceDetails, DeviceDriver, DeviceInfo, DeviceLease, DeviceState, GfxStats, LeaseScope,
+    LocalApproverKey, MemInfoMetrics, MobileConfig, MobileKey, PolicyGuard, Rect,
+    SessionLeaseStore, StartupMetrics, SwipeDirection, SystemHealth, TrustedApprover, UiNode,
+    UiSnapshot, VideoStreamConfig, VirtualDisplaySpec,
 };
 use papz_mobile_flutter::{
     connect_via_adb, format_widget_tree, FlutterVmSummary, FlutterWidgetNode, HotReloadReport,
@@ -18,6 +21,9 @@ use papz_mobile_flutter::{
 use papz_mobile_media::watch::{
     default_takeover_state_path, read_takeover_state, request_takeover_file, resolve_takeover_file,
     TakeoverState,
+};
+use papz_mobile_media::{
+    mux_h264_mp4, mux_h264_mp4_to_file, write_papztrace, GopRingBuffer, PapzTraceBundle, Pmv1Packet,
 };
 use papz_mobile_proto::{
     default_paired_store_path, fetch_companion_status, PairedDeviceStore,
@@ -40,9 +46,13 @@ pub struct MobileSession {
     pub adb: AdbClient,
     active_serial: Option<String>,
     active_lease: Option<DeviceLease>,
+    active_display_id: Option<u32>,
     last_snapshot: Option<UiSnapshot>,
     last_density_dpi: Option<u32>,
     last_event_seq: u64,
+    last_vd_frame_seq: u64,
+    last_vd_webp: Option<EncodedImage>,
+    last_vd_webp_key: Option<(u32, u32, u8)>,
 }
 
 impl MobileSession {
@@ -56,15 +66,180 @@ impl MobileSession {
             adb,
             active_serial: preferred_serial,
             active_lease: None,
+            active_display_id: None,
             last_snapshot: None,
             last_density_dpi: None,
             last_event_seq: 0,
+            last_vd_frame_seq: 0,
+            last_vd_webp: None,
+            last_vd_webp_key: None,
         })
     }
 
     #[must_use]
     pub fn last_snapshot(&self) -> Option<&UiSnapshot> {
         self.last_snapshot.as_ref()
+    }
+
+    /// Returns the currently bound display ID (`None` = physical Display 0).
+    #[must_use]
+    pub const fn active_display_id(&self) -> Option<u32> {
+        self.active_display_id
+    }
+
+    /// Binds or clears the active display target (`Some(id)` for a virtual display, `None` for Display 0).
+    pub fn set_active_display(&mut self, display_id: Option<u32>) {
+        if self.active_display_id != display_id {
+            self.active_display_id = display_id;
+            self.last_snapshot = None;
+            self.invalidate_vd_frame_cache();
+        }
+    }
+
+    fn invalidate_vd_frame_cache(&mut self) {
+        self.last_vd_frame_seq = 0;
+        self.last_vd_webp = None;
+        self.last_vd_webp_key = None;
+    }
+
+    /// Creates a focus-isolated virtual display on the active device (optionally binding it).
+    pub async fn create_virtual_display(
+        &mut self,
+        serial_override: Option<&str>,
+        spec: &VirtualDisplaySpec,
+        bind: bool,
+    ) -> Result<u32> {
+        validate_virtual_display_spec(spec)?;
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("create_virtual_display", &dev)
+            .await?;
+        let id = dev.create_virtual_display(spec).await?;
+        if bind {
+            self.set_active_display(Some(id));
+        }
+        Ok(id)
+    }
+
+    /// Resizes a helper-managed virtual display and invalidates cached frames if bound.
+    pub async fn resize_virtual_display(
+        &mut self,
+        serial_override: Option<&str>,
+        display_id: u32,
+        width: u32,
+        height: u32,
+        density_dpi: u32,
+    ) -> Result<()> {
+        validate_virtual_display_bounds(width, height, density_dpi)?;
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("resize_virtual_display", &dev)
+            .await?;
+        dev.resize_virtual_display(display_id, width, height, density_dpi)
+            .await?;
+        if self.active_display_id == Some(display_id) {
+            self.last_snapshot = None;
+            self.invalidate_vd_frame_cache();
+        }
+        Ok(())
+    }
+
+    /// Destroys a helper-managed virtual display and unbinds it if currently active.
+    pub async fn destroy_virtual_display(
+        &mut self,
+        serial_override: Option<&str>,
+        display_id: u32,
+    ) -> Result<()> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_mutation_policy("destroy_virtual_display", &dev)
+            .await?;
+        dev.destroy_virtual_display(display_id).await?;
+        if self.active_display_id == Some(display_id) {
+            self.active_display_id = None;
+            self.last_snapshot = None;
+            self.invalidate_vd_frame_cache();
+        }
+        Ok(())
+    }
+
+    /// Lists all active virtual displays managed by `papz-helper.dex`.
+    pub async fn list_virtual_displays(
+        &mut self,
+        serial_override: Option<&str>,
+    ) -> Result<Vec<VirtualDisplayInfo>> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("list_virtual_displays", &dev)
+            .await?;
+        Ok(dev.list_virtual_displays().await?)
+    }
+
+    /// Resolves `(width, height, optional_dpi)` for the active display (virtual display or Display 0).
+    async fn resolve_display_geometry(&self, dev: &AndroidDevice) -> (u32, u32, Option<u32>) {
+        if let Some(did) = self.active_display_id {
+            if let Ok(list) = dev.list_virtual_displays().await {
+                if let Some(vd) = list.into_iter().find(|d| d.display_id == did) {
+                    return (vd.width, vd.height, Some(vd.density_dpi));
+                }
+            }
+        }
+        let (w, h) = dev.screen_size().await.unwrap_or((0, 0));
+        (w, h, None)
+    }
+
+    /// Smart-diff push `ImageReader` WebP capture for virtual displays (`<2ms` `UNCHANGED` fast path).
+    async fn capture_virtual_display_webp(
+        &mut self,
+        dev: &AndroidDevice,
+        display_id: u32,
+        quality: u8,
+        max_dim: u32,
+    ) -> Result<EncodedImage> {
+        let cache_key = (display_id, max_dim, quality);
+        let if_newer = if self.last_vd_webp_key == Some(cache_key) && self.last_vd_webp.is_some() {
+            self.last_vd_frame_seq
+        } else {
+            0
+        };
+
+        let frame = dev
+            .screencap_webp_if_newer(Some(display_id), quality, max_dim, if_newer)
+            .await?;
+        if frame.unchanged {
+            if let Some(cached) = &self.last_vd_webp {
+                return Ok(cached.clone());
+            }
+            // Cache miss despite UNCHANGED: re-fetch unconditionally with seq=0.
+            let fresh = dev
+                .screencap_webp_if_newer(Some(display_id), quality, max_dim, 0)
+                .await?;
+            let bytes = fresh
+                .webp
+                .ok_or_else(|| anyhow!("virtual display screencap returned no WebP bytes"))?;
+            let (mut w, mut h) = parse_webp_dimensions(&bytes).unwrap_or((0, 0));
+            if w == 0 || h == 0 {
+                let (dw, dh, _) = self.resolve_display_geometry(dev).await;
+                w = dw;
+                h = dh;
+            }
+            let img = wrap_preencoded_webp(w, h, bytes);
+            self.last_vd_frame_seq = fresh.seq;
+            self.last_vd_webp = Some(img.clone());
+            self.last_vd_webp_key = Some(cache_key);
+            return Ok(img);
+        }
+
+        let bytes = frame
+            .webp
+            .ok_or_else(|| anyhow!("virtual display screencap returned empty WebP payload"))?;
+        let (mut w, mut h) = parse_webp_dimensions(&bytes).unwrap_or((0, 0));
+        if w == 0 || h == 0 {
+            let (dw, dh, _) = self.resolve_display_geometry(dev).await;
+            w = dw;
+            h = dh;
+        }
+        let img = wrap_preencoded_webp(w, h, bytes);
+        self.last_vd_frame_seq = frame.seq;
+        self.last_vd_webp = Some(img.clone());
+        self.last_vd_webp_key = Some(cache_key);
+        Ok(img)
     }
 
     pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>> {
@@ -121,6 +296,7 @@ impl MobileSession {
             self.last_snapshot = None;
             self.last_density_dpi = None;
             self.last_event_seq = 0;
+            self.invalidate_vd_frame_cache();
         }
         self.active_serial = Some(chosen.serial.clone());
         self.sync_active_session_lease(&chosen.serial);
@@ -277,9 +453,12 @@ impl MobileSession {
     ) -> Result<(UiSnapshot, String)> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_read_policy("snapshot", &dev).await?;
-        let (sw, sh) = dev.screen_size().await.unwrap_or((0, 0));
-        let xml = dev.dump_ui_xml().await?;
-        let snap = parse_android_ui_xml(
+        let (sw, sh, _) = self.resolve_display_geometry(&dev).await;
+        let xml = match self.active_display_id {
+            Some(did) => dev.dump_ui_xml_on_display(did).await?,
+            None => dev.dump_ui_xml().await?,
+        };
+        let mut snap = parse_android_ui_xml(
             &xml,
             &self.policy,
             ParseUiOptions {
@@ -288,6 +467,9 @@ impl MobileSession {
                 include_all,
             },
         )?;
+        if let Some(did) = self.active_display_id {
+            snap.display_id = Some(did);
+        }
 
         let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
         let formatted = if diff {
@@ -300,7 +482,7 @@ impl MobileSession {
             format_snapshot(&snap, limit)
         };
         self.last_snapshot = Some(snap.clone());
-        save_cached_snapshot(dev.serial(), &snap);
+        save_cached_snapshot(dev.serial(), self.active_display_id, &snap);
         Ok((snap, formatted))
     }
 
@@ -340,8 +522,11 @@ impl MobileSession {
         }
 
         // 2. Capture fresh accessibility snapshot; re-read once after 180ms if mid-transition.
-        let (sw, sh) = dev.screen_size().await.unwrap_or((0, 0));
-        let xml = dev.dump_ui_xml().await?;
+        let (sw, sh, _) = self.resolve_display_geometry(&dev).await;
+        let xml = match self.active_display_id {
+            Some(did) => dev.dump_ui_xml_on_display(did).await?,
+            None => dev.dump_ui_xml().await?,
+        };
         let mut snap = parse_android_ui_xml(
             &xml,
             &self.policy,
@@ -353,7 +538,11 @@ impl MobileSession {
         )?;
         if snap.nodes.len() <= 2 && snap.blocking_dialog.is_none() {
             tokio::time::sleep(Duration::from_millis(180)).await;
-            if let Ok(retry_xml) = dev.dump_ui_xml().await {
+            let retry_res = match self.active_display_id {
+                Some(did) => dev.dump_ui_xml_on_display(did).await,
+                None => dev.dump_ui_xml().await,
+            };
+            if let Ok(retry_xml) = retry_res {
                 if let Ok(retry_snap) = parse_android_ui_xml(
                     &retry_xml,
                     &self.policy,
@@ -367,9 +556,12 @@ impl MobileSession {
                 }
             }
         }
+        if let Some(did) = self.active_display_id {
+            snap.display_id = Some(did);
+        }
 
         self.last_snapshot = Some(snap.clone());
-        save_cached_snapshot(dev.serial(), &snap);
+        save_cached_snapshot(dev.serial(), self.active_display_id, &snap);
 
         // 3. Build UTF-8 byte-smallest delta (diff vs full) and merge up to 3 unique sanitized toasts.
         let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
@@ -391,7 +583,7 @@ impl MobileSession {
     /// Resolves a semantic ref (`e12` / `12`) from memory or from the cross-process CLI ref cache.
     fn resolve_cached_ref_node(&mut self, serial: &str, ref_id: &str) -> Result<UiNode> {
         if self.last_snapshot.is_none() {
-            if let Some(cached) = load_cached_snapshot(serial) {
+            if let Some(cached) = load_cached_snapshot(serial, self.active_display_id) {
                 self.last_snapshot = Some(cached);
             }
         }
@@ -619,19 +811,20 @@ impl MobileSession {
     ) -> Result<Vec<u8>> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_read_policy("screenshot", &dev).await?;
+        let display_id = self.active_display_id;
         if !wait_settle {
-            return dev.screencap_png().await.context("screencap failed");
+            return grab_raw_png(&dev, display_id).await;
         }
 
         let quiet = Duration::from_millis(self.config.capture.settle_quiet_ms);
         let deadline = Instant::now() + Duration::from_millis(self.config.capture.settle_timeout_ms);
         let max_hamming = self.config.capture.settle_max_hamming;
 
-        let mut latest = dev.screencap_png().await.context("screencap failed")?;
+        let mut latest = grab_raw_png(&dev, display_id).await?;
         let mut prev_hash = compute_dhash(&latest).unwrap_or_default();
         while Instant::now() < deadline {
             tokio::time::sleep(quiet).await;
-            let next = dev.screencap_png().await.context("screencap failed")?;
+            let next = grab_raw_png(&dev, display_id).await?;
             let next_hash = compute_dhash(&next).unwrap_or_default();
             let dist = dhash_distance(&prev_hash, &next_hash);
             latest = next;
@@ -643,8 +836,8 @@ impl MobileSession {
         Ok(latest)
     }
 
-    /// Captures and encodes a screenshot (on-device `SCREENCAP_WEBP` fast-path -> `piccy` fallback),
-    /// optionally writing safely to disk.
+    /// Captures and encodes a screenshot (virtual-display smart-diff WebP -> on-device `SCREENCAP_WEBP`
+    /// fast-path -> `piccy` fallback), optionally writing safely to disk.
     pub async fn screenshot(
         &mut self,
         serial_override: Option<&str>,
@@ -660,17 +853,29 @@ impl MobileSession {
         let qual = quality.unwrap_or(self.config.capture.default_quality);
         let max_dim = max_dimension.unwrap_or(self.config.capture.default_max_dimension);
 
-        // Fast path for WebP: downscale + compress directly on-device via `papz-helper.dex`
-        // (~25 KB over Wireless ADB vs ~2 MB raw PNG).
+        // Fast path for WebP: virtual displays use push ImageReader smart-diff (`UNCHANGED` <2ms),
+        // physical Display 0 uses on-device `SCREENCAP_WEBP` (~25 KB over Wi-Fi vs ~2 MB raw PNG).
         let encoded = if !wait_settle && !fmt.eq_ignore_ascii_case("png") {
             let dev = self.active_device(serial_override).await?;
             self.enforce_read_policy("screenshot", &dev).await?;
-            let _ = dev.ensure_helper().await;
-            if let Ok((w, h, webp)) = dev.helper_screencap_webp(max_dim, qual).await {
-                wrap_preencoded_webp(w, h, webp)
+            if let Some(did) = self.active_display_id {
+                if let Ok(img) = self
+                    .capture_virtual_display_webp(&dev, did, qual, max_dim)
+                    .await
+                {
+                    img
+                } else {
+                    let raw_png = self.capture_raw_png(serial_override, false).await?;
+                    encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+                }
             } else {
-                let raw_png = self.capture_raw_png(serial_override, false).await?;
-                encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+                let _ = dev.ensure_helper().await;
+                if let Ok((w, h, webp)) = dev.helper_screencap_webp(max_dim, qual).await {
+                    wrap_preencoded_webp(w, h, webp)
+                } else {
+                    let raw_png = self.capture_raw_png(serial_override, false).await?;
+                    encode_for_agent(&raw_png, &fmt, qual, max_dim)?
+                }
             }
         } else {
             let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
@@ -719,26 +924,47 @@ impl MobileSession {
         // Fast path for uncropped WebP when screen dimensions are available on-device.
         let (encoded, hint) =
             if crop_rect.is_none() && !wait_settle && !fmt.eq_ignore_ascii_case("png") {
-                let _ = dev.ensure_helper().await;
-                if let (Ok((mut orig_w, mut orig_h)), Ok((w, h, webp))) = (
-                    dev.screen_size().await,
-                    dev.helper_screencap_webp(max_dim, qual).await,
-                ) {
-                    if orig_w > 0 && orig_h > 0 {
-                        // Account for landscape rotation where captured image swaps orientation vs wm size.
-                        if (orig_w > orig_h) != (w > h) {
-                            std::mem::swap(&mut orig_w, &mut orig_h);
+                if let Some(did) = self.active_display_id {
+                    let (mut orig_w, mut orig_h, _) = self.resolve_display_geometry(&dev).await;
+                    if let Ok(img) = self
+                        .capture_virtual_display_webp(&dev, did, qual, max_dim)
+                        .await
+                    {
+                        if orig_w == 0 || orig_h == 0 {
+                            orig_w = img.width;
+                            orig_h = img.height;
                         }
-                        let img = wrap_preencoded_webp(w, h, webp);
-                        let hint = compute_coord_scale_hint(orig_w, orig_h, img.width, img.height, None);
+                        let hint =
+                            compute_coord_scale_hint(orig_w, orig_h, img.width, img.height, None);
                         (img, hint)
                     } else {
                         let raw_png = self.capture_raw_png(serial_override, false).await?;
                         crop_and_prepare_screenshot(&raw_png, None, &fmt, qual, max_dim)?
                     }
                 } else {
-                    let raw_png = self.capture_raw_png(serial_override, false).await?;
-                    crop_and_prepare_screenshot(&raw_png, None, &fmt, qual, max_dim)?
+                    let _ = dev.ensure_helper().await;
+                    if let (Ok((mut orig_w, mut orig_h)), Ok((w, h, webp))) = (
+                        dev.screen_size().await,
+                        dev.helper_screencap_webp(max_dim, qual).await,
+                    ) {
+                        if orig_w > 0 && orig_h > 0 {
+                            // Account for landscape rotation where captured image swaps orientation vs wm size.
+                            if (orig_w > orig_h) != (w > h) {
+                                std::mem::swap(&mut orig_w, &mut orig_h);
+                            }
+                            let img = wrap_preencoded_webp(w, h, webp);
+                            let hint = compute_coord_scale_hint(
+                                orig_w, orig_h, img.width, img.height, None,
+                            );
+                            (img, hint)
+                        } else {
+                            let raw_png = self.capture_raw_png(serial_override, false).await?;
+                            crop_and_prepare_screenshot(&raw_png, None, &fmt, qual, max_dim)?
+                        }
+                    } else {
+                        let raw_png = self.capture_raw_png(serial_override, false).await?;
+                        crop_and_prepare_screenshot(&raw_png, None, &fmt, qual, max_dim)?
+                    }
                 }
             } else {
                 let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
@@ -804,7 +1030,20 @@ impl MobileSession {
             .resolve_target_coords(serial_override, &serial, ref_id, selector, coords, action_name)
             .await?;
 
-        if double_tap {
+        if let Some(did) = self.active_display_id {
+            if double_tap {
+                dev.double_tap_on_display(x, y, did).await?;
+            } else if let Some(ms) = long_press_ms {
+                let hold = ms.clamp(250, 5_000);
+                if dev.ensure_helper().await.is_err()
+                    || dev.helper_tap_on_display(x, y, hold, did).await.is_err()
+                {
+                    dev.swipe_on_display(x, y, x, y, hold, did).await?;
+                }
+            } else {
+                dev.tap_on_display(x, y, did).await?;
+            }
+        } else if double_tap {
             dev.double_tap(x, y).await?;
         } else if let Some(ms) = long_press_ms {
             dev.long_press(x, y, ms).await?;
@@ -934,9 +1173,14 @@ impl MobileSession {
                 );
             }
 
-            let (w, h) = dev.screen_size().await.unwrap_or((1080, 2400));
+            let (w, h, _) = self.resolve_display_geometry(&dev).await;
+            let (w, h) = if w > 0 && h > 0 { (w, h) } else { (1080, 2400) };
             let (x1, y1, x2, y2) = direction.endpoints(w, h);
-            dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+            if let Some(did) = self.active_display_id {
+                dev.swipe_on_display(x1, y1, x2, y2, duration_ms, did).await?;
+            } else {
+                dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+            }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
 
@@ -956,6 +1200,28 @@ impl MobileSession {
         let dev = self.active_device(serial_override).await?;
         self.enforce_mutation_policy("type", &dev).await?;
         let serial = dev.serial().to_string();
+
+        if let Some(did) = self.active_display_id {
+            if ref_id.is_some() || selector.is_some() {
+                let (x, y) = self
+                    .resolve_target_coords(serial_override, &serial, ref_id, selector, None, "type")
+                    .await?;
+                dev.tap_on_display(x, y, did).await?;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            if dev.ensure_helper().await.is_err()
+                || dev
+                    .helper_type_utf8_on_display(text, clear, did)
+                    .await
+                    .is_err()
+            {
+                DeviceDriver::input_text(&dev, text, Some(did)).await?;
+            }
+            if submit {
+                dev.key_on_display(MobileKey::Enter, did).await?;
+            }
+            return Ok(());
+        }
 
         if ref_id.is_some() || selector.is_some() {
             let (x, y) = self
@@ -1030,12 +1296,17 @@ impl MobileSession {
         let (x1, y1, x2, y2) = if let Some(c) = coords {
             c
         } else if let Some(dir) = direction {
-            let (w, h) = dev.screen_size().await.unwrap_or((1080, 2400));
+            let (w, h, _) = self.resolve_display_geometry(&dev).await;
+            let (w, h) = if w > 0 && h > 0 { (w, h) } else { (1080, 2400) };
             dir.endpoints(w, h)
         } else {
             bail!("swipe requires either direction (up|down|left|right) or explicit x1,y1,x2,y2");
         };
-        dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+        if let Some(did) = self.active_display_id {
+            dev.swipe_on_display(x1, y1, x2, y2, duration_ms, did).await?;
+        } else {
+            dev.swipe(x1, y1, x2, y2, duration_ms).await?;
+        }
         Ok((x1, y1, x2, y2))
     }
 
@@ -1048,7 +1319,11 @@ impl MobileSession {
             .ok_or_else(|| anyhow!("unknown key '{key_name}' (try back, home, recents, enter, del, power, or numeric keycode)"))?;
         let dev = self.active_device(serial_override).await?;
         self.enforce_mutation_policy("key", &dev).await?;
-        dev.key_event(key).await?;
+        if let Some(did) = self.active_display_id {
+            dev.key_on_display(key, did).await?;
+        } else {
+            dev.key_event(key).await?;
+        }
         Ok(key)
     }
 
@@ -1064,6 +1339,13 @@ impl MobileSession {
             .check_scoped_action("launch", LeaseScope::Control, package)
             .map_err(|e| anyhow!("{e}"))?;
         if let Some(pkg) = package {
+            if let Some(did) = self.active_display_id {
+                return Ok(dev
+                    .launch_on_display(pkg, activity, did)
+                    .await?
+                    .trim()
+                    .to_string());
+            }
             return Ok(dev.launch_app(pkg, activity).await?.trim().to_string());
         }
         if let Some(link) = uri {
@@ -1545,7 +1827,10 @@ impl MobileSession {
         include_wcag: bool,
     ) -> Result<MobileAuditReport> {
         let dev = self.active_device(serial_override).await?;
-        let dpi = if let Some(cached) = self.last_density_dpi {
+        let (sw, sh, vd_dpi) = self.resolve_display_geometry(&dev).await;
+        let dpi = if let Some(d) = vd_dpi {
+            d
+        } else if let Some(cached) = self.last_density_dpi {
             cached
         } else {
             let d = dev.screen_density().await.unwrap_or(420);
@@ -1554,7 +1839,6 @@ impl MobileSession {
         };
         let (snap, _) = self.snapshot(serial_override, false, false, None).await?;
         if include_wcag {
-            let (sw, sh) = dev.screen_size().await.unwrap_or((0, 0));
             let raw_png = self.capture_raw_png(serial_override, false).await?;
             Ok(audit_mobile_ui_with_screenshot(
                 &snap,
@@ -1812,9 +2096,132 @@ impl MobileSession {
         })
     }
 
-    /// Runs an automated mobile QA sweep across (light/dark) × font_scales, disabling global
-    /// animations during the sweep, emitting a `piccy` contact sheet PNG + standalone zero-CDN
-    /// HTML5 QA report, and always restoring display + animation scales afterward.
+    /// Captures hardware MediaCodec H.264 video via `papz-helper.dex` into a `GopRingBuffer` for
+    /// `duration_secs` and writes either a playable `.mp4` or a redacted `.papztrace` bundle.
+    pub async fn save_replay(
+        &mut self,
+        serial_override: Option<&str>,
+        out_path: &Path,
+        duration_secs: u64,
+        max_width: u32,
+        fps: u32,
+        as_trace: bool,
+    ) -> Result<ReplaySaveOutcome> {
+        let dev = self.active_device(serial_override).await?;
+        self.enforce_read_policy("replay", &dev).await?;
+        let serial = dev.serial().to_string();
+
+        let dur = duration_secs.clamp(1, 60);
+        let mw = max_width.clamp(240, 1920);
+        let max_fps = fps.clamp(5, 60);
+        let resolved_out = resolve_confined_output_path(out_path)?;
+
+        let cfg = VideoStreamConfig {
+            display_id: self.active_display_id,
+            max_width: mw,
+            max_fps,
+            bit_rate_bps: 4_000_000,
+        };
+
+        // 1. Start on-device hardware MediaCodec H.264 stream and guarantee stop on all paths.
+        dev.start_video_stream(&cfg)
+            .await
+            .context("failed to start hardware MediaCodec H.264 stream")?;
+
+        let mut ring = GopRingBuffer::new(dur.saturating_add(5), 32 * 1024 * 1024);
+        let capture_res: Result<()> = async {
+            let mut stream = dev
+                .connect_video_stream()
+                .await
+                .context("failed to connect to localabstract:papz_mobile_video")?;
+            let deadline = Instant::now() + Duration::from_secs(dur);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, Pmv1Packet::read_async(&mut stream)).await {
+                    Ok(Ok(pkt)) => ring.push(pkt),
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = dev.stop_video_stream().await;
+        capture_res?;
+
+        // 2. Snapshot IDR-aligned GOPs and emit `.mp4` or `.papztrace`.
+        let gop_snap = ring.snapshot();
+        if gop_snap.frames.is_empty() {
+            bail!(
+                "hardware H.264 replay captured 0 frames in {dur}s (ensure screen is unlocked or active)"
+            );
+        }
+
+        let (format_label, bytes_written) = if as_trace {
+            let replay_mp4 = mux_h264_mp4(&gop_snap)
+                .context("failed to mux H.264 replay MP4 for .papztrace")?;
+            let screenshot_webp = self
+                .screenshot(None, Some("webp"), None, Some(mw), false, None)
+                .await
+                .ok()
+                .map(|img| img.bytes);
+            let ui_tree = self
+                .snapshot(None, false, false, None)
+                .await
+                .ok()
+                .map(|(_, txt)| txt);
+            let fg_pkg = self
+                .last_snapshot
+                .as_ref()
+                .and_then(|s| s.package.clone());
+            let crashes = self
+                .collect_crashes(None, fg_pkg.as_deref(), Some(5))
+                .await
+                .unwrap_or_default();
+            let crashes_json = if crashes.is_empty() {
+                None
+            } else {
+                serde_json::to_string_pretty(&crashes).ok()
+            };
+            let bundle = PapzTraceBundle {
+                device_serial: serial,
+                package: fg_pkg,
+                reason: format!("manual replay capture ({dur}s)"),
+                created_at_ms: None,
+                crash_count: crashes.len(),
+                replay_mp4: Some(replay_mp4),
+                screenshot_webp,
+                ui_tree,
+                crashes_json,
+                report_json: None,
+            };
+            let n = write_papztrace(&resolved_out, &bundle)
+                .context("failed to write .papztrace bundle")?;
+            ("papztrace", n as usize)
+        } else {
+            let n = mux_h264_mp4_to_file(&gop_snap, &resolved_out)
+                .context("failed to mux H.264 replay .mp4")?;
+            ("mp4", n)
+        };
+
+        Ok(ReplaySaveOutcome {
+            path: resolved_out,
+            format: format_label.to_string(),
+            bytes: bytes_written,
+            duration_secs: dur,
+            frames: gop_snap.frames.len(),
+            width: gop_snap.width,
+            height: gop_snap.height,
+        })
+    }
+
+    /// Runs an automated mobile QA sweep across (light/dark) × font_scales (and optional isolated
+    /// virtual displays), disabling global animations during the sweep, emitting a `piccy` contact
+    /// sheet PNG + standalone zero-CDN HTML5 QA report, and always restoring display + animation
+    /// scales and tearing down every created virtual display afterward.
     pub async fn qa_matrix(
         &mut self,
         serial_override: Option<&str>,
@@ -1822,83 +2229,87 @@ impl MobileSession {
         font_scales: &[f32],
         html_out: Option<&Path>,
         include_wcag: bool,
+        virtual_displays: &[VirtualDisplaySpec],
     ) -> Result<QaMatrixReport> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_mutation_policy("qa_matrix", &dev).await?;
         std::fs::create_dir_all(out_dir)?;
 
-        // 1. Save current animation scales and disable animations for fast, deterministic captures.
+        // 1. Save current animation scales, active display, and foreground app before sweeping.
         let saved_scales = dev.get_animation_scales().await.ok();
+        let prev_display_id = self.active_display_id;
+        let fg_before = dev
+            .foreground_app()
+            .await
+            .ok()
+            .flatten()
+            .map(|(pkg, _)| pkg);
         let _ = dev.set_animations_enabled(false).await;
 
-        // 2. Sweep (light, dark) x font_scales, capturing result so restore always executes.
+        // 2. Sweep across either isolated virtual displays or the current active display.
         let sweep_res: Result<(Vec<QaMatrixEntry>, Vec<ContactTile>, Vec<QaCaseReport>)> = async {
             let mut entries = Vec::new();
             let mut tiles = Vec::new();
             let mut cases = Vec::new();
-            for &dark in &[false, true] {
-                let _ = dev.set_dark_mode(dark).await;
-                for &scale in font_scales {
-                    let case_t0 = Instant::now();
-                    let _ = dev.set_font_scale(scale).await;
-                    tokio::time::sleep(Duration::from_millis(450)).await;
 
-                    let theme = if dark { "dark" } else { "light" };
-                    let scale_slug = format!("{scale:.2}").replace('.', "_");
-                    let shot_path = out_dir.join(format!("{theme}_scale_{scale_slug}.webp"));
-                    let img = self
-                        .screenshot(None, Some("webp"), None, None, true, Some(&shot_path))
+            if virtual_displays.is_empty() {
+                for &dark in &[false, true] {
+                    let _ = dev.set_dark_mode(dark).await;
+                    for &scale in font_scales {
+                        self.run_qa_matrix_cell(
+                            &dev,
+                            out_dir,
+                            dark,
+                            scale,
+                            include_wcag,
+                            None,
+                            &mut entries,
+                            &mut tiles,
+                            &mut cases,
+                        )
                         .await?;
-                    let report = self.audit(None, include_wcag).await?;
-                    let status = if report.errors > 0 {
-                        QaCaseStatus::Fail
-                    } else if report.warnings > 0 {
-                        QaCaseStatus::Warn
-                    } else {
-                        QaCaseStatus::Pass
-                    };
-                    let tile_label = format!(
-                        "{theme} {scale:.2}x ({}E/{}W)",
-                        report.errors, report.warnings
-                    );
-                    tiles.push(ContactTile::new(tile_label, img.bytes.clone()));
-                    cases.push(QaCaseReport {
-                        id: format!("{theme}-{scale_slug}"),
-                        title: format!("{theme} theme @ {scale:.2}x font scale"),
-                        status,
-                        summary: Some(format!(
-                            "{}x{}, {} errors, {} warnings, {} WCAG checks",
-                            img.width,
-                            img.height,
-                            report.errors,
-                            report.warnings,
-                            report.wcag_checks.len()
-                        )),
-                        duration_ms: Some(case_t0.elapsed().as_millis() as u64),
-                        ssim: None,
-                        screenshot_bytes: Some(img.bytes.clone()),
-                        screenshot_mime: Some(img.mime_type.to_string()),
-                        diff_strip_bytes: None,
-                        findings: report.findings,
-                        wcag_checks: report.wcag_checks,
-                        notes: None,
-                    });
-                    entries.push(QaMatrixEntry {
-                        theme: theme.to_string(),
-                        font_scale: scale,
-                        screenshot_path: shot_path,
-                        width: img.width,
-                        height: img.height,
-                        errors: report.errors,
-                        warnings: report.warnings,
-                    });
+                    }
+                }
+            } else {
+                for spec in virtual_displays {
+                    let vp_label = format!("{}x{}@{}", spec.width, spec.height, spec.density_dpi);
+                    let vd_id = self.create_virtual_display(None, spec, true).await?;
+                    let vd_res: Result<()> = async {
+                        if let Some(pkg) = fg_before.as_deref() {
+                            let _ = dev.launch_on_display(pkg, None, vd_id).await;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        for &dark in &[false, true] {
+                            let _ = dev.set_dark_mode(dark).await;
+                            for &scale in font_scales {
+                                self.run_qa_matrix_cell(
+                                    &dev,
+                                    out_dir,
+                                    dark,
+                                    scale,
+                                    include_wcag,
+                                    Some(vp_label.as_str()),
+                                    &mut entries,
+                                    &mut tiles,
+                                    &mut cases,
+                                )
+                                .await?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    // Guarantee virtual display teardown on both success and error paths.
+                    let _ = self.destroy_virtual_display(None, vd_id).await;
+                    vd_res?;
                 }
             }
             Ok((entries, tiles, cases))
         }
         .await;
 
-        // 3. Always restore display defaults and saved animation scales (RAII cleanup semantics).
+        // 3. Always restore active display binding, display defaults, and saved animation scales.
+        self.set_active_display(prev_display_id);
         let _ = dev.set_font_scale(1.0).await;
         let _ = dev.set_dark_mode(false).await;
         if let Some(scales) = saved_scales {
@@ -1926,7 +2337,8 @@ impl MobileSession {
         let fg_pkg = self
             .last_snapshot
             .as_ref()
-            .and_then(|s| s.package.clone());
+            .and_then(|s| s.package.clone())
+            .or(fg_before);
         let target_html_path = html_out
             .map(Path::to_path_buf)
             .unwrap_or_else(|| out_dir.join("qa_report.html"));
@@ -1950,6 +2362,105 @@ impl MobileSession {
             html_report_path: Some(target_html_path),
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_qa_matrix_cell(
+        &mut self,
+        dev: &AndroidDevice,
+        out_dir: &Path,
+        dark: bool,
+        scale: f32,
+        include_wcag: bool,
+        viewport: Option<&str>,
+        entries: &mut Vec<QaMatrixEntry>,
+        tiles: &mut Vec<ContactTile>,
+        cases: &mut Vec<QaCaseReport>,
+    ) -> Result<()> {
+        let case_t0 = Instant::now();
+        let _ = dev.set_font_scale(scale).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+
+        let theme = if dark { "dark" } else { "light" };
+        let scale_slug = format!("{scale:.2}").replace('.', "_");
+        let (file_name, case_id, case_title, tile_prefix) = match viewport {
+            Some(vp) => {
+                let vp_slug = vp.replace('@', "_");
+                (
+                    format!("vd_{vp_slug}_{theme}_scale_{scale_slug}.webp"),
+                    format!("vd-{vp_slug}-{theme}-{scale_slug}"),
+                    format!("{vp} {theme} theme @ {scale:.2}x font scale"),
+                    format!("{vp} "),
+                )
+            }
+            None => (
+                format!("{theme}_scale_{scale_slug}.webp"),
+                format!("{theme}-{scale_slug}"),
+                format!("{theme} theme @ {scale:.2}x font scale"),
+                String::new(),
+            ),
+        };
+
+        let shot_path = out_dir.join(file_name);
+        let img = self
+            .screenshot(None, Some("webp"), None, None, true, Some(&shot_path))
+            .await?;
+        let report = self.audit(None, include_wcag).await?;
+        let status = if report.errors > 0 {
+            QaCaseStatus::Fail
+        } else if report.warnings > 0 {
+            QaCaseStatus::Warn
+        } else {
+            QaCaseStatus::Pass
+        };
+        let tile_label = format!(
+            "{tile_prefix}{theme} {scale:.2}x ({}E/{}W)",
+            report.errors, report.warnings
+        );
+        tiles.push(ContactTile::new(tile_label, img.bytes.clone()));
+        cases.push(QaCaseReport {
+            id: case_id,
+            title: case_title,
+            status,
+            summary: Some(format!(
+                "{}x{}, {} errors, {} warnings, {} WCAG checks",
+                img.width,
+                img.height,
+                report.errors,
+                report.warnings,
+                report.wcag_checks.len()
+            )),
+            duration_ms: Some(case_t0.elapsed().as_millis() as u64),
+            ssim: None,
+            screenshot_bytes: Some(img.bytes.clone()),
+            screenshot_mime: Some(img.mime_type.to_string()),
+            diff_strip_bytes: None,
+            findings: report.findings,
+            wcag_checks: report.wcag_checks,
+            notes: None,
+        });
+        entries.push(QaMatrixEntry {
+            theme: theme.to_string(),
+            font_scale: scale,
+            viewport: viewport.map(ToString::to_string),
+            screenshot_path: shot_path,
+            width: img.width,
+            height: img.height,
+            errors: report.errors,
+            warnings: report.warnings,
+        });
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReplaySaveOutcome {
+    pub path: PathBuf,
+    pub format: String,
+    pub bytes: usize,
+    pub duration_secs: u64,
+    pub frames: usize,
+    pub width: u16,
+    pub height: u16,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2000,6 +2511,8 @@ pub struct VideoCaptureOutcome {
 pub struct QaMatrixEntry {
     pub theme: String,
     pub font_scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<String>,
     pub screenshot_path: PathBuf,
     pub width: u32,
     pub height: u32,
@@ -2032,7 +2545,113 @@ pub struct WaitMatch {
     pub attempts: usize,
 }
 
-fn snapshot_cache_path(serial: &str) -> PathBuf {
+async fn grab_raw_png(dev: &AndroidDevice, display_id: Option<u32>) -> Result<Vec<u8>> {
+    match display_id {
+        Some(did) => DeviceDriver::capture_screenshot_png(dev, Some(did))
+            .await
+            .context("virtual display screencap failed"),
+        None => dev.screencap_png().await.context("screencap failed"),
+    }
+}
+
+/// Parses a virtual display geometry string `WxH@DPI` or `WxH` (default DPI 420) with bounds validation.
+pub fn parse_virtual_display_spec(s: &str) -> Result<VirtualDisplaySpec> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        bail!("virtual display spec cannot be empty (expected WxH or WxH@DPI, e.g. 1080x2400@420)");
+    }
+
+    let (dims_part, density_dpi) = if let Some((dims, dpi_raw)) = trimmed.split_once('@') {
+        if dpi_raw.contains('@') {
+            bail!("invalid virtual display spec {trimmed:?}: unexpected extra '@'");
+        }
+        let dpi = dpi_raw.trim().parse::<u32>().map_err(|_| {
+            anyhow!(
+                "invalid density DPI {:?} in virtual display spec {trimmed:?}",
+                dpi_raw.trim()
+            )
+        })?;
+        (dims.trim(), dpi)
+    } else {
+        (trimmed, 420)
+    };
+
+    let (w_raw, h_raw) = dims_part
+        .split_once('x')
+        .or_else(|| dims_part.split_once('X'))
+        .ok_or_else(|| {
+            anyhow!("invalid virtual display spec {trimmed:?}: expected WxH or WxH@DPI")
+        })?;
+
+    let width = w_raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| anyhow!("invalid width {:?} in virtual display spec {trimmed:?}", w_raw.trim()))?;
+    let height = h_raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| anyhow!("invalid height {:?} in virtual display spec {trimmed:?}", h_raw.trim()))?;
+
+    validate_virtual_display_bounds(width, height, density_dpi)?;
+
+    Ok(VirtualDisplaySpec {
+        width,
+        height,
+        density_dpi,
+        name: format!("papz-vd-{width}x{height}"),
+    })
+}
+
+pub fn validate_virtual_display_bounds(width: u32, height: u32, density_dpi: u32) -> Result<()> {
+    if !(128..=4096).contains(&width) {
+        bail!("virtual display width {width} out of allowed range 128..=4096");
+    }
+    if !(128..=4096).contains(&height) {
+        bail!("virtual display height {height} out of allowed range 128..=4096");
+    }
+    if !(72..=640).contains(&density_dpi) {
+        bail!("virtual display density_dpi {density_dpi} out of allowed range 72..=640");
+    }
+    Ok(())
+}
+
+fn validate_virtual_display_spec(spec: &VirtualDisplaySpec) -> Result<()> {
+    validate_virtual_display_bounds(spec.width, spec.height, spec.density_dpi)
+}
+
+/// Parses `(width, height)` directly from a WebP (`VP8X`, `VP8 `, or `VP8L`) container header.
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 25 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" if bytes.len() >= 30 => {
+            let w_minus_1 = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let h_minus_1 = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            Some((w_minus_1 + 1, h_minus_1 + 1))
+        }
+        b"VP8 " if bytes.len() >= 30 => {
+            if bytes[23] != 0x9d || bytes[24] != 0x01 || bytes[25] != 0x2a {
+                return None;
+            }
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            Some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 => {
+            if bytes[20] != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn snapshot_cache_path(serial: &str, display_id: Option<u32>) -> PathBuf {
     let base = std::env::var("XDG_CACHE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -2048,11 +2667,16 @@ fn snapshot_cache_path(serial: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    base.join("papz-mobile").join(format!("snap_{safe}.json"))
+    let suffix = match display_id {
+        Some(did) => format!("_d{did}"),
+        None => String::new(),
+    };
+    base.join("papz-mobile")
+        .join(format!("snap_{safe}{suffix}.json"))
 }
 
-fn save_cached_snapshot(serial: &str, snap: &UiSnapshot) {
-    let path = snapshot_cache_path(serial);
+fn save_cached_snapshot(serial: &str, display_id: Option<u32>, snap: &UiSnapshot) {
+    let path = snapshot_cache_path(serial, display_id);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -2061,8 +2685,8 @@ fn save_cached_snapshot(serial: &str, snap: &UiSnapshot) {
     }
 }
 
-fn load_cached_snapshot(serial: &str) -> Option<UiSnapshot> {
-    let path = snapshot_cache_path(serial);
+fn load_cached_snapshot(serial: &str, display_id: Option<u32>) -> Option<UiSnapshot> {
+    let path = snapshot_cache_path(serial, display_id);
     let meta = std::fs::metadata(&path).ok()?;
     let modified = meta.modified().ok()?;
     // Expire stale ref caches after 10 minutes so agents never tap stale UI positions.
@@ -2073,8 +2697,8 @@ fn load_cached_snapshot(serial: &str) -> Option<UiSnapshot> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Safely writes output artifacts using the symlink-refusing atomic writer.
-pub fn save_output_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Validates relative paths against cwd confinement, creates parent dirs, and returns the resolved path.
+pub fn resolve_confined_output_path(path: &Path) -> Result<PathBuf> {
     let resolved = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -2087,6 +2711,92 @@ pub fn save_output_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
+    Ok(resolved)
+}
+
+/// Safely writes output artifacts using the symlink-refusing atomic writer.
+pub fn save_output_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let resolved = resolve_confined_output_path(path)?;
     atomic_write_file(&resolved, bytes, 0o644)
         .map_err(|e| anyhow!("failed to write {}: {e}", resolved.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_virtual_display_spec_valid_and_bounds() {
+        let full = parse_virtual_display_spec("1080x2400@420").expect("full spec");
+        assert_eq!(full.width, 1080);
+        assert_eq!(full.height, 2400);
+        assert_eq!(full.density_dpi, 420);
+        assert_eq!(full.name, "papz-vd-1080x2400");
+
+        let default_dpi = parse_virtual_display_spec(" 720X1280 ").expect("default dpi");
+        assert_eq!(default_dpi.width, 720);
+        assert_eq!(default_dpi.height, 1280);
+        assert_eq!(default_dpi.density_dpi, 420);
+
+        let tablet = parse_virtual_display_spec("1600x2560@320").expect("tablet spec");
+        assert_eq!(tablet.width, 1600);
+        assert_eq!(tablet.height, 2560);
+        assert_eq!(tablet.density_dpi, 320);
+
+        // Out-of-bounds and malformed specs must fail cleanly.
+        for bad in [
+            "",
+            "1080",
+            "0x2400@420",
+            "64x2400@420",
+            "5000x2400@420",
+            "1080x50@420",
+            "1080x8192@420",
+            "1080x2400@50",
+            "1080x2400@999",
+            "1080x2400@420@1",
+            "abcx2400@420",
+            "1080xdef@420",
+            "1080x2400@dpi",
+        ] {
+            assert!(
+                parse_virtual_display_spec(bad).is_err(),
+                "expected error for invalid spec {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_webp_dimensions_decodes_vp8x_vp8_and_vp8l() {
+        // VP8X: 720x1280 -> (719, 1279) as 24-bit LE
+        let mut vp8x = vec![0u8; 30];
+        vp8x[0..4].copy_from_slice(b"RIFF");
+        vp8x[8..12].copy_from_slice(b"WEBP");
+        vp8x[12..16].copy_from_slice(b"VP8X");
+        vp8x[24..27].copy_from_slice(&719u32.to_le_bytes()[0..3]);
+        vp8x[27..30].copy_from_slice(&1279u32.to_le_bytes()[0..3]);
+        assert_eq!(parse_webp_dimensions(&vp8x), Some((720, 1280)));
+
+        // VP8 lossy: 1080x2400
+        let mut vp8 = vec![0u8; 30];
+        vp8[0..4].copy_from_slice(b"RIFF");
+        vp8[8..12].copy_from_slice(b"WEBP");
+        vp8[12..16].copy_from_slice(b"VP8 ");
+        vp8[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        vp8[26..28].copy_from_slice(&1080u16.to_le_bytes());
+        vp8[28..30].copy_from_slice(&2400u16.to_le_bytes());
+        assert_eq!(parse_webp_dimensions(&vp8), Some((1080, 2400)));
+
+        // VP8L lossless: 640x480
+        let mut vp8l = vec![0u8; 25];
+        vp8l[0..4].copy_from_slice(b"RIFF");
+        vp8l[8..12].copy_from_slice(b"WEBP");
+        vp8l[12..16].copy_from_slice(b"VP8L");
+        vp8l[20] = 0x2f;
+        let packed: u32 = (640 - 1) | ((480 - 1) << 14);
+        vp8l[21..25].copy_from_slice(&packed.to_le_bytes());
+        assert_eq!(parse_webp_dimensions(&vp8l), Some((640, 480)));
+
+        assert_eq!(parse_webp_dimensions(b"not-webp"), None);
+    }
 }

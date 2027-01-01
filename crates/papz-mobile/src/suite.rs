@@ -7,14 +7,20 @@
 //! `deadline_ms` with 3s transport headroom, performance/visual/takeover assertions, and
 //! automatic crash-log attachment on failure.
 
-use crate::session::MobileSession;
+use crate::session::{resolve_confined_output_path, MobileSession};
 use anyhow::{anyhow, bail, Context, Result};
-use papz_mobile_core::{CrashEntry, CropRegion, SwipeDirection, UiSnapshot};
+use papz_mobile_adb::AndroidDevice;
+use papz_mobile_core::{CrashEntry, CropRegion, SwipeDirection, UiSnapshot, VideoStreamConfig};
+use papz_mobile_media::{
+    mux_h264_mp4, write_papztrace, GopRingBuffer, GopSnapshot, PapzTraceBundle, Pmv1Packet,
+};
 use papz_mobile_ui::{find_by_selector, UiSelector};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{watch, Mutex};
 
 /// Maximum nested `include` depth for TOML v2 subflows.
 pub const MAX_INCLUDE_DEPTH: usize = 8;
@@ -56,6 +62,8 @@ pub struct SuiteMeta {
     pub stop_after: bool,
     #[serde(default)]
     pub deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub trace_on_failure: bool,
 }
 
 /// Event-driven popup/dialog watcher evaluated only on accessibility event/snapshot change or
@@ -189,6 +197,8 @@ pub struct SuiteReport {
     pub steps: Vec<StepOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_crashes: Vec<CrashEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_path: Option<PathBuf>,
 }
 
 /// Resolution result for `$SECRET:ENV_VAR` placeholders inside `text` fields.
@@ -395,12 +405,184 @@ pub fn parse_batch_steps(spec: &str) -> Result<Vec<BatchStep>> {
         .context("batch input must be a JSON array of step objects (or @path/to/steps.json)")
 }
 
+struct SuiteTraceRecorder {
+    dev: AndroidDevice,
+    ring: Arc<Mutex<GopRingBuffer>>,
+    stop_tx: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SuiteTraceRecorder {
+    /// Best-effort background hardware H.264 `GopRingBuffer` recorder during suite runs.
+    /// Never fails the suite if the device or MediaCodec video stream is unavailable.
+    async fn try_start(sess: &mut MobileSession) -> Option<Self> {
+        let dev = sess.active_device(None).await.ok()?;
+        let cfg = VideoStreamConfig {
+            display_id: sess.active_display_id(),
+            max_width: 720,
+            max_fps: 30,
+            bit_rate_bps: 2_500_000,
+        };
+        if dev.start_video_stream(&cfg).await.is_err() {
+            return None;
+        }
+        let Ok(mut stream) = dev.connect_video_stream().await else {
+            let _ = dev.stop_video_stream().await;
+            return None;
+        };
+
+        let ring = Arc::new(Mutex::new(GopRingBuffer::default()));
+        let ring_bg = Arc::clone(&ring);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    pkt = Pmv1Packet::read_async(&mut stream) => {
+                        match pkt {
+                            Ok(p) => {
+                                ring_bg.lock().await.push(p);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Some(Self {
+            dev,
+            ring,
+            stop_tx,
+            task,
+        })
+    }
+
+    async fn stop_and_snapshot(self) -> (String, GopSnapshot) {
+        let serial = self.dev.serial().to_string();
+        let _ = self.stop_tx.send(true);
+        let _ = self.dev.stop_video_stream().await;
+        if tokio::time::timeout(Duration::from_millis(1500), self.task)
+            .await
+            .is_err()
+        {
+            // Stream closed or stalled; video stream already stopped above.
+        }
+        let snap = self.ring.lock().await.snapshot();
+        (serial, snap)
+    }
+}
+
+fn default_failure_trace_path(suite_name: &str, base_dir: Option<&Path>) -> PathBuf {
+    let slug: String = suite_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if slug.is_empty() {
+        "suite_failure".to_string()
+    } else {
+        slug
+    };
+    let filename = format!("{stem}.papztrace");
+    match base_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
+async fn write_failure_trace_bundle(
+    sess: &mut MobileSession,
+    report: &mut SuiteReport,
+    suite_package: Option<&str>,
+    target_path: &Path,
+    recorded: Option<(String, GopSnapshot)>,
+) {
+    let Ok(resolved_path) = resolve_confined_output_path(target_path) else {
+        return;
+    };
+
+    let (device_serial, replay_mp4) = match recorded {
+        Some((serial, gop)) => {
+            let mp4 = if gop.frames.is_empty() {
+                None
+            } else {
+                mux_h264_mp4(&gop).ok()
+            };
+            (serial, mp4)
+        }
+        None => {
+            let serial = sess
+                .active_device(None)
+                .await
+                .map(|d| d.serial().to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            (serial, None)
+        }
+    };
+
+    let screenshot_webp = sess
+        .screenshot(None, Some("webp"), None, Some(720), false, None)
+        .await
+        .ok()
+        .map(|img| img.bytes);
+    let ui_tree = sess
+        .snapshot(None, false, false, None)
+        .await
+        .ok()
+        .map(|(_, txt)| txt);
+    let crashes_json = if report.recent_crashes.is_empty() {
+        None
+    } else {
+        serde_json::to_string_pretty(&report.recent_crashes).ok()
+    };
+
+    let first_fail = report
+        .steps
+        .iter()
+        .find(|s| !s.ok)
+        .map(|s| format!("step #{} ({}): {}", s.index, s.name, s.detail))
+        .unwrap_or_else(|| format!("suite {:?} failed", report.name));
+
+    report.trace_path = Some(resolved_path.clone());
+    let report_json = serde_json::to_string_pretty(report).ok();
+
+    let bundle = PapzTraceBundle {
+        device_serial,
+        package: suite_package.map(ToString::to_string),
+        reason: first_fail,
+        created_at_ms: None,
+        crash_count: report.recent_crashes.len(),
+        replay_mp4,
+        screenshot_webp,
+        ui_tree,
+        crashes_json,
+        report_json,
+    };
+
+    if write_papztrace(&resolved_path, &bundle).is_err() {
+        report.trace_path = None;
+    }
+}
+
 pub async fn run_test_suite_with_base_dir(
     sess: &mut MobileSession,
     suite: &TestSuiteFile,
     base_dir: Option<&Path>,
     suite_file_path: Option<&Path>,
     continue_on_error: bool,
+    trace_out: Option<&Path>,
 ) -> Result<SuiteReport> {
     let t0 = Instant::now();
     let effective_deadline = compute_effective_deadline(t0, suite.suite.deadline_ms);
@@ -410,6 +592,21 @@ pub async fn run_test_suite_with_base_dir(
             active_includes.insert(canon);
         }
     }
+
+    let trace_target = trace_out.map(Path::to_path_buf).or_else(|| {
+        if suite.suite.trace_on_failure {
+            Some(default_failure_trace_path(&suite.suite.name, base_dir))
+        } else {
+            None
+        }
+    });
+
+    // Best-effort background hardware H.264 GOP ring buffer recorder (never fails the suite).
+    let recorder = if trace_target.is_some() {
+        SuiteTraceRecorder::try_start(sess).await
+    } else {
+        None
+    };
 
     let mut ctx = RunCtx {
         suite_package: suite.suite.package.clone(),
@@ -424,6 +621,7 @@ pub async fn run_test_suite_with_base_dir(
     };
 
     // 1. Optional suite-level package launch.
+    let mut abort_early = false;
     if let Some(pkg) = suite.suite.package.as_deref() {
         let s0 = Instant::now();
         match sess.launch(None, Some(pkg), None, None).await {
@@ -449,30 +647,31 @@ pub async fn run_test_suite_with_base_dir(
                     detail: format!("{e:#}"),
                 });
                 if !continue_on_error {
-                    let crashes = collect_failure_crashes(sess, suite.suite.package.as_deref()).await;
-                    return Ok(finish_report(
-                        &suite.suite.name,
-                        t0,
-                        ctx.steps,
-                        ctx.deadline_exceeded,
-                        crashes,
-                    ));
+                    abort_early = true;
                 }
             }
         }
     }
 
     // 2. Execute top-level steps (supporting include, repeat, retry, when, watchers, deadline).
-    execute_step_list(sess, &suite.step, base_dir, 0, &mut ctx).await;
+    if !abort_early {
+        execute_step_list(sess, &suite.step, base_dir, 0, &mut ctx).await;
 
-    // 3. Optional stop_after teardown.
-    if suite.suite.stop_after {
-        if let Some(pkg) = suite.suite.package.as_deref() {
-            let _ = sess.stop_app(None, pkg).await;
+        // 3. Optional stop_after teardown.
+        if suite.suite.stop_after {
+            if let Some(pkg) = suite.suite.package.as_deref() {
+                let _ = sess.stop_app(None, pkg).await;
+            }
         }
     }
 
-    // 4. Auto-attach redacted recent crashes whenever any step failed.
+    // 4. Stop background GOP recorder cleanly on all exit paths.
+    let recorded = match recorder {
+        Some(rec) => Some(rec.stop_and_snapshot().await),
+        None => None,
+    };
+
+    // 5. Auto-attach redacted recent crashes whenever any step failed.
     let any_failed = ctx.steps.iter().any(|s| !s.ok);
     let recent_crashes = if any_failed {
         collect_failure_crashes(sess, suite.suite.package.as_deref()).await
@@ -480,13 +679,29 @@ pub async fn run_test_suite_with_base_dir(
         Vec::new()
     };
 
-    Ok(finish_report(
+    let mut report = finish_report(
         &suite.suite.name,
         t0,
         ctx.steps,
         ctx.deadline_exceeded,
         recent_crashes,
-    ))
+    );
+
+    // 6. On failure with tracing enabled, write a redacted `.papztrace` bundle.
+    if !report.ok {
+        if let Some(target) = trace_target.as_deref() {
+            write_failure_trace_bundle(
+                sess,
+                &mut report,
+                suite.suite.package.as_deref(),
+                target,
+                recorded,
+            )
+            .await;
+        }
+    }
+
+    Ok(report)
 }
 
 pub async fn run_batch_steps(
@@ -1259,6 +1474,7 @@ fn finish_report(
         deadline_exceeded,
         steps,
         recent_crashes,
+        trace_path: None,
     }
 }
 
@@ -1567,5 +1783,35 @@ timeout_secs = 180
             }),
         };
         assert!(evaluate_when_condition(&skip_absent, &snap).is_some());
+    }
+
+    #[test]
+    fn suite_trace_metadata_parses_and_serializes_cleanly() {
+        let toml_src = r#"
+[suite]
+name = "checkout-trace"
+package = "com.example.shop"
+trace_on_failure = true
+
+[[step]]
+action = "snap"
+"#;
+        let parsed: TestSuiteFile = toml::from_str(toml_src).expect("parse trace suite");
+        assert!(parsed.suite.trace_on_failure);
+        assert_eq!(
+            default_failure_trace_path(&parsed.suite.name, Some(Path::new("/tmp/out"))),
+            PathBuf::from("/tmp/out/checkout-trace.papztrace")
+        );
+
+        let mut report = finish_report("checkout-trace", Instant::now(), Vec::new(), false, Vec::new());
+        let json_none = serde_json::to_value(&report).expect("serialize without trace");
+        assert!(json_none.get("trace_path").is_none());
+
+        report.trace_path = Some(PathBuf::from("/tmp/out/checkout-trace.papztrace"));
+        let json_some = serde_json::to_value(&report).expect("serialize with trace");
+        assert_eq!(
+            json_some["trace_path"].as_str(),
+            Some("/tmp/out/checkout-trace.papztrace")
+        );
     }
 }

@@ -13,14 +13,18 @@
 use crate::client::AndroidDevice;
 use crate::wire::{AdbError, MAX_BINARY_PAYLOAD_BYTES, MAX_TEXT_PAYLOAD_BYTES};
 use base64::Engine;
+use papz_mobile_core::{MobileKey, VideoStreamConfig, VirtualDisplaySpec};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 pub const HELPER_SOCKET_NAME: &str = "papz_mobile_helper";
+pub const VIDEO_SOCKET_NAME: &str = "papz_mobile_video";
 pub const HELPER_REMOTE_PATH: &str = "/data/local/tmp/papz-helper.dex";
-pub const HELPER_EXPECTED_VERSION: &str = "0.2.0";
+pub const HELPER_EXPECTED_VERSION: &str = "0.3.0";
 pub const HELPER_VERSION: &str = HELPER_EXPECTED_VERSION;
-pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.2.0";
+pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.3.0";
 
 const HELPER_DEX_BYTES: &[u8] = include_bytes!("../assets/papz-helper.dex");
 
@@ -61,6 +65,28 @@ pub struct HelperStatus {
     pub clipboard: bool,
     #[serde(default)]
     pub events: bool,
+    #[serde(default)]
+    pub vdisplays: usize,
+    #[serde(default)]
+    pub video_streaming: bool,
+}
+
+/// Active helper-managed focus-isolated virtual display reported by `DISPLAY_LIST`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDisplayInfo {
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub density_dpi: u32,
+    pub frame_seq: u64,
+}
+
+/// Smart-diff WebP frame reply from the push `ImageReader` `SCREENCAP_WEBP` fast path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartFrame {
+    pub seq: u64,
+    pub unchanged: bool,
+    pub webp: Option<Vec<u8>>,
 }
 
 /// Ephemeral accessibility event captured by `papz-helper.dex` (Toasts, notifications, windows).
@@ -186,6 +212,227 @@ impl HelperClient {
     pub async fn ui_xml(&self, display_id: Option<u32>) -> Result<String, AdbError> {
         self.device.helper_ui_xml_for_display(display_id).await
     }
+
+    pub async fn create_virtual_display(
+        &self,
+        spec: &VirtualDisplaySpec,
+    ) -> Result<u32, AdbError> {
+        self.device.create_virtual_display(spec).await
+    }
+
+    pub async fn resize_virtual_display(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> Result<(), AdbError> {
+        self.device
+            .resize_virtual_display(display_id, width, height, dpi)
+            .await
+    }
+
+    pub async fn destroy_virtual_display(&self, display_id: u32) -> Result<(), AdbError> {
+        self.device.destroy_virtual_display(display_id).await
+    }
+
+    pub async fn list_virtual_displays(&self) -> Result<Vec<VirtualDisplayInfo>, AdbError> {
+        self.device.list_virtual_displays().await
+    }
+
+    pub async fn screencap_webp_if_newer(
+        &self,
+        display_id: Option<u32>,
+        quality: u8,
+        max_width: u32,
+        if_newer_than_seq: u64,
+    ) -> Result<SmartFrame, AdbError> {
+        self.device
+            .screencap_webp_if_newer(display_id, quality, max_width, if_newer_than_seq)
+            .await
+    }
+
+    pub async fn dump_ui_xml_on_display(&self, display_id: u32) -> Result<String, AdbError> {
+        self.device.dump_ui_xml_on_display(display_id).await
+    }
+
+    pub async fn tap_on_display(&self, x: i32, y: i32, display_id: u32) -> Result<(), AdbError> {
+        self.device.tap_on_display(x, y, display_id).await
+    }
+
+    pub async fn double_tap_on_display(
+        &self,
+        x: i32,
+        y: i32,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        self.device.double_tap_on_display(x, y, display_id).await
+    }
+
+    pub async fn swipe_on_display(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        self.device
+            .swipe_on_display(x1, y1, x2, y2, duration_ms, display_id)
+            .await
+    }
+
+    pub async fn key_on_display(&self, key: MobileKey, display_id: u32) -> Result<(), AdbError> {
+        self.device.key_on_display(key, display_id).await
+    }
+
+    pub async fn launch_on_display(
+        &self,
+        package: &str,
+        activity: Option<&str>,
+        display_id: u32,
+    ) -> Result<String, AdbError> {
+        self.device
+            .launch_on_display(package, activity, display_id)
+            .await
+    }
+
+    pub async fn start_video_stream(&self, config: &VideoStreamConfig) -> Result<(), AdbError> {
+        self.device.start_video_stream(config).await
+    }
+
+    pub async fn stop_video_stream(&self) -> Result<(), AdbError> {
+        self.device.stop_video_stream().await
+    }
+
+    pub async fn connect_video_stream(&self) -> Result<TcpStream, AdbError> {
+        self.device.connect_video_stream().await
+    }
+}
+
+/// Parses a `DISPLAY_CREATE` reply (`"OK <display_id>"`).
+pub fn parse_display_create_response(raw: &str) -> Result<u32, AdbError> {
+    let trimmed = raw.trim();
+    let id_str = trimmed.strip_prefix("OK ").ok_or_else(|| {
+        AdbError::MalformedResponse(format!("unexpected DISPLAY_CREATE reply: {trimmed:?}"))
+    })?;
+    id_str.trim().parse::<u32>().map_err(|e| {
+        AdbError::MalformedResponse(format!(
+            "invalid DISPLAY_CREATE display_id {id_str:?}: {e}"
+        ))
+    })
+}
+
+/// Parses a `DISPLAY_LIST` reply (`"<id> <width> <height> <dpi> <frame_seq>"` per line).
+pub fn parse_display_list_response(raw: &str) -> Result<Vec<VirtualDisplayInfo>, AdbError> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "OK" {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 5 {
+            return Err(AdbError::MalformedResponse(format!(
+                "invalid DISPLAY_LIST row (expected 5 fields): {trimmed:?}"
+            )));
+        }
+        let display_id = cols[0].parse::<u32>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid DISPLAY_LIST display_id: {e}"))
+        })?;
+        let width = cols[1].parse::<u32>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid DISPLAY_LIST width: {e}"))
+        })?;
+        let height = cols[2].parse::<u32>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid DISPLAY_LIST height: {e}"))
+        })?;
+        let density_dpi = cols[3].parse::<u32>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid DISPLAY_LIST density_dpi: {e}"))
+        })?;
+        let frame_seq = cols[4].parse::<u64>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid DISPLAY_LIST frame_seq: {e}"))
+        })?;
+        out.push(VirtualDisplayInfo {
+            display_id,
+            width,
+            height,
+            density_dpi,
+            frame_seq,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses a smart-diff `SCREENCAP_WEBP` reply:
+/// - `"UNCHANGED <seq>"` -> `SmartFrame { seq, unchanged: true, webp: None }`
+/// - `"OK <seq> <len>\n<webp_bytes>"` (or `"OK <seq> <w> <h> <len>\n<webp_bytes>"`)
+///   -> `SmartFrame { seq, unchanged: false, webp: Some(bytes) }`.
+pub fn parse_smart_screencap_response(body: &[u8]) -> Result<SmartFrame, AdbError> {
+    if body.starts_with(b"UNCHANGED") {
+        let text = String::from_utf8_lossy(body);
+        let trimmed = text.trim();
+        let seq_str = trimmed.strip_prefix("UNCHANGED ").ok_or_else(|| {
+            AdbError::MalformedResponse(format!("unexpected UNCHANGED reply: {trimmed:?}"))
+        })?;
+        let seq = seq_str.trim().parse::<u64>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid UNCHANGED seq {seq_str:?}: {e}"))
+        })?;
+        return Ok(SmartFrame {
+            seq,
+            unchanged: true,
+            webp: None,
+        });
+    }
+
+    if body.starts_with(b"OK ") {
+        let Some(nl_pos) = body.iter().position(|&b| b == b'\n') else {
+            return Err(AdbError::MalformedResponse(
+                "smart SCREENCAP_WEBP OK response missing header newline".to_string(),
+            ));
+        };
+        let header = std::str::from_utf8(&body[..nl_pos])
+            .map_err(|e| AdbError::MalformedResponse(format!("non-UTF8 smart frame header: {e}")))?
+            .trim();
+        let cols: Vec<&str> = header.split_whitespace().collect();
+        let (seq_str, len_str) = match cols.as_slice() {
+            ["OK", seq, len] => (*seq, *len),
+            ["OK", seq, _w, _h, len] => (*seq, *len),
+            _ => {
+                return Err(AdbError::MalformedResponse(format!(
+                    "unexpected smart SCREENCAP_WEBP header: {header:?}"
+                )));
+            }
+        };
+        let seq = seq_str.parse::<u64>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid smart frame seq {seq_str:?}: {e}"))
+        })?;
+        let expected_len = len_str.parse::<usize>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid smart frame len {len_str:?}: {e}"))
+        })?;
+        let payload = &body[nl_pos + 1..];
+        if payload.len() != expected_len {
+            return Err(AdbError::MalformedResponse(format!(
+                "smart SCREENCAP_WEBP length mismatch: header={expected_len}, actual={}",
+                payload.len()
+            )));
+        }
+        if payload.len() < 12 || &payload[0..4] != b"RIFF" || &payload[8..12] != b"WEBP" {
+            return Err(AdbError::MalformedResponse(
+                "smart SCREENCAP_WEBP payload is not valid WebP bytes".to_string(),
+            ));
+        }
+        return Ok(SmartFrame {
+            seq,
+            unchanged: false,
+            webp: Some(payload.to_vec()),
+        });
+    }
+
+    let preview = String::from_utf8_lossy(&body[..body.len().min(64)]);
+    Err(AdbError::MalformedResponse(format!(
+        "unexpected smart SCREENCAP_WEBP reply: {preview:?}"
+    )))
 }
 
 /// Parses a `CLIPBOARD_GET` reply payload (`"OK <base64_utf8>"` or `"OK "`).
@@ -517,6 +764,259 @@ impl AndroidDevice {
         }
         Ok(text)
     }
+
+    pub async fn helper_display_create(&self, spec: &VirtualDisplaySpec) -> Result<u32, AdbError> {
+        let clean_name: String = spec
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let label = if clean_name.is_empty() {
+            "papz-vd"
+        } else {
+            &clean_name
+        };
+        let req = format!(
+            "DISPLAY_CREATE {} {} {} {label}\n",
+            spec.width, spec.height, spec.density_dpi
+        );
+        let body = self.helper_simple_cmd(&req).await?;
+        let text = String::from_utf8_lossy(&body);
+        parse_display_create_response(&text)
+    }
+
+    pub async fn helper_display_resize(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> Result<(), AdbError> {
+        let req = format!("DISPLAY_RESIZE {display_id} {width} {height} {dpi}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_display_destroy(&self, display_id: u32) -> Result<(), AdbError> {
+        let req = format!("DISPLAY_DESTROY {display_id}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_display_list(&self) -> Result<Vec<VirtualDisplayInfo>, AdbError> {
+        let body = self.helper_simple_cmd("DISPLAY_LIST\n").await?;
+        let text = String::from_utf8_lossy(&body);
+        parse_display_list_response(&text)
+    }
+
+    pub async fn helper_screencap_png_for_display(
+        &self,
+        display_id: Option<u32>,
+    ) -> Result<Vec<u8>, AdbError> {
+        let req = match display_id {
+            Some(id) => format!("SCREENCAP {id}\n"),
+            None => "SCREENCAP\n".to_string(),
+        };
+        let (ok, body) = self
+            .wire()
+            .device_abstract_exchange(
+                self.serial(),
+                HELPER_SOCKET_NAME,
+                req.as_bytes(),
+                MAX_BINARY_PAYLOAD_BYTES,
+            )
+            .await?;
+        if !ok {
+            return Err(AdbError::ProtocolFail(
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+        if !body.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(AdbError::MalformedResponse(
+                "helper SCREENCAP did not return valid PNG bytes".to_string(),
+            ));
+        }
+        Ok(body)
+    }
+
+    /// Push `ImageReader` smart-diff WebP capture (`<2 ms` `UNCHANGED` skip when frame sequence
+    /// has not advanced since `if_newer_than_seq`).
+    pub async fn helper_screencap_webp_if_newer(
+        &self,
+        display_id: Option<u32>,
+        quality: u8,
+        max_width: u32,
+        if_newer_than_seq: u64,
+    ) -> Result<SmartFrame, AdbError> {
+        let disp_arg: i64 = display_id.map_or(-1, i64::from);
+        let req = format!(
+            "SCREENCAP_WEBP {} {} {} {}\n",
+            max_width,
+            quality.clamp(40, 100),
+            disp_arg,
+            if_newer_than_seq
+        );
+        let (ok, body) = self
+            .wire()
+            .device_abstract_exchange(
+                self.serial(),
+                HELPER_SOCKET_NAME,
+                req.as_bytes(),
+                MAX_BINARY_PAYLOAD_BYTES,
+            )
+            .await?;
+        if !ok {
+            return Err(AdbError::ProtocolFail(
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+        parse_smart_screencap_response(&body)
+    }
+
+    pub async fn helper_tap_on_display(
+        &self,
+        x: i32,
+        y: i32,
+        duration_ms: u32,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        let req = format!("TAP {x} {y} {duration_ms} {display_id}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_double_tap_on_display(
+        &self,
+        x: i32,
+        y: i32,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        let req = format!("DOUBLE_TAP {x} {y} {display_id}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_swipe_on_display(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        let req = format!("SWIPE {x1} {y1} {x2} {y2} {duration_ms} {display_id}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_key_on_display(
+        &self,
+        keycode: u32,
+        display_id: Option<u32>,
+    ) -> Result<(), AdbError> {
+        let req = match display_id {
+            Some(id) => format!("KEY {keycode} {id}\n"),
+            None => format!("KEY {keycode}\n"),
+        };
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_type_utf8_on_display(
+        &self,
+        text: &str,
+        clear: bool,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let clear_flag = if clear { 1 } else { 0 };
+        let req = format!("TYPE {b64} {clear_flag} {display_id}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_video_start(&self, config: &VideoStreamConfig) -> Result<(), AdbError> {
+        let disp_arg: i64 = config.display_id.map_or(-1, i64::from);
+        let req = format!(
+            "VIDEO_START {} {} {} {}\n",
+            disp_arg, config.max_width, config.max_fps, config.bit_rate_bps
+        );
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    pub async fn helper_video_stop(&self) -> Result<(), AdbError> {
+        self.helper_simple_cmd("VIDEO_STOP\n").await?;
+        Ok(())
+    }
+
+    /// Opens a persistent raw ADB smart-socket stream to `localabstract:papz_mobile_video`
+    /// emitting `PMV1` framed H.264 Annex-B packets.
+    pub async fn helper_connect_video_stream(&self) -> Result<TcpStream, AdbError> {
+        let mut stream = self.wire().connect_stream().await?;
+        let timeout_dur = self.wire().command_timeout;
+        let serial = self.serial();
+        tokio::time::timeout(timeout_dur, async {
+            send_adb_frame(&mut stream, &format!("host:transport:{serial}")).await?;
+            read_adb_status(&mut stream).await?;
+            send_adb_frame(&mut stream, &format!("localabstract:{VIDEO_SOCKET_NAME}")).await?;
+            read_adb_status(&mut stream).await?;
+            Ok::<(), AdbError>(())
+        })
+        .await
+        .map_err(|_| AdbError::Timeout {
+            timeout_ms: timeout_dur.as_millis() as u64,
+        })??;
+        Ok(stream)
+    }
+}
+
+async fn send_adb_frame(stream: &mut TcpStream, cmd: &str) -> Result<(), AdbError> {
+    let len = cmd.len();
+    if len > 0xFFFF {
+        return Err(AdbError::MalformedResponse(
+            "ADB command exceeds 65535-byte smart-socket frame limit".to_string(),
+        ));
+    }
+    let framed = format!("{len:04x}{cmd}");
+    stream.write_all(framed.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_adb_status(stream: &mut TcpStream) -> Result<(), AdbError> {
+    let mut status = [0u8; 4];
+    stream.read_exact(&mut status).await?;
+    match &status {
+        b"OKAY" => Ok(()),
+        b"FAIL" => {
+            let mut len_hex = [0u8; 4];
+            stream.read_exact(&mut len_hex).await?;
+            let hex_str = std::str::from_utf8(&len_hex)
+                .map_err(|_| AdbError::MalformedResponse("non-UTF8 FAIL hex length".to_string()))?;
+            let len = usize::from_str_radix(hex_str, 16)
+                .map_err(|_| {
+                    AdbError::MalformedResponse(format!("invalid FAIL hex length: {hex_str:?}"))
+                })?
+                .min(16 * 1024);
+            let mut msg = vec![0u8; len];
+            stream.read_exact(&mut msg).await?;
+            Err(AdbError::ProtocolFail(
+                String::from_utf8_lossy(&msg).into_owned(),
+            ))
+        }
+        other => Err(AdbError::MalformedResponse(format!(
+            "expected OKAY/FAIL, got {:?}",
+            String::from_utf8_lossy(other)
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -534,19 +1034,87 @@ mod tests {
     }
 
     #[test]
-    fn helper_status_deserializes_v01_and_v02_payloads() {
+    fn helper_version_is_0_3_0() {
+        assert_eq!(HELPER_VERSION, "0.3.0");
+        assert_eq!(HELPER_EXPECTED_VERSION, "0.3.0");
+        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.3.0");
+        assert_eq!(VIDEO_SOCKET_NAME, "papz_mobile_video");
+    }
+
+    #[test]
+    fn helper_status_deserializes_v01_v02_and_v03_payloads() {
         let v01 = r#"{"ok":true,"version":"0.1.7","api":34,"input":true,"uiauto":true,"uiauto_err":""}"#;
         let st1: HelperStatus = serde_json::from_str(v01).expect("parse v0.1");
         assert_eq!(st1.version, "0.1.7");
         assert!(!st1.shell_ctx);
         assert!(st1.dex_hash.is_empty());
+        assert_eq!(st1.vdisplays, 0);
+        assert!(!st1.video_streaming);
 
-        let v02 = r#"{"ok":true,"banner":"PONG papz-helper v0.2.0","version":"0.2.0","api":35,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"dex_hash":"0123456789abcdef","uiauto_err":""}"#;
-        let st2: HelperStatus = serde_json::from_str(v02).expect("parse v0.2");
-        assert_eq!(st2.version, HELPER_EXPECTED_VERSION);
-        assert_eq!(st2.banner, HELPER_PROTOCOL_BANNER);
-        assert!(st2.shell_ctx && st2.clipboard && st2.events);
-        assert_eq!(st2.dex_hash, "0123456789abcdef");
+        let v03 = r#"{"ok":true,"banner":"PONG papz-helper v0.3.0","version":"0.3.0","api":37,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"dex_hash":"0123456789abcdef","uiauto_err":""}"#;
+        let st3: HelperStatus = serde_json::from_str(v03).expect("parse v0.3");
+        assert_eq!(st3.version, HELPER_EXPECTED_VERSION);
+        assert_eq!(st3.banner, HELPER_PROTOCOL_BANNER);
+        assert!(st3.shell_ctx && st3.clipboard && st3.events);
+        assert_eq!(st3.vdisplays, 2);
+        assert!(st3.video_streaming);
+        assert_eq!(st3.dex_hash, "0123456789abcdef");
+    }
+
+    #[test]
+    fn parse_display_create_and_list_responses() {
+        assert_eq!(parse_display_create_response("OK 15\n").unwrap(), 15);
+        assert!(parse_display_create_response("ERR denied").is_err());
+
+        let raw = "15 720 1280 320 42\n16 1080 1920 420 0\n";
+        let list = parse_display_list_response(raw).expect("parse DISPLAY_LIST");
+        assert_eq!(
+            list,
+            vec![
+                VirtualDisplayInfo {
+                    display_id: 15,
+                    width: 720,
+                    height: 1280,
+                    density_dpi: 320,
+                    frame_seq: 42,
+                },
+                VirtualDisplayInfo {
+                    display_id: 16,
+                    width: 1080,
+                    height: 1920,
+                    density_dpi: 420,
+                    frame_seq: 0,
+                },
+            ]
+        );
+        assert!(parse_display_list_response("").unwrap().is_empty());
+        assert!(parse_display_list_response("15 720 1280").is_err());
+    }
+
+    #[test]
+    fn parse_smart_screencap_handles_unchanged_and_webp_frames() {
+        let unchanged = parse_smart_screencap_response(b"UNCHANGED 77").expect("unchanged");
+        assert_eq!(
+            unchanged,
+            SmartFrame {
+                seq: 77,
+                unchanged: true,
+                webp: None,
+            }
+        );
+
+        let fake_webp = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00";
+        let mut frame_bytes = format!("OK 78 {}\n", fake_webp.len()).into_bytes();
+        frame_bytes.extend_from_slice(fake_webp);
+        let parsed = parse_smart_screencap_response(&frame_bytes).expect("ok webp");
+        assert_eq!(parsed.seq, 78);
+        assert!(!parsed.unchanged);
+        assert_eq!(parsed.webp.as_deref(), Some(fake_webp.as_slice()));
+
+        // Length mismatch and invalid magic must fail cleanly.
+        assert!(parse_smart_screencap_response(b"OK 78 999\nRIFF0000WEBP").is_err());
+        assert!(parse_smart_screencap_response(b"OK 78 4\nNOPE").is_err());
+        assert!(parse_smart_screencap_response(b"ERR fail").is_err());
     }
 
     #[test]
@@ -590,5 +1158,74 @@ mod tests {
 
         assert!(parse_helper_events_response("ERR boom").is_err());
         assert!(parse_helper_events_response("OK not_a_num W10=").is_err());
+    }
+
+    #[test]
+    fn android_device_implements_driver_and_sprint_b_extensions() {
+        fn assert_ext<T: papz_mobile_core::DeviceDriver + papz_mobile_core::VirtualDisplayExt + papz_mobile_core::VideoStreamExt>() {}
+        assert_ext::<AndroidDevice>();
+    }
+
+    #[tokio::test]
+    async fn connect_video_stream_opens_localabstract_video_socket() {
+        use crate::client::AdbClient;
+        use crate::wire::AdbWire;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            // 1. Expect host:transport:test-serial
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await.expect("len1");
+            let len1 = usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+            let mut cmd1 = vec![0u8; len1];
+            sock.read_exact(&mut cmd1).await.expect("cmd1");
+            assert_eq!(std::str::from_utf8(&cmd1).unwrap(), "host:transport:test-serial");
+            sock.write_all(b"OKAY").await.unwrap();
+
+            // 2. Expect localabstract:papz_mobile_video
+            sock.read_exact(&mut len_buf).await.expect("len2");
+            let len2 = usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+            let mut cmd2 = vec![0u8; len2];
+            sock.read_exact(&mut cmd2).await.expect("cmd2");
+            assert_eq!(
+                std::str::from_utf8(&cmd2).unwrap(),
+                "localabstract:papz_mobile_video"
+            );
+            sock.write_all(b"OKAY").await.unwrap();
+
+            // 3. Emit a 24-byte PMV1 STREAM_INFO packet (720x1280).
+            let mut pkt = Vec::with_capacity(24);
+            pkt.extend_from_slice(b"PMV1");
+            pkt.push(0x04); // STREAM_INFO
+            pkt.push(0x01); // H.264 Annex-B
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.extend_from_slice(&0u64.to_be_bytes());
+            pkt.extend_from_slice(&4u32.to_be_bytes());
+            pkt.extend_from_slice(&720u16.to_be_bytes());
+            pkt.extend_from_slice(&1280u16.to_be_bytes());
+            sock.write_all(&pkt).await.unwrap();
+        });
+
+        let client = AdbClient::with_wire(AdbWire::new(
+            "127.0.0.1",
+            port,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            false,
+        ));
+        let dev = client.device("test-serial");
+        let mut stream = dev.connect_video_stream().await.expect("connect video");
+        let mut buf = [0u8; 24];
+        stream.read_exact(&mut buf).await.expect("read PMV1");
+        assert_eq!(&buf[0..4], b"PMV1");
+        assert_eq!(buf[4], 0x04);
+        assert_eq!(buf[5], 0x01);
+        assert_eq!(u16::from_be_bytes([buf[20], buf[21]]), 720);
+        assert_eq!(u16::from_be_bytes([buf[22], buf[23]]), 1280);
+        server.await.expect("server join");
     }
 }

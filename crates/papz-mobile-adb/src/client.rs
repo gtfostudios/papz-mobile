@@ -1,14 +1,17 @@
 //! High-level Android device operations built on `AdbWire` (USB + Wireless ADB + Emulators).
 
-use crate::helper::HelperEvent;
+use crate::helper::{HelperEvent, SmartFrame, VirtualDisplayInfo};
 use crate::wire::{resolve_adb_binary, AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES};
 use papz_mobile_core::{
-    AdbConfig, CrashEntry, DeviceDetails, DeviceInfo, DeviceState, GfxStats, MemInfoMetrics,
-    MobileKey, Platform, StartupMetrics, SystemHealth, TelemetrySummary, Transport,
+    AdbConfig, CrashEntry, DeviceDetails, DeviceDriver, DeviceInfo, DeviceState,
+    DriverCapabilities, GfxStats, MemInfoMetrics, MobileKey, Platform, StartupMetrics,
+    SystemHealth, TelemetrySummary, Transport, VideoStreamConfig, VideoStreamExt,
+    VirtualDisplayExt, VirtualDisplaySpec,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
+use tokio::net::TcpStream;
 
 /// Android global animation scale triple (`window`, `transition`, `animator`), used for RAII restore.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1082,6 +1085,340 @@ impl AndroidDevice {
             ));
         }
         Ok(mp4)
+    }
+
+    // -------------------------------------------------------------------------
+    // Sprint B: Focus-Isolated Virtual Displays, Display-Targeted I/O & H.264 Stream
+    // -------------------------------------------------------------------------
+
+    /// Creates a focus-isolated headless virtual display managed by `papz-helper.dex` and returns its display ID.
+    pub async fn create_virtual_display(
+        &self,
+        spec: &VirtualDisplaySpec,
+    ) -> Result<u32, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_display_create(spec).await
+    }
+
+    /// Resizes a helper-managed virtual display and recreates its push `ImageReader` surface cleanly.
+    pub async fn resize_virtual_display(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+        dpi: u32,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_display_resize(display_id, width, height, dpi)
+            .await
+    }
+
+    /// Destroys a helper-managed virtual display and closes its backing `ImageReader`.
+    pub async fn destroy_virtual_display(&self, display_id: u32) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_display_destroy(display_id).await
+    }
+
+    /// Lists all active virtual displays managed by `papz-helper.dex`.
+    pub async fn list_virtual_displays(&self) -> Result<Vec<VirtualDisplayInfo>, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_display_list().await
+    }
+
+    /// Push `ImageReader` smart-diff WebP capture (`UNCHANGED` skip when frame sequence <= `if_newer_than_seq`).
+    pub async fn screencap_webp_if_newer(
+        &self,
+        display_id: Option<u32>,
+        quality: u8,
+        max_width: u32,
+        if_newer_than_seq: u64,
+    ) -> Result<SmartFrame, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_screencap_webp_if_newer(display_id, quality, max_width, if_newer_than_seq)
+            .await
+    }
+
+    /// Dumps the accessibility XML hierarchy scoped strictly to `display_id`.
+    pub async fn dump_ui_xml_on_display(&self, display_id: u32) -> Result<String, AdbError> {
+        self.dump_ui_xml_for_display(Some(display_id)).await
+    }
+
+    /// Injects a tap at `(x, y)` targeted strictly to `display_id` via `InputEvent.setDisplayId`.
+    pub async fn tap_on_display(
+        &self,
+        x: i32,
+        y: i32,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        if self.ensure_helper().await.is_ok()
+            && self.helper_tap_on_display(x, y, 25, display_id).await.is_ok()
+        {
+            return Ok(());
+        }
+        self.exec_text(&format!("input -d {display_id} tap {x} {y}"))
+            .await?;
+        Ok(())
+    }
+
+    /// Injects a double-tap at `(x, y)` targeted strictly to `display_id`.
+    pub async fn double_tap_on_display(
+        &self,
+        x: i32,
+        y: i32,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        if self.ensure_helper().await.is_ok()
+            && self
+                .helper_double_tap_on_display(x, y, display_id)
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        self.exec_text(&format!(
+            "input -d {display_id} tap {x} {y} && sleep 0.06 && input -d {display_id} tap {x} {y}"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Injects a linear swipe gesture targeted strictly to `display_id`.
+    pub async fn swipe_on_display(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        let dur = duration_ms.clamp(50, 5_000);
+        if self.ensure_helper().await.is_ok()
+            && self
+                .helper_swipe_on_display(x1, y1, x2, y2, dur, display_id)
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        self.exec_text(&format!(
+            "input -d {display_id} swipe {x1} {y1} {x2} {y2} {dur}"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Dispatches a key event targeted strictly to `display_id`.
+    pub async fn key_on_display(
+        &self,
+        key: MobileKey,
+        display_id: u32,
+    ) -> Result<(), AdbError> {
+        let code = key.to_android_keycode();
+        if self.ensure_helper().await.is_ok()
+            && self
+                .helper_key_on_display(code, Some(display_id))
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
+        self.exec_text(&format!("input -d {display_id} keyevent {code}"))
+            .await?;
+        Ok(())
+    }
+
+    /// Launches an app directly onto `display_id` via `am start -W --display <id>` without disturbing Display 0.
+    pub async fn launch_on_display(
+        &self,
+        package: &str,
+        activity: Option<&str>,
+        display_id: u32,
+    ) -> Result<String, AdbError> {
+        validate_android_ident(package)?;
+        if let Some(act) = activity {
+            validate_android_component(act)?;
+            return self
+                .exec_text(&format!("am start -W --display {display_id} -n {package}/{act}"))
+                .await;
+        }
+        let resolved_raw = self
+            .exec_text(&format!("cmd package resolve-activity --brief {package}"))
+            .await?;
+        if let Some(component) = crate::telemetry::parse_resolved_activity(&resolved_raw) {
+            return self
+                .exec_text(&format!(
+                    "am start -W --display {display_id} -n {component}"
+                ))
+                .await;
+        }
+        self.exec_text(&format!(
+            "am start -W --display {display_id} -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package}"
+        ))
+        .await
+    }
+
+    /// Starts the hardware `MediaCodec` H.264 Annex-B video stream on `localabstract:papz_mobile_video`.
+    pub async fn start_video_stream(&self, config: &VideoStreamConfig) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_video_start(config).await
+    }
+
+    /// Stops the active hardware `MediaCodec` H.264 video stream and releases its mirror display.
+    pub async fn stop_video_stream(&self) -> Result<(), AdbError> {
+        self.helper_video_stop().await
+    }
+
+    /// Opens a persistent raw ADB smart-socket stream to `localabstract:papz_mobile_video`.
+    pub async fn connect_video_stream(&self) -> Result<TcpStream, AdbError> {
+        self.helper_connect_video_stream().await
+    }
+}
+
+impl DeviceDriver for AndroidDevice {
+    type Error = AdbError;
+
+    fn platform(&self) -> Platform {
+        Platform::Android
+    }
+
+    fn serial(&self) -> &str {
+        AndroidDevice::serial(self)
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            virtual_displays: true,
+            video_stream: true,
+            audio_inject: false,
+            audio_capture: false,
+            clipboard: true,
+            file_transfer: true,
+            telemetry: true,
+            ios_native: false,
+        }
+    }
+
+    async fn device_details(&self) -> Result<DeviceDetails, Self::Error> {
+        let info = DeviceInfo {
+            serial: self.serial.clone(),
+            platform: Platform::Android,
+            transport: classify_adb_transport(&self.serial),
+            state: DeviceState::Online,
+            model: None,
+            product: None,
+            device_name: None,
+            transport_id: None,
+        };
+        self.probe_details(info).await
+    }
+
+    async fn capture_screenshot_png(
+        &self,
+        display_id: Option<u32>,
+    ) -> Result<Vec<u8>, Self::Error> {
+        if let Some(id) = display_id.filter(|&id| id > 0) {
+            if self.ensure_helper().await.is_ok() {
+                if let Ok(png) = self.helper_screencap_png_for_display(Some(id)).await {
+                    return Ok(png);
+                }
+            }
+            let bytes = self
+                .wire
+                .device_service_bytes(
+                    &self.serial,
+                    &format!("exec:screencap -d {id} -p"),
+                    MAX_BINARY_PAYLOAD_BYTES,
+                )
+                .await?;
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err(AdbError::MalformedResponse(format!(
+                    "screencap -d {id} did not return a valid PNG"
+                )));
+            }
+            return Ok(bytes);
+        }
+        self.screencap_png().await
+    }
+
+    async fn dump_ui_hierarchy(&self, display_id: Option<u32>) -> Result<String, Self::Error> {
+        self.dump_ui_xml_for_display(display_id).await
+    }
+
+    async fn tap(&self, x: i32, y: i32, display_id: Option<u32>) -> Result<(), Self::Error> {
+        match display_id {
+            Some(id) => self.tap_on_display(x, y, id).await,
+            None => AndroidDevice::tap(self, x, y).await,
+        }
+    }
+
+    async fn swipe(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+        display_id: Option<u32>,
+    ) -> Result<(), Self::Error> {
+        match display_id {
+            Some(id) => self.swipe_on_display(x1, y1, x2, y2, duration_ms, id).await,
+            None => AndroidDevice::swipe(self, x1, y1, x2, y2, duration_ms).await,
+        }
+    }
+
+    async fn input_text(&self, text: &str, display_id: Option<u32>) -> Result<(), Self::Error> {
+        if let Some(id) = display_id {
+            if text.is_empty() {
+                return Ok(());
+            }
+            if self.ensure_helper().await.is_ok()
+                && self
+                    .helper_type_utf8_on_display(text, false, id)
+                    .await
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            let escaped = escape_android_input_text(text);
+            self.exec_text(&format!("input -d {id} text {escaped}"))
+                .await?;
+            return Ok(());
+        }
+        AndroidDevice::input_text(self, text).await
+    }
+
+    async fn press_key(&self, key: MobileKey, display_id: Option<u32>) -> Result<(), Self::Error> {
+        match display_id {
+            Some(id) => self.key_on_display(key, id).await,
+            None => self.key_event(key).await,
+        }
+    }
+}
+
+impl VirtualDisplayExt for AndroidDevice {
+    async fn create_virtual_display(
+        &self,
+        spec: &VirtualDisplaySpec,
+    ) -> Result<u32, Self::Error> {
+        AndroidDevice::create_virtual_display(self, spec).await
+    }
+
+    async fn destroy_virtual_display(&self, display_id: u32) -> Result<(), Self::Error> {
+        AndroidDevice::destroy_virtual_display(self, display_id).await
+    }
+}
+
+impl VideoStreamExt for AndroidDevice {
+    async fn start_video_stream(
+        &self,
+        config: &VideoStreamConfig,
+    ) -> Result<(), Self::Error> {
+        AndroidDevice::start_video_stream(self, config).await
+    }
+
+    async fn stop_video_stream(&self, _display_id: Option<u32>) -> Result<(), Self::Error> {
+        AndroidDevice::stop_video_stream(self).await
     }
 }
 

@@ -1,10 +1,16 @@
-//! Live browser watch & human takeover server (`papz-mobile watch`) with `LMI1` framing support.
+//! Live browser watch & human takeover server (`papz-mobile watch`) with `LMI1` framing,
+//! 30-60 FPS WebCodecs H.264 (`PMV1`) streaming, automatic WebP fallback, and live GOP replay.
 //!
-//! Serves a zero-CDN dark-mode mobile viewport over HTTP/1.1 + WebSocket on loopback/LAN,
+//! Serves a zero-CDN Dark Zinc mobile viewport over HTTP/1.1 + WebSocket on loopback/LAN,
 //! gated by constant-time token auth, with `dHash` idle deduplication, interactive
-//! click/swipe takeover, hardware Back, Home, and Recents controls, and optional `.lmirec` recording.
+//! click/swipe takeover, hardware Back, Home, and Recents controls, `/api/takeover` banner,
+//! and optional `.lmirec` / `.mp4` replay capture.
 
+use crate::mp4_mux::mux_h264_mp4_to_file;
 use crate::recorder::{Frame, MobileRecorder, SessionEncoder, TileCodec};
+use crate::video::{
+    GopRingBuffer, GopSnapshot, Pmv1Packet, DEFAULT_GOP_MAX_BYTES, DEFAULT_GOP_MAX_DURATION_SECS,
+};
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -12,14 +18,15 @@ use papz_mobile_adb::AndroidDevice;
 use papz_mobile_core::{atomic_write_file, ct_eq_str, now_unix_secs, random_token_b64url, MobileKey};
 use papz_mobile_ui::{dhash_distance, encode_for_agent, wrap_preencoded_webp};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, watch, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 /// Shared cross-process state file coordinating `human_takeover` requests between
@@ -133,6 +140,8 @@ pub enum WatchError {
     Record(String),
     #[error("LMI1 encode error: {0}")]
     Proto(String),
+    #[error("replay mux error: {0}")]
+    Media(#[from] crate::MediaError),
 }
 
 /// Configuration for the live browser watch server.
@@ -158,6 +167,122 @@ impl Default for WatchOptions {
             token: None,
             record_lmirec: None,
         }
+    }
+}
+
+/// Transport selection policy for the live watch viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatchVideoMode {
+    /// Stream H.264 `PMV1` binary packets to WebCodecs clients and fall back to WebP automatically.
+    #[default]
+    Auto,
+    /// Use WebP polling frames only.
+    WebPOnly,
+    /// Prefer H.264 `PMV1` WebCodecs streaming (still falls back to WebP if a client lacks WebCodecs).
+    H264Preferred,
+}
+
+/// Extended watch server configuration supporting H.264 WebCodecs streaming and live GOP replay.
+#[derive(Debug, Clone)]
+pub struct WatchServerConfig {
+    pub options: WatchOptions,
+    pub prefer_h264: bool,
+    pub video_mode: WatchVideoMode,
+    pub gop_max_duration_secs: u64,
+    pub gop_max_bytes: usize,
+}
+
+impl Default for WatchServerConfig {
+    fn default() -> Self {
+        Self {
+            options: WatchOptions::default(),
+            prefer_h264: true,
+            video_mode: WatchVideoMode::Auto,
+            gop_max_duration_secs: DEFAULT_GOP_MAX_DURATION_SECS,
+            gop_max_bytes: DEFAULT_GOP_MAX_BYTES,
+        }
+    }
+}
+
+impl From<WatchOptions> for WatchServerConfig {
+    fn from(options: WatchOptions) -> Self {
+        Self {
+            options,
+            prefer_h264: false,
+            video_mode: WatchVideoMode::WebPOnly,
+            gop_max_duration_secs: DEFAULT_GOP_MAX_DURATION_SECS,
+            gop_max_bytes: DEFAULT_GOP_MAX_BYTES,
+        }
+    }
+}
+
+/// Cloneable control handle to a running watch server, allowing Wave 2 callers to pump
+/// `PMV1` H.264 packets into live WebCodecs viewers and snapshot the live GOP ring buffer.
+#[derive(Clone)]
+pub struct WatchHandle {
+    local_addr: SocketAddr,
+    token: String,
+    state: Arc<WatchState>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl WatchHandle {
+    /// Returns the bound local socket address.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the active bearer/query authentication token.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Returns the ready-to-open browser URL including the authentication token.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("http://{}/?token={}", self.local_addr, self.token)
+    }
+
+    /// Feeds a `PMV1` H.264/H.265 packet into the live GOP ring buffer and broadcasts it as a
+    /// binary WebSocket frame to connected WebCodecs viewers. Returns active subscriber count.
+    pub async fn push_video_packet(&self, packet: Pmv1Packet) -> usize {
+        let encoded = packet.encode_bytes();
+        {
+            let mut cache = self.state.h264_init.lock().await;
+            if packet.is_stream_info() {
+                cache.stream_info = Some(encoded.clone());
+            } else if packet.is_codec_config() {
+                cache.codec_config = Some(encoded.clone());
+            } else if packet.is_keyframe() {
+                cache.latest_keyframe = Some(encoded.clone());
+            }
+        }
+        {
+            let mut ring = self.state.gop_ring.lock().await;
+            ring.push(packet);
+        }
+        self.state
+            .last_h264_unix
+            .store(now_unix_secs(), Ordering::Relaxed);
+        self.state.video_tx.send(encoded).unwrap_or(0)
+    }
+
+    /// Captures an IDR-aligned [`GopSnapshot`] of the live ring buffer for replay or `.papztrace`.
+    pub async fn snapshot_gop(&self) -> GopSnapshot {
+        self.state.gop_ring.lock().await.snapshot()
+    }
+
+    /// Snapshots the live GOP ring buffer and muxes it to a playable `.mp4` file at `path`.
+    pub async fn save_replay_mp4(&self, path: &Path) -> Result<usize, WatchError> {
+        let snapshot = self.snapshot_gop().await;
+        Ok(mux_h264_mp4_to_file(&snapshot, path)?)
+    }
+
+    /// Signals the watch server to shut down gracefully.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -198,14 +323,58 @@ struct BroadcastFrame {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ViewerCommand {
-    Tap { x: i32, y: i32 },
-    Swipe { x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: Option<u32> },
-    Key { key: String },
-    SetPaused { paused: bool },
+    Tap {
+        x: i32,
+        y: i32,
+    },
+    Swipe {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: Option<u32>,
+    },
+    Key {
+        key: String,
+    },
+    SetPaused {
+        paused: bool,
+    },
+    ClientCaps {
+        webcodecs: bool,
+    },
 }
 
-/// Starts the live watch HTTP + WebSocket server until `Ctrl+C` (returns bound URL + token).
-pub async fn run_watch_server(device: AndroidDevice, opts: WatchOptions) -> Result<(), WatchError> {
+#[derive(Default)]
+struct H264InitCache {
+    stream_info: Option<Bytes>,
+    codec_config: Option<Bytes>,
+    latest_keyframe: Option<Bytes>,
+}
+
+struct WatchState {
+    expected_token: String,
+    device: AndroidDevice,
+    webp_tx: broadcast::Sender<Arc<String>>,
+    latest_webp: Mutex<Option<Arc<String>>>,
+    video_tx: broadcast::Sender<Bytes>,
+    h264_init: Mutex<H264InitCache>,
+    gop_ring: Mutex<GopRingBuffer>,
+    last_h264_unix: AtomicU64,
+    webp_fallback_clients: AtomicUsize,
+    paused: AtomicBool,
+    recorder: Option<Mutex<MobileRecorder>>,
+    read_only: bool,
+    h264_enabled: bool,
+}
+
+/// Starts the live watch HTTP + WebSocket server in the background and returns a [`WatchHandle`]
+/// plus the server task handle (runs until `WatchHandle::shutdown()` or `Ctrl+C`).
+pub async fn start_watch_server(
+    device: AndroidDevice,
+    config: WatchServerConfig,
+) -> Result<(WatchHandle, tokio::task::JoinHandle<Result<(), WatchError>>), WatchError> {
+    let opts = &config.options;
     let token = opts
         .token
         .clone()
@@ -221,48 +390,76 @@ pub async fn run_watch_server(device: AndroidDevice, opts: WatchOptions) -> Resu
     let local_addr = listener.local_addr()?;
 
     let recorder = if let Some(path) = &opts.record_lmirec {
-        Some(Arc::new(Mutex::new(
+        Some(Mutex::new(
             MobileRecorder::create(path).map_err(|e| WatchError::Record(e.to_string()))?,
-        )))
+        ))
     } else {
         None
     };
 
     let (device_w, device_h) = device.screen_size().await.unwrap_or((1080, 2400));
-    let paused = Arc::new(AtomicBool::new(false));
-    let (tx, _rx) = broadcast::channel::<Arc<String>>(8);
-    let latest_frame: Arc<Mutex<Option<Arc<String>>>> = Arc::new(Mutex::new(None));
+    let (webp_tx, _) = broadcast::channel::<Arc<String>>(8);
+    let (video_tx, _) = broadcast::channel::<Bytes>(64);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let h264_enabled = config.prefer_h264 && config.video_mode != WatchVideoMode::WebPOnly;
+
+    let state = Arc::new(WatchState {
+        expected_token: token.clone(),
+        device: device.clone(),
+        webp_tx,
+        latest_webp: Mutex::new(None),
+        video_tx,
+        h264_init: Mutex::new(H264InitCache::default()),
+        gop_ring: Mutex::new(GopRingBuffer::new(
+            config.gop_max_duration_secs,
+            config.gop_max_bytes,
+        )),
+        last_h264_unix: AtomicU64::new(0),
+        webp_fallback_clients: AtomicUsize::new(0),
+        paused: AtomicBool::new(false),
+        recorder,
+        read_only: opts.read_only,
+        h264_enabled,
+    });
 
     eprintln!(
-        "papz-mobile live watch listening on http://{local_addr}/?token={token} (device={}, read_only={})",
+        "papz-mobile live watch listening on http://{local_addr}/?token={token} (device={}, read_only={}, h264={})",
         device.serial(),
-        opts.read_only
+        opts.read_only,
+        h264_enabled
     );
 
-    // 1. Background capture loop: screencap -> piccy WebP -> dHash dedup -> broadcast + optional .lmirec.
-    let cap_device = device.clone();
-    let cap_tx = tx.clone();
-    let cap_latest = Arc::clone(&latest_frame);
-    let cap_paused = Arc::clone(&paused);
-    let cap_rec = recorder.clone();
+    // 1. Background WebP capture loop: active always in WebP-only mode, or as automatic fallback
+    //    when no live H.264 stream is flowing or when any browser client falls back from WebCodecs.
+    let cap_state = Arc::clone(&state);
     let interval_ms = (1000.0 / opts.fps.clamp(0.5, 15.0)) as u64;
     let max_dim = opts.max_dimension;
     let quality = opts.quality;
-    let read_only = opts.read_only;
 
     let capture_task = tokio::spawn(async move {
         let mut last_dhash = String::new();
         let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
         loop {
             ticker.tick().await;
-            if cap_paused.load(Ordering::Relaxed) {
+            if cap_state.paused.load(Ordering::Relaxed) {
                 continue;
             }
+            if cap_state.h264_enabled {
+                let last_h264 = cap_state.last_h264_unix.load(Ordering::Relaxed);
+                let h264_fresh = last_h264 > 0 && now_unix_secs().saturating_sub(last_h264) <= 3;
+                let need_fallback = cap_state.webp_fallback_clients.load(Ordering::Relaxed) > 0;
+                if h264_fresh && !need_fallback && cap_state.recorder.is_none() {
+                    continue;
+                }
+            }
             // Fast path: on-device scaled WebP (~25 KB over Wi-Fi vs ~2 MB raw PNG).
-            let encoded = if let Ok((w, h, webp)) = cap_device.helper_screencap_webp(max_dim, quality).await {
+            let encoded = if let Ok((w, h, webp)) =
+                cap_state.device.helper_screencap_webp(max_dim, quality).await
+            {
                 wrap_preencoded_webp(w, h, webp)
             } else {
-                let Ok(raw_png) = cap_device.screencap_png().await else {
+                let Ok(raw_png) = cap_state.device.screencap_png().await else {
                     continue;
                 };
                 let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dim) else {
@@ -275,9 +472,10 @@ pub async fn run_watch_server(device: AndroidDevice, opts: WatchOptions) -> Resu
             }
             last_dhash = encoded.dhash.clone();
 
-            if let Some(rec) = &cap_rec {
+            if let Some(rec) = &cap_state.recorder {
                 let mut guard = rec.lock().await;
-                let _ = guard.record_webp_frame(encoded.width, encoded.height, encoded.bytes.clone());
+                let _ =
+                    guard.record_webp_frame(encoded.width, encoded.height, encoded.bytes.clone());
             }
 
             let payload = BroadcastFrame {
@@ -288,54 +486,71 @@ pub async fn run_watch_server(device: AndroidDevice, opts: WatchOptions) -> Resu
                 mime: encoded.mime_type,
                 b64: base64::engine::general_purpose::STANDARD.encode(&encoded.bytes),
                 paused: false,
-                read_only,
+                read_only: cap_state.read_only,
             };
             if let Ok(json_str) = serde_json::to_string(&payload) {
                 let arc = Arc::new(json_str);
-                *cap_latest.lock().await = Some(Arc::clone(&arc));
-                let _ = cap_tx.send(arc);
+                *cap_state.latest_webp.lock().await = Some(Arc::clone(&arc));
+                let _ = cap_state.webp_tx.send(arc);
             }
         }
     });
 
-    // 2. Accept loop handling HTTP viewer page and WebSocket upgrade on `/ws`.
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            _ = tokio::signal::ctrl_c() => break,
-            res = listener.accept() => res?,
-        };
-        let (stream, _) = accepted;
-        let tok = token.clone();
-        let dev = device.clone();
-        let btx = tx.clone();
-        let latest = Arc::clone(&latest_frame);
-        let pflag = Arc::clone(&paused);
-        let rec = recorder.clone();
-        tokio::spawn(async move {
-            let _ = handle_connection(stream, &tok, dev, btx, latest, pflag, rec, read_only).await;
-        });
-    }
+    let handle = WatchHandle {
+        local_addr,
+        token,
+        state: Arc::clone(&state),
+        shutdown_tx,
+    };
 
-    capture_task.abort();
-    if let Some(rec) = recorder {
-        let mut guard = rec.lock().await;
-        let _ = guard.flush();
-    }
-    Ok(())
+    // 2. Accept loop handling HTTP viewer page, `/api/takeover`, and WebSocket upgrade on `/ws`.
+    let server_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => break,
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = listener.accept() => res?,
+            };
+            let (stream, _) = accepted;
+            let conn_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _ = handle_connection(stream, conn_state).await;
+            });
+        }
+
+        capture_task.abort();
+        if let Some(rec) = &state.recorder {
+            let mut guard = rec.lock().await;
+            let _ = guard.flush();
+        }
+        Ok(())
+    });
+
+    Ok((handle, server_task))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_connection(
-    mut stream: TcpStream,
-    expected_token: &str,
+/// Starts the live watch HTTP + WebSocket server with [`WatchServerConfig`] until `Ctrl+C`.
+pub async fn run_watch_server_with_config(
     device: AndroidDevice,
-    tx: broadcast::Sender<Arc<String>>,
-    latest: Arc<Mutex<Option<Arc<String>>>>,
-    paused: Arc<AtomicBool>,
-    recorder: Option<Arc<Mutex<MobileRecorder>>>,
-    read_only: bool,
+    config: WatchServerConfig,
 ) -> Result<(), WatchError> {
+    let (_handle, task) = start_watch_server(device, config).await?;
+    task.await
+        .map_err(|e| WatchError::Io(std::io::Error::other(format!("watch task join: {e}"))))?
+}
+
+/// Starts the live watch HTTP + WebSocket server until `Ctrl+C` (returns bound URL + token).
+pub async fn run_watch_server(device: AndroidDevice, opts: WatchOptions) -> Result<(), WatchError> {
+    run_watch_server_with_config(device, WatchServerConfig::from(opts)).await
+}
+
+async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Result<(), WatchError> {
     // Peek HTTP request head (capped at 8 KiB) to distinguish `GET /` from WebSocket `/ws`.
     let mut peek_buf = [0u8; 8192];
     let n = stream.peek(&mut peek_buf).await?;
@@ -349,7 +564,7 @@ async fn handle_connection(
     let path_and_query = parts.next().unwrap_or("/");
     let route_path = path_and_query.split('?').next().unwrap_or("/");
 
-    if !is_authorized(&head, path_and_query, expected_token) {
+    if !is_authorized(&head, path_and_query, &state.expected_token) {
         let mut discard = vec![0u8; n];
         let _ = stream.read(&mut discard).await;
         let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUnauthorized (missing or invalid token)\n";
@@ -357,9 +572,10 @@ async fn handle_connection(
         return Ok(());
     }
 
-    let is_ws = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("upgrade:") && l.to_ascii_lowercase().contains("websocket"));
+    let is_ws = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("upgrade:")
+            && l.to_ascii_lowercase().contains("websocket")
+    });
 
     if is_ws && route_path == "/ws" {
         let ws = tokio_tungstenite::accept_async(stream)
@@ -367,17 +583,48 @@ async fn handle_connection(
             .map_err(|e| WatchError::Io(std::io::Error::other(e.to_string())))?;
         let (mut ws_sink, mut ws_stream) = ws.split();
 
-        if let Some(frame) = latest.lock().await.clone() {
+        // Prime newly joined viewers with latest WebP frame and any cached H.264 init headers.
+        if let Some(frame) = state.latest_webp.lock().await.clone() {
             let _ = ws_sink.send(Message::Text((*frame).clone())).await;
         }
-        let mut rx = tx.subscribe();
+        if state.h264_enabled {
+            let (si, cfg, kf) = {
+                let cache = state.h264_init.lock().await;
+                (
+                    cache.stream_info.clone(),
+                    cache.codec_config.clone(),
+                    cache.latest_keyframe.clone(),
+                )
+            };
+            for pkt in [si, cfg, kf].into_iter().flatten() {
+                if ws_sink.send(Message::Binary(pkt.to_vec())).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+
+        let mut webp_rx = state.webp_tx.subscribe();
+        let mut video_rx = state.video_tx.subscribe();
+        let mut client_prefers_webcodecs = state.h264_enabled;
+        let mut counted_fallback = false;
 
         loop {
             tokio::select! {
-                msg = rx.recv() => {
+                msg = webp_rx.recv() => {
                     match msg {
                         Ok(frame) => {
                             if ws_sink.send(Message::Text((*frame).clone())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+                vmsg = video_rx.recv(), if state.h264_enabled && client_prefers_webcodecs => {
+                    match vmsg {
+                        Ok(pkt_bytes) => {
+                            if ws_sink.send(Message::Binary(pkt_bytes.to_vec())).await.is_err() {
                                 break;
                             }
                         }
@@ -389,7 +636,18 @@ async fn handle_connection(
                     match incoming {
                         Some(Ok(Message::Text(txt))) => {
                             if let Ok(cmd) = serde_json::from_str::<ViewerCommand>(&txt) {
-                                handle_viewer_cmd(cmd, &device, &paused, &recorder, read_only).await;
+                                if let ViewerCommand::ClientCaps { webcodecs } = cmd {
+                                    client_prefers_webcodecs = webcodecs && state.h264_enabled;
+                                    if !webcodecs && !counted_fallback {
+                                        state.webp_fallback_clients.fetch_add(1, Ordering::Relaxed);
+                                        counted_fallback = true;
+                                    } else if webcodecs && counted_fallback {
+                                        state.webp_fallback_clients.fetch_sub(1, Ordering::Relaxed);
+                                        counted_fallback = false;
+                                    }
+                                } else {
+                                    handle_viewer_cmd(cmd, &state).await;
+                                }
                             }
                         }
                         Some(Ok(Message::Ping(p))) => {
@@ -400,6 +658,10 @@ async fn handle_connection(
                     }
                 }
             }
+        }
+
+        if counted_fallback {
+            state.webp_fallback_clients.fetch_sub(1, Ordering::Relaxed);
         }
         return Ok(());
     }
@@ -412,11 +674,12 @@ async fn handle_connection(
     if route_path == "/api/takeover" && method.eq_ignore_ascii_case("GET") {
         let state_path = default_takeover_state_path();
         let now = now_unix_secs();
-        let mut state = read_takeover_state(&state_path).unwrap_or_default();
-        if !state.is_pending_at(now) {
-            state.active = false;
+        let mut tstate = read_takeover_state(&state_path).unwrap_or_default();
+        if !tstate.is_pending_at(now) {
+            tstate.active = false;
         }
-        let body = serde_json::to_string(&state).unwrap_or_else(|_| r#"{"active":false}"#.to_string());
+        let body =
+            serde_json::to_string(&tstate).unwrap_or_else(|_| r#"{"active":false}"#.to_string());
         write_json_response(&mut stream, "200 OK", &body).await?;
         return Ok(());
     }
@@ -435,7 +698,7 @@ async fn handle_connection(
     }
 
     // Plain HTTP GET / -> serve embedded live watch HTML page.
-    let body = WATCH_HTML.replace("__SERIAL__", device.serial());
+    let body = WATCH_HTML.replace("__SERIAL__", state.device.serial());
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -459,20 +722,14 @@ async fn write_json_response(
     Ok(())
 }
 
-async fn handle_viewer_cmd(
-    cmd: ViewerCommand,
-    device: &AndroidDevice,
-    paused: &Arc<AtomicBool>,
-    recorder: &Option<Arc<Mutex<MobileRecorder>>>,
-    read_only: bool,
-) {
+async fn handle_viewer_cmd(cmd: ViewerCommand, state: &WatchState) {
     match cmd {
         ViewerCommand::SetPaused { paused: p } => {
-            paused.store(p, Ordering::Relaxed);
+            state.paused.store(p, Ordering::Relaxed);
         }
-        ViewerCommand::Tap { x, y } if !read_only => {
-            let _ = device.tap(x, y).await;
-            if let Some(rec) = recorder {
+        ViewerCommand::Tap { x, y } if !state.read_only => {
+            let _ = state.device.tap(x, y).await;
+            if let Some(rec) = &state.recorder {
                 let _ = rec.lock().await.record_tap(x, y);
             }
         }
@@ -482,13 +739,16 @@ async fn handle_viewer_cmd(
             x2,
             y2,
             duration_ms,
-        } if !read_only => {
-            let _ = device.swipe(x1, y1, x2, y2, duration_ms.unwrap_or(280)).await;
+        } if !state.read_only => {
+            let _ = state
+                .device
+                .swipe(x1, y1, x2, y2, duration_ms.unwrap_or(280))
+                .await;
         }
-        ViewerCommand::Key { key } if !read_only => {
+        ViewerCommand::Key { key } if !state.read_only => {
             if let Some(k) = MobileKey::parse(&key) {
-                let _ = device.key_event(k).await;
-                if let Some(rec) = recorder {
+                let _ = state.device.key_event(k).await;
+                if let Some(rec) = &state.recorder {
                     let _ = rec.lock().await.record_key(k.to_android_keycode());
                 }
             }
@@ -544,7 +804,8 @@ const WATCH_HTML: &str = r#"<!doctype html>
   #resumeAgentBtn { background:#059669; border-color:#10b981; color:#ecfdf5; font-weight:600; white-space:nowrap; }
   #resumeAgentBtn:hover { background:#10b981; }
   main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:16px; gap:12px; }
-  #screen { max-height:78vh; max-width:92vw; border-radius:16px; border:2px solid #27272a; background:#000; cursor:crosshair; user-select:none; }
+  #screen, #videoCanvas { max-height:78vh; max-width:92vw; border-radius:16px; border:2px solid #27272a; background:#000; cursor:crosshair; user-select:none; }
+  #videoCanvas { display:none; }
   .nav { display:flex; gap:12px; }
 </style>
 </head>
@@ -567,19 +828,167 @@ const WATCH_HTML: &str = r#"<!doctype html>
 </section>
 <main>
   <img id="screen" alt="Live device screen" draggable="false" />
+  <canvas id="videoCanvas" aria-label="Live H.264 device screen"></canvas>
 </main>
 <script>
 const params = new URLSearchParams(location.search);
 const token = params.get('token') || '';
 const proto = location.protocol === 'https:' ? 'wss' : 'ws';
 const ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+ws.binaryType = 'arraybuffer';
+
 const img = document.getElementById('screen');
+const canvas = document.getElementById('videoCanvas');
+const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
 const pauseBtn = document.getElementById('pauseBtn');
 const takeoverBanner = document.getElementById('takeoverBanner');
 const takeoverReason = document.getElementById('takeoverReason');
 const resumeAgentBtn = document.getElementById('resumeAgentBtn');
+
 let devW = 1080, devH = 2400, paused = false, downPt = null, frames = 0;
+const supportsWebCodecs = ('VideoDecoder' in window) && (typeof EncodedVideoChunk !== 'undefined');
+let webcodecsFailed = !supportsWebCodecs;
+let usingH264 = false;
+let decoder = null;
+let decoderCodec = null;
+let latestCodecConfig = null;
+let awaitingKeyframe = true;
+
+function hex2(b) { return b.toString(16).padStart(2, '0'); }
+
+function extractSpsFromAnnexB(buf) {
+  let i = 0;
+  let nalStart = -1;
+  while (i < buf.length) {
+    let sc = 0;
+    if (i + 4 <= buf.length && buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 0 && buf[i + 3] === 1) sc = 4;
+    else if (i + 3 <= buf.length && buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1) sc = 3;
+    if (sc > 0) {
+      if (nalStart >= 0 && nalStart < i) {
+        const nal = buf.subarray(nalStart, i);
+        if (nal.length >= 4 && (nal[0] & 0x1f) === 7) return nal;
+      }
+      i += sc;
+      nalStart = i;
+    } else {
+      i++;
+    }
+  }
+  if (nalStart >= 0 && nalStart < buf.length) {
+    const nal = buf.subarray(nalStart);
+    if (nal.length >= 4 && (nal[0] & 0x1f) === 7) return nal;
+  }
+  return null;
+}
+
+function fallbackToWebp() {
+  webcodecsFailed = true;
+  usingH264 = false;
+  if (decoder) {
+    try { decoder.close(); } catch (_) {}
+    decoder = null;
+  }
+  canvas.style.display = 'none';
+  img.style.display = 'block';
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'client_caps', webcodecs: false }));
+  }
+}
+
+function configureDecoderFromSps(sps) {
+  const codecStr = `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
+  if (decoder && decoder.state === 'configured' && decoderCodec === codecStr) return true;
+  try {
+    if (decoder) {
+      try { decoder.close(); } catch (_) {}
+    }
+    decoder = new VideoDecoder({
+      output: (frame) => {
+        try {
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth;
+            canvas.height = frame.displayHeight;
+          }
+          ctx.drawImage(frame, 0, 0);
+          if (!usingH264) {
+            usingH264 = true;
+            img.style.display = 'none';
+            canvas.style.display = 'block';
+          }
+          frames++;
+          statusEl.textContent = `live (H.264 · #${frames})`;
+        } finally {
+          frame.close();
+        }
+      },
+      error: () => { fallbackToWebp(); }
+    });
+    decoder.configure({ codec: codecStr, optimizeForLatency: true });
+    decoderCodec = codecStr;
+    awaitingKeyframe = true;
+    return true;
+  } catch (_) {
+    fallbackToWebp();
+    return false;
+  }
+}
+
+function handlePmv1Packet(arrayBuf) {
+  if (arrayBuf.byteLength < 20) return;
+  const dv = new DataView(arrayBuf);
+  if (dv.getUint32(0, false) !== 0x504d5631) return; // "PMV1"
+  const flags = dv.getUint8(4);
+  const codec = dv.getUint8(5);
+  const ptsUs = Number(dv.getBigUint64(8, false));
+  const payloadLen = dv.getUint32(16, false);
+  if (20 + payloadLen > arrayBuf.byteLength) return;
+  const payload = new Uint8Array(arrayBuf, 20, payloadLen);
+
+  if ((flags & 0x04) !== 0) {
+    if (payload.byteLength >= 4) {
+      const w = dv.getUint16(20, false);
+      const h = dv.getUint16(22, false);
+      if (w > 0 && h > 0) { devW = w; devH = h; }
+    }
+    return;
+  }
+
+  if (webcodecsFailed || paused) return;
+  if (codec !== 1) { fallbackToWebp(); return; }
+
+  if ((flags & 0x01) !== 0) {
+    latestCodecConfig = new Uint8Array(payload);
+    const sps = extractSpsFromAnnexB(latestCodecConfig);
+    if (sps) configureDecoderFromSps(sps);
+    if ((flags & 0x02) === 0) return;
+  }
+
+  const isKey = (flags & 0x02) !== 0;
+  if (!decoder || decoder.state !== 'configured') {
+    const inlineSps = extractSpsFromAnnexB(payload);
+    if (!inlineSps || !configureDecoderFromSps(inlineSps)) return;
+  }
+  if (awaitingKeyframe && !isKey) return;
+
+  let chunkBytes = payload;
+  if (isKey && latestCodecConfig && !extractSpsFromAnnexB(payload)) {
+    const merged = new Uint8Array(latestCodecConfig.length + payload.length);
+    merged.set(latestCodecConfig, 0);
+    merged.set(payload, latestCodecConfig.length);
+    chunkBytes = merged;
+  }
+  try {
+    decoder.decode(new EncodedVideoChunk({
+      type: isKey ? 'key' : 'delta',
+      timestamp: ptsUs,
+      data: chunkBytes,
+    }));
+    if (isKey) awaitingKeyframe = false;
+  } catch (_) {
+    fallbackToWebp();
+  }
+}
 
 async function pollTakeover() {
   try {
@@ -608,14 +1017,23 @@ resumeAgentBtn.onclick = async () => {
 pollTakeover();
 setInterval(pollTakeover, 1500);
 
-ws.onopen = () => { statusEl.textContent = 'live'; };
+ws.onopen = () => {
+  statusEl.textContent = 'live';
+  ws.send(JSON.stringify({ type: 'client_caps', webcodecs: supportsWebCodecs }));
+};
 ws.onclose = () => { statusEl.textContent = 'disconnected'; };
 ws.onmessage = (ev) => {
+  if (ev.data instanceof ArrayBuffer) {
+    handlePmv1Packet(ev.data);
+    return;
+  }
   const f = JSON.parse(ev.data);
   devW = f.device_width; devH = f.device_height;
-  img.src = `data:${f.mime};base64,${f.b64}`;
-  frames++;
-  statusEl.textContent = f.read_only ? `live (read-only · #${frames})` : `live (interactive · #${frames})`;
+  if (!usingH264) {
+    img.src = `data:${f.mime};base64,${f.b64}`;
+    frames++;
+    statusEl.textContent = f.read_only ? `live (read-only · #${frames})` : `live (interactive · #${frames})`;
+  }
 };
 
 pauseBtn.onclick = () => {
@@ -624,25 +1042,29 @@ pauseBtn.onclick = () => {
   ws.send(JSON.stringify({ type: 'set_paused', paused }));
 };
 
-function toDeviceCoords(ev) {
-  const r = img.getBoundingClientRect();
+function toDeviceCoords(ev, el) {
+  const r = el.getBoundingClientRect();
   return {
     x: Math.round(((ev.clientX - r.left) / r.width) * devW),
     y: Math.round(((ev.clientY - r.top) / r.height) * devH),
   };
 }
-img.onpointerdown = (ev) => { downPt = toDeviceCoords(ev); };
-img.onpointerup = (ev) => {
-  if (!downPt) return;
-  const up = toDeviceCoords(ev);
-  const dx = up.x - downPt.x, dy = up.y - downPt.y;
-  if (Math.hypot(dx, dy) > 36) {
-    ws.send(JSON.stringify({ type: 'swipe', x1: downPt.x, y1: downPt.y, x2: up.x, y2: up.y, duration_ms: 260 }));
-  } else {
-    ws.send(JSON.stringify({ type: 'tap', x: up.x, y: up.y }));
-  }
-  downPt = null;
-};
+function bindPointerTarget(el) {
+  el.onpointerdown = (ev) => { downPt = toDeviceCoords(ev, el); };
+  el.onpointerup = (ev) => {
+    if (!downPt) return;
+    const up = toDeviceCoords(ev, el);
+    const dx = up.x - downPt.x, dy = up.y - downPt.y;
+    if (Math.hypot(dx, dy) > 36) {
+      ws.send(JSON.stringify({ type: 'swipe', x1: downPt.x, y1: downPt.y, x2: up.x, y2: up.y, duration_ms: 260 }));
+    } else {
+      ws.send(JSON.stringify({ type: 'tap', x: up.x, y: up.y }));
+    }
+    downPt = null;
+  };
+}
+bindPointerTarget(img);
+bindPointerTarget(canvas);
 function sendKey(key) { ws.send(JSON.stringify({ type: 'key', key })); }
 </script>
 </body>
@@ -707,5 +1129,30 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn watch_html_includes_webcodecs_decoder_and_webp_fallback_and_takeover() {
+        assert!(WATCH_HTML.contains("'VideoDecoder' in window"));
+        assert!(WATCH_HTML.contains("new VideoDecoder"));
+        assert!(WATCH_HTML.contains("frame.close()"));
+        assert!(WATCH_HTML.contains("fallbackToWebp"));
+        assert!(WATCH_HTML.contains("avc1."));
+        assert!(WATCH_HTML.contains("/api/takeover"));
+        assert!(WATCH_HTML.contains("/api/takeover/resolve"));
+        assert!(WATCH_HTML.contains("takeoverBanner"));
+    }
+
+    #[test]
+    fn watch_server_config_defaults_and_conversion() {
+        let cfg = WatchServerConfig::default();
+        assert!(cfg.prefer_h264);
+        assert_eq!(cfg.video_mode, WatchVideoMode::Auto);
+        assert_eq!(cfg.gop_max_duration_secs, DEFAULT_GOP_MAX_DURATION_SECS);
+        assert_eq!(cfg.gop_max_bytes, DEFAULT_GOP_MAX_BYTES);
+
+        let webp_cfg = WatchServerConfig::from(WatchOptions::default());
+        assert!(!webp_cfg.prefer_h264);
+        assert_eq!(webp_cfg.video_mode, WatchVideoMode::WebPOnly);
     }
 }

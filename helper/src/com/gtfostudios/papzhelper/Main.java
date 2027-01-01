@@ -1,5 +1,6 @@
 package com.gtfostudios.papzhelper;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Notification;
 import android.app.UiAutomation;
 import android.content.ClipData;
@@ -44,6 +45,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Tiny on-device {@code app_process} helper running under ADB {@code shell} UID on
@@ -61,7 +63,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class Main {
     private static final String SOCKET_NAME = "papz_mobile_helper";
     private static final String DEX_PATH = "/data/local/tmp/papz-helper.dex";
-    private static final String VERSION = "0.2.0";
+    private static final String VERSION = "0.3.0";
     private static final String PROTOCOL_BANNER = "PONG papz-helper v" + VERSION;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
     private static final int WORKER_THREADS = 4;
@@ -73,6 +75,7 @@ public final class Main {
     private static final Object EVENT_RING_LOCK = new Object();
 
     private static final ArrayDeque<EventItem> EVENT_RING = new ArrayDeque<>(EVENT_RING_CAPACITY);
+    private static final AtomicLong DISPLAY0_CAPTURE_SEQ = new AtomicLong(0L);
     private static long eventSeq = 0L;
 
     private static volatile boolean running = true;
@@ -84,6 +87,7 @@ public final class Main {
     private static ClipboardManager clipboardManager;
     private static Object inputManagerObj;
     private static Method injectInputEventMethod;
+    private static Method setDisplayIdMethod;
     private static UiAutomation uiAutomation;
     private static String uiAutomationErr = "";
     private static boolean eventListenerRegistered = false;
@@ -110,6 +114,10 @@ public final class Main {
             if (Looper.getMainLooper() == null) {
                 Looper.prepareMainLooper();
             }
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                VideoStreamer.shutdown();
+                VirtualDisplayManager.releaseAll();
+            }, "papz-cleanup-hook"));
             dexHash = computeFileFnv1a64Hex(DEX_PATH);
             initShellContext();
             initInputManager();
@@ -170,6 +178,8 @@ public final class Main {
 
     private static void shutdownResources() {
         running = false;
+        VideoStreamer.shutdown();
+        VirtualDisplayManager.releaseAll();
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (Throwable ignored) {}
         }
@@ -206,6 +216,16 @@ public final class Main {
     }
 
     private static void initInputManager() {
+        try {
+            setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
+        } catch (Throwable ignored) {
+            try {
+                setDisplayIdMethod = InputEvent.class.getDeclaredMethod("setDisplayId", int.class);
+                setDisplayIdMethod.setAccessible(true);
+            } catch (Throwable ignored2) {
+                setDisplayIdMethod = null;
+            }
+        }
         String[] candidates = {
             "android.hardware.input.InputManagerGlobal",
             "android.hardware.input.InputManager"
@@ -256,6 +276,16 @@ public final class Main {
                 connect0.invoke(ua);
             }
             uiAutomation = ua;
+
+            // Mandatory on API 37: enable FLAG_RETRIEVE_INTERACTIVE_WINDOWS (0x40) so
+            // getWindowsOnAllDisplays() exposes both Display 0 and focus-isolated Virtual Displays.
+            try {
+                AccessibilityServiceInfo info = ua.getServiceInfo();
+                if (info != null) {
+                    info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+                    ua.setServiceInfo(info);
+                }
+            } catch (Throwable ignored) {}
 
             // Hook ephemeral Toast/status and window transition listener for zero-polling watchers.
             try {
@@ -356,23 +386,80 @@ public final class Main {
                         + ",\"shell_ctx\":" + (shellContext != null)
                         + ",\"clipboard\":" + (clipboardManager != null)
                         + ",\"events\":" + eventListenerRegistered
+                        + ",\"vdisplays\":" + VirtualDisplayManager.activeCount()
+                        + ",\"video_streaming\":" + VideoStreamer.isRunning()
                         + ",\"dex_hash\":\"" + escapeJson(dexHash) + "\""
                         + ",\"uiauto_err\":\"" + escapeJson(uiAutomationErr) + "\"}";
                     writeResponse(out, true, json.getBytes(StandardCharsets.UTF_8));
                     break;
                 }
+                case "DISPLAY_CREATE": {
+                    int w = Integer.parseInt(parts[1]);
+                    int h = Integer.parseInt(parts[2]);
+                    int dpi = Integer.parseInt(parts[3]);
+                    String name = parts.length >= 5 ? parts[4] : "papz-vd";
+                    int id = VirtualDisplayManager.create(shellContext, w, h, dpi, name);
+                    writeResponse(out, true, ("OK " + id).getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "DISPLAY_RESIZE": {
+                    int id = Integer.parseInt(parts[1]);
+                    int w = Integer.parseInt(parts[2]);
+                    int h = Integer.parseInt(parts[3]);
+                    int dpi = Integer.parseInt(parts[4]);
+                    VirtualDisplayManager.resize(id, w, h, dpi);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "DISPLAY_DESTROY": {
+                    int id = Integer.parseInt(parts[1]);
+                    VirtualDisplayManager.destroy(id);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "DISPLAY_LIST": {
+                    String listing = VirtualDisplayManager.formatList();
+                    writeResponse(out, true, listing.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "VIDEO_START": {
+                    int dispId = parts.length >= 2 ? Integer.parseInt(parts[1]) : -1;
+                    int maxW = parts.length >= 3 ? Integer.parseInt(parts[2]) : 720;
+                    int maxFps = parts.length >= 4 ? Integer.parseInt(parts[3]) : 30;
+                    int bitrate = parts.length >= 5 ? Integer.parseInt(parts[4]) : 2_000_000;
+                    VideoStreamer.start(shellContext, dispId, maxW, maxFps, bitrate);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "VIDEO_STOP": {
+                    VideoStreamer.stop();
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
                 case "TAP": {
                     float x = Float.parseFloat(parts[1]);
                     float y = Float.parseFloat(parts[2]);
-                    long dur = parts.length >= 4 ? Long.parseLong(parts[3]) : 25L;
-                    injectTap(x, y, dur);
+                    long dur = 25L;
+                    int dispId = -1;
+                    if (parts.length == 4) {
+                        if (parts[3].startsWith("d:")) {
+                            dispId = Integer.parseInt(parts[3].substring(2));
+                        } else {
+                            dur = Long.parseLong(parts[3]);
+                        }
+                    } else if (parts.length >= 5) {
+                        dur = Long.parseLong(parts[3]);
+                        dispId = Integer.parseInt(parts[4]);
+                    }
+                    injectTap(x, y, dur, dispId);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "DOUBLE_TAP": {
                     float x = Float.parseFloat(parts[1]);
                     float y = Float.parseFloat(parts[2]);
-                    injectDoubleTap(x, y);
+                    int dispId = parts.length >= 4 ? Integer.parseInt(parts[3]) : -1;
+                    injectDoubleTap(x, y, dispId);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -382,7 +469,8 @@ public final class Main {
                     float x2 = Float.parseFloat(parts[3]);
                     float y2 = Float.parseFloat(parts[4]);
                     long dur = parts.length >= 6 ? Long.parseLong(parts[5]) : 300L;
-                    injectSwipe(x1, y1, x2, y2, dur);
+                    int dispId = parts.length >= 7 ? Integer.parseInt(parts[6]) : -1;
+                    injectSwipe(x1, y1, x2, y2, dur, dispId);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -392,7 +480,8 @@ public final class Main {
                     float x2 = Float.parseFloat(parts[3]);
                     float y2 = Float.parseFloat(parts[4]);
                     long dur = parts.length >= 6 ? Long.parseLong(parts[5]) : 600L;
-                    injectDrag(x1, y1, x2, y2, dur);
+                    int dispId = parts.length >= 7 ? Integer.parseInt(parts[6]) : -1;
+                    injectDrag(x1, y1, x2, y2, dur, dispId);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -402,7 +491,18 @@ public final class Main {
                     float startDist = Float.parseFloat(parts[3]);
                     float endDist = Float.parseFloat(parts[4]);
                     long dur = parts.length >= 6 ? Long.parseLong(parts[5]) : 350L;
-                    injectPinch(cx, cy, startDist, endDist, dur);
+                    int dispId = parts.length >= 7 ? Integer.parseInt(parts[6]) : -1;
+                    injectPinch(cx, cy, startDist, endDist, dur, dispId);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "KEY": {
+                    int keyCode = Integer.parseInt(parts[1]);
+                    int dispId = parts.length >= 3 ? Integer.parseInt(parts[2]) : -1;
+                    int metaState = parts.length >= 4 ? Integer.parseInt(parts[3]) : 0;
+                    synchronized (INPUT_LOCK) {
+                        injectKey(keyCode, metaState, dispId);
+                    }
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -413,7 +513,8 @@ public final class Main {
                         : new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
                     boolean clear = parts.length >= 3
                         && ("1".equals(parts[2]) || "true".equalsIgnoreCase(parts[2]));
-                    injectUnicodeText(text, clear);
+                    int dispId = parts.length >= 4 ? Integer.parseInt(parts[3]) : -1;
+                    injectUnicodeText(text, clear, dispId);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -447,15 +548,27 @@ public final class Main {
                     break;
                 }
                 case "SCREENCAP": {
-                    byte[] png = captureFastPng();
+                    int dispId = parts.length >= 2 ? Integer.parseInt(parts[1]) : -1;
+                    byte[] png = (dispId > 0 && VirtualDisplayManager.get(dispId) != null)
+                        ? VirtualDisplayManager.capturePng(dispId)
+                        : captureFastPng();
                     writeResponse(out, true, png);
                     break;
                 }
                 case "SCREENCAP_WEBP": {
                     int maxDim = parts.length >= 2 ? Integer.parseInt(parts[1]) : 720;
                     int quality = parts.length >= 3 ? Integer.parseInt(parts[2]) : 80;
-                    byte[] payload = captureFastWebp(maxDim, quality);
-                    writeResponse(out, true, payload);
+                    if (parts.length >= 4) {
+                        // Smart-diff mode: SCREENCAP_WEBP <max_dim> <quality> <display_id> [if_newer_than_seq]
+                        int dispId = Integer.parseInt(parts[3]);
+                        long ifNewer = parts.length >= 5 ? Long.parseLong(parts[4]) : 0L;
+                        byte[] smartPayload = captureSmartWebp(maxDim, quality, dispId, ifNewer);
+                        writeResponse(out, true, smartPayload);
+                    } else {
+                        // Legacy v0.2.0 mode: [4B BE width][4B BE height][RIFF...WEBP]
+                        byte[] payload = captureFastWebp(maxDim, quality);
+                        writeResponse(out, true, payload);
+                    }
                     break;
                 }
                 case "UI_XML": {
@@ -484,34 +597,39 @@ public final class Main {
         }
     }
 
-    private static void injectEvent(InputEvent ev) throws Exception {
+    private static void injectEvent(InputEvent ev, int displayId) throws Exception {
         if (injectInputEventMethod == null) {
             throw new IllegalStateException("InputManager unavailable");
+        }
+        if (displayId >= 0 && setDisplayIdMethod != null) {
+            try {
+                setDisplayIdMethod.invoke(ev, displayId);
+            } catch (Throwable ignored) {}
         }
         injectInputEventMethod.invoke(inputManagerObj, ev, INJECT_WAIT_FOR_FINISH);
     }
 
-    private static void injectKey(int keyCode, int metaState) throws Exception {
+    private static void injectKey(int keyCode, int metaState, int displayId) throws Exception {
         long now = SystemClock.uptimeMillis();
         KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         KeyEvent up = new KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, keyCode, 0, metaState,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        injectEvent(down);
-        injectEvent(up);
+        injectEvent(down, displayId);
+        injectEvent(up, displayId);
     }
 
-    private static void injectTap(float x, float y, long durationMs) throws Exception {
+    private static void injectTap(float x, float y, long durationMs, int displayId) throws Exception {
         synchronized (INPUT_LOCK) {
-            injectTapUnlocked(x, y, durationMs);
+            injectTapUnlocked(x, y, durationMs, displayId);
         }
     }
 
-    private static void injectTapUnlocked(float x, float y, long durationMs) throws Exception {
+    private static void injectTapUnlocked(float x, float y, long durationMs, int displayId) throws Exception {
         long down = SystemClock.uptimeMillis();
         MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
         evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        injectEvent(evDown);
+        injectEvent(evDown, displayId);
         evDown.recycle();
 
         if (durationMs > 25L) {
@@ -520,26 +638,26 @@ public final class Main {
         long up = SystemClock.uptimeMillis();
         MotionEvent evUp = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x, y, 0);
         evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        injectEvent(evUp);
+        injectEvent(evUp, displayId);
         evUp.recycle();
     }
 
-    private static void injectDoubleTap(float x, float y) throws Exception {
+    private static void injectDoubleTap(float x, float y, int displayId) throws Exception {
         synchronized (INPUT_LOCK) {
-            injectTapUnlocked(x, y, 20L);
+            injectTapUnlocked(x, y, 20L, displayId);
             Thread.sleep(60L);
-            injectTapUnlocked(x, y, 20L);
+            injectTapUnlocked(x, y, 20L, displayId);
         }
     }
 
-    private static void injectSwipe(float x1, float y1, float x2, float y2, long durationMs) throws Exception {
+    private static void injectSwipe(float x1, float y1, float x2, float y2, long durationMs, int displayId) throws Exception {
         long dur = Math.max(50L, Math.min(durationMs, 5_000L));
         int steps = (int) Math.max(4, Math.min(30, dur / 16));
         synchronized (INPUT_LOCK) {
             long down = SystemClock.uptimeMillis();
             MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
             evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            injectEvent(evDown);
+            injectEvent(evDown, displayId);
             evDown.recycle();
 
             for (int i = 1; i <= steps; i++) {
@@ -550,32 +668,32 @@ public final class Main {
                 long now = SystemClock.uptimeMillis();
                 MotionEvent move = MotionEvent.obtain(down, now, MotionEvent.ACTION_MOVE, cx, cy, 0);
                 move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                injectEvent(move);
+                injectEvent(move, displayId);
                 move.recycle();
             }
             long up = SystemClock.uptimeMillis();
             MotionEvent evUp = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x2, y2, 0);
             evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            injectEvent(evUp);
+            injectEvent(evUp, displayId);
             evUp.recycle();
         }
     }
 
-    private static void injectDrag(float x1, float y1, float x2, float y2, long durationMs) throws Exception {
+    private static void injectDrag(float x1, float y1, float x2, float y2, long durationMs, int displayId) throws Exception {
         long dur = Math.max(100L, Math.min(durationMs, 10_000L));
         int steps = (int) Math.max(6, Math.min(60, dur / 16));
         synchronized (INPUT_LOCK) {
             long down = SystemClock.uptimeMillis();
             MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
             evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            injectEvent(evDown);
+            injectEvent(evDown, displayId);
             evDown.recycle();
 
             // Hold 300ms so Android long-press / drag recognizers engage before moving.
             Thread.sleep(150L);
             MotionEvent hold1 = MotionEvent.obtain(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x1, y1, 0);
             hold1.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            injectEvent(hold1);
+            injectEvent(hold1, displayId);
             hold1.recycle();
             Thread.sleep(150L);
 
@@ -587,18 +705,18 @@ public final class Main {
                 long now = SystemClock.uptimeMillis();
                 MotionEvent move = MotionEvent.obtain(down, now, MotionEvent.ACTION_MOVE, cx, cy, 0);
                 move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                injectEvent(move);
+                injectEvent(move, displayId);
                 move.recycle();
             }
             long up = SystemClock.uptimeMillis();
             MotionEvent evUp = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x2, y2, 0);
             evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            injectEvent(evUp);
+            injectEvent(evUp, displayId);
             evUp.recycle();
         }
     }
 
-    private static void injectPinch(float cx, float cy, float startDist, float endDist, long durationMs) throws Exception {
+    private static void injectPinch(float cx, float cy, float startDist, float endDist, long durationMs, int displayId) throws Exception {
         long dur = Math.max(80L, Math.min(durationMs, 5_000L));
         float startHalf = Math.max(2f, startDist / 2.0f);
         float endHalf = Math.max(2f, endDist / 2.0f);
@@ -628,7 +746,7 @@ public final class Main {
             MotionEvent down0 = MotionEvent.obtain(
                 downTime, downTime, MotionEvent.ACTION_DOWN, 1, props, coords,
                 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-            injectEvent(down0);
+            injectEvent(down0, displayId);
             down0.recycle();
 
             // 2. Second finger down
@@ -638,7 +756,7 @@ public final class Main {
                 MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
                 2, props, coords,
                 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-            injectEvent(down1);
+            injectEvent(down1, displayId);
             down1.recycle();
 
             // 3. Interpolated two-finger move
@@ -651,7 +769,7 @@ public final class Main {
                     downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE,
                     2, props, coords,
                     0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-                injectEvent(move);
+                injectEvent(move, displayId);
                 move.recycle();
             }
 
@@ -662,7 +780,7 @@ public final class Main {
                 MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
                 2, props, coords,
                 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-            injectEvent(up1);
+            injectEvent(up1, displayId);
             up1.recycle();
 
             // 5. Primary finger up
@@ -670,7 +788,7 @@ public final class Main {
                 downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP,
                 1, props, coords,
                 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
-            injectEvent(up0);
+            injectEvent(up0, displayId);
             up0.recycle();
         }
     }
@@ -689,10 +807,10 @@ public final class Main {
      * (c) Atomic clipboard save -> set -> {@code KEYCODE_PASTE} (with {@code Ctrl+V} fallback) -> restore.
      */
     @SuppressWarnings("deprecation")
-    private static void injectUnicodeText(String text, boolean clear) throws Exception {
+    private static void injectUnicodeText(String text, boolean clear, int displayId) throws Exception {
         synchronized (INPUT_LOCK) {
             boolean ascii = isPurePrintableAscii(text);
-            AccessibilityNodeInfo focused = findFocusedInputNode();
+            AccessibilityNodeInfo focused = findFocusedInputNode(displayId);
             try {
                 // Tier (a): Direct AccessibilityNodeInfo ACTION_SET_TEXT
                 if (focused != null && focused.isEditable() && (clear || !ascii || text.length() > 32)) {
@@ -712,8 +830,8 @@ public final class Main {
 
                 // If caller asked to clear and Tier (a) did not handle it (e.g. WebView/Flutter), clear via Ctrl+A + Del.
                 if (clear) {
-                    injectKey(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
-                    injectKey(KeyEvent.KEYCODE_DEL, 0);
+                    injectKey(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, displayId);
+                    injectKey(KeyEvent.KEYCODE_DEL, 0, displayId);
                     if (text.isEmpty()) {
                         return;
                     }
@@ -728,21 +846,21 @@ public final class Main {
                     if (events != null) {
                         for (KeyEvent ev : events) {
                             ev.setSource(InputDevice.SOURCE_KEYBOARD);
-                            injectEvent(ev);
+                            injectEvent(ev, displayId);
                         }
                         return;
                     }
                 }
 
                 // Tier (c): Atomic clipboard save -> paste -> restore for Unicode/emoji on custom/WebView/Flutter editors
-                injectViaClipboardPaste(text, focused);
+                injectViaClipboardPaste(text, focused, displayId);
             } finally {
                 safeRecycle(focused);
             }
         }
     }
 
-    private static void injectViaClipboardPaste(String text, AccessibilityNodeInfo focused) throws Exception {
+    private static void injectViaClipboardPaste(String text, AccessibilityNodeInfo focused, int displayId) throws Exception {
         synchronized (CLIPBOARD_LOCK) {
             if (clipboardManager == null) {
                 throw new IllegalStateException("ClipboardManager unavailable for Unicode paste fallback");
@@ -762,7 +880,7 @@ public final class Main {
                 clipboardManager.setPrimaryClip(ClipData.newPlainText("papz", text));
                 boolean pasteSent = false;
                 try {
-                    injectKey(KeyEvent.KEYCODE_PASTE, 0);
+                    injectKey(KeyEvent.KEYCODE_PASTE, 0, displayId);
                     pasteSent = true;
                 } catch (Throwable ignored) {}
 
@@ -779,7 +897,7 @@ public final class Main {
                     } catch (Throwable ignored) {}
                 }
                 if (needsCtrlV) {
-                    injectKey(KeyEvent.KEYCODE_V, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+                    injectKey(KeyEvent.KEYCODE_V, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, displayId);
                     Thread.sleep(40L);
                 }
             } finally {
@@ -855,7 +973,7 @@ public final class Main {
         // Reliable fallback: send KEYCODE_BACK only because we verified an IME window is visible.
         synchronized (INPUT_LOCK) {
             if (isImeWindowVisible()) {
-                injectKey(KeyEvent.KEYCODE_BACK, 0);
+                injectKey(KeyEvent.KEYCODE_BACK, 0, -1);
             }
         }
     }
@@ -920,8 +1038,28 @@ public final class Main {
         return "OK " + latest + " " + b64;
     }
 
-    private static AccessibilityNodeInfo findFocusedInputNode() {
+    private static AccessibilityNodeInfo findFocusedInputNode(int displayId) {
         if (uiAutomation == null) return null;
+        if (displayId > 0) {
+            List<WindowEntry> wins = collectWindows(displayId);
+            AccessibilityNodeInfo found = null;
+            for (WindowEntry entry : wins) {
+                AccessibilityNodeInfo root = null;
+                try {
+                    if (found == null) {
+                        root = entry.window.getRoot();
+                        if (root != null) {
+                            found = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    safeRecycle(root);
+                    safeRecycleWindow(entry.window);
+                }
+            }
+            return found;
+        }
         try {
             AccessibilityNodeInfo focused = uiAutomation.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
             if (focused != null) return focused;
@@ -1028,12 +1166,34 @@ public final class Main {
         }
     }
 
+    private static byte[] captureSmartWebp(int maxDim, int quality, int displayId, long ifNewerThanSeq) throws Exception {
+        if (displayId >= 0 && VirtualDisplayManager.get(displayId) != null) {
+            return VirtualDisplayManager.captureSmartWebp(displayId, maxDim, quality, ifNewerThanSeq);
+        }
+        if (uiAutomation == null) {
+            throw new IllegalStateException("UiAutomation unavailable: " + uiAutomationErr);
+        }
+        Bitmap raw = uiAutomation.takeScreenshot();
+        if (raw == null) {
+            throw new IllegalStateException("takeScreenshot returned null (protected surface or screen off)");
+        }
+        try {
+            byte[] webp = VirtualDisplayManager.encodeWebp(raw, maxDim, quality);
+            long seq = DISPLAY0_CAPTURE_SEQ.incrementAndGet();
+            return VirtualDisplayManager.buildSmartOkFrame(seq, webp);
+        } finally {
+            raw.recycle();
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private static String dumpMultiWindowUiXml(int displayFilter) throws Exception {
         if (uiAutomation == null) {
             throw new IllegalStateException("UiAutomation unavailable: " + uiAutomationErr);
         }
-        int rotation = queryDisplayRotation();
+        int rotation = displayFilter > 0
+            ? VirtualDisplayManager.queryRotation(shellContext, displayFilter)
+            : queryDisplayRotation();
         List<WindowEntry> windows = collectWindows(displayFilter);
 
         StringBuilder sb = new StringBuilder(24 * 1024);
@@ -1070,16 +1230,20 @@ public final class Main {
             sb.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>");
         }
 
-        // Last fallback: single active window root.
+        // Never leak Display 0's active window when caller explicitly targeted a non-zero display.
+        if (displayFilter > 0) {
+            sb.append("<hierarchy rotation=\"").append(rotation).append("\" multi_window=\"true\"></hierarchy>");
+            return sb.toString();
+        }
+
+        // Last fallback: single active window root on Display 0.
         AccessibilityNodeInfo root = uiAutomation.getRootInActiveWindow();
         if (root == null) {
             throw new IllegalStateException("getRootInActiveWindow returned null");
         }
         try {
             sb.append("<hierarchy rotation=\"").append(rotation).append("\" multi_window=\"true\">");
-            int fallbackDisplay = displayFilter >= 0 ? displayFilter : 0;
-            sb.append("<window id=\"0\" display=\"").append(fallbackDisplay)
-                .append("\" type=\"application\" active=\"true\" focused=\"true\" title=\"\">");
+            sb.append("<window id=\"0\" display=\"0\" type=\"application\" active=\"true\" focused=\"true\" title=\"\">");
             appendNodeXml(sb, root, 0, 0);
             sb.append("</window></hierarchy>");
             return sb.toString();

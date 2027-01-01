@@ -14,9 +14,11 @@ pub use client::{
     parse_package_list, AdbClient, AndroidDevice, AnimationScales, DeviceNotification,
 };
 pub use helper::{
-    helper_dex_hash, helper_dex_size, parse_clipboard_get_response, parse_helper_events_response,
-    HelperClient, HelperEvent, HelperStatus, HELPER_EXPECTED_VERSION, HELPER_PROTOCOL_BANNER,
-    HELPER_SOCKET_NAME, HELPER_VERSION,
+    helper_dex_hash, helper_dex_size, parse_clipboard_get_response, parse_display_create_response,
+    parse_display_list_response, parse_helper_events_response, parse_smart_screencap_response,
+    HelperClient, HelperEvent, HelperStatus, SmartFrame, VirtualDisplayInfo,
+    HELPER_EXPECTED_VERSION, HELPER_PROTOCOL_BANNER, HELPER_SOCKET_NAME, HELPER_VERSION,
+    VIDEO_SOCKET_NAME,
 };
 pub use telemetry::{
     check_network_state_safety, is_wireless_adb_serial, merge_and_filter_crashes,

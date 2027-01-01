@@ -14,21 +14,24 @@ use mcp::{run_stdio_server, McpCapabilities, McpMode};
 use papz_mobile_core::{
     default_lease_store_path, default_local_approver_key_path, now_unix_secs, parse_duration_secs,
     AdminCommandClaims, CropRegion, LeaseScope, LocalApproverKey, MobileConfig, SessionLeaseStore,
-    SwipeDirection,
+    SwipeDirection, VideoStreamConfig,
 };
-use papz_mobile_ui::UiSelector;
-use papz_mobile_media::{inspect_lmirec, run_watch_server, WatchOptions};
+use papz_mobile_media::{
+    inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchOptions,
+    WatchServerConfig, WatchVideoMode,
+};
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status,
     pair_approver_with_companion, pair_with_companion, request_and_wait_lease,
     request_companion_lease, run_pair_host_server, send_signed_admin_command, DiscoverOptions,
     LeaseRequestParams, PairHostOptions, PairedDeviceStore, COMPANION_DEFAULT_PORT,
 };
+use papz_mobile_ui::UiSelector;
 use serde_json::json;
-use session::MobileSession;
+use session::{parse_virtual_display_spec, MobileSession};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
@@ -51,6 +54,14 @@ struct Cli {
     /// Target device serial (USB serial, Wireless IP:port, or emulator-5554)
     #[arg(long, short = 's', global = true)]
     serial: Option<String>,
+
+    /// Target an existing Android display ID (e.g. a virtual display ID created via `vdisplay create`)
+    #[arg(long, global = true)]
+    display_id: Option<u32>,
+
+    /// Provision an ephemeral focus-isolated virtual display (WxH@DPI or WxH) for this command and destroy it on exit
+    #[arg(long, global = true, env = "PAPZ_VIRTUAL_DISPLAY")]
+    virtual_display: Option<String>,
 
     /// Enforce read-only inspection mode (blocks all taps, typing, installs, and launches)
     #[arg(long, global = true)]
@@ -456,13 +467,16 @@ enum Commands {
         #[arg(long)]
         continue_on_error: bool,
     },
-    /// Run a declarative TOML v1.1 AI test suite file
+    /// Run a declarative TOML v1.1 / v2 AI test suite file
     Test {
         /// Path to a TOML test suite file
         file: PathBuf,
         /// Continue executing remaining steps after a failure
         #[arg(long)]
         continue_on_error: bool,
+        /// Optional path to write a redacted `.papztrace` bundle (H.264 replay + screenshot + UI tree + crashes) on failure
+        #[arg(long)]
+        trace_out: Option<PathBuf>,
     },
     /// Swipe by direction (up|down|left|right)
     Swipe {
@@ -601,7 +615,30 @@ enum Commands {
         #[arg(long)]
         size: Option<String>,
     },
-    /// Start the live browser watch & human takeover server (with optional .lmirec recording)
+    /// Manage focus-isolated Android virtual displays (`create`, `resize`, `destroy`, `list`)
+    Vdisplay {
+        #[command(subcommand)]
+        action: VdisplayAction,
+    },
+    /// Capture a hardware MediaCodec H.264 instant replay (`.mp4` or `--trace` `.papztrace` bundle)
+    Replay {
+        /// Capture duration in seconds (default 5)
+        #[arg(long, default_value_t = 5)]
+        duration_secs: u64,
+        /// Maximum encoded video width in pixels (default 720)
+        #[arg(long, default_value_t = 720)]
+        max_width: u32,
+        /// Target encoder frame rate (default 30)
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Output file path (defaults to `replay.mp4` or `replay.papztrace` when `--trace` is set)
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Write a redacted `.papztrace` bundle (MP4 + screenshot + UI tree + crashes) instead of raw `.mp4`
+        #[arg(long)]
+        trace: bool,
+    },
+    /// Start the live browser watch & human takeover server (H.264 WebCodecs / WebP + optional `.lmirec`)
     Watch {
         #[arg(long, default_value = "127.0.0.1:8465")]
         bind: String,
@@ -615,10 +652,13 @@ enum Commands {
         token: Option<String>,
         #[arg(long)]
         record: Option<PathBuf>,
+        /// Video transport mode: `auto` (H.264 with WebP fallback), `h264`, or `webp`
+        #[arg(long, default_value = "auto")]
+        stream: String,
     },
     /// Inspect a secret-redacted .lmirec session recording
     ReplayInfo { file: PathBuf },
-    /// Sweep light/dark themes x font scales, emitting WebP captures, piccy contact sheet, and standalone HTML5 QA report
+    /// Sweep light/dark themes x font scales (and optional isolated virtual displays), emitting WebP captures, piccy contact sheet, and standalone HTML5 QA report
     QaMatrix {
         #[arg(long, short = 'o')]
         out_dir: PathBuf,
@@ -631,6 +671,9 @@ enum Commands {
         /// Include WCAG 2.1 contrast auditing on every matrix screen
         #[arg(long)]
         wcag: bool,
+        /// Optional comma-separated virtual display viewports to sweep in isolation (e.g. `720x1280@320,1080x2400@420`)
+        #[arg(long)]
+        virtual_displays: Option<String>,
     },
     /// Serve a local Beta APK + SHA-256 `version.json` update feed over LAN (CIDR-locked)
     ServeApk {
@@ -711,6 +754,32 @@ enum TakeoverAction {
     },
     /// Resolve any active human takeover request so waiting agents resume
     Resolve,
+}
+
+#[derive(Debug, Subcommand)]
+enum VdisplayAction {
+    /// Create a focus-isolated virtual display (`WxH@DPI` or `WxH`, default DPI 420)
+    Create {
+        /// Geometry spec such as `1080x2400@420` or `720x1280`
+        spec: String,
+        /// Optional display name label
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Resize an existing virtual display to a new `WxH@DPI` geometry
+    Resize {
+        /// Virtual display ID returned by `vdisplay create`
+        id: u32,
+        /// New geometry spec such as `1080x2400@420` or `720x1280`
+        spec: String,
+    },
+    /// Destroy a virtual display and release its backing ImageReader
+    Destroy {
+        /// Virtual display ID to destroy
+        id: u32,
+    },
+    /// List active helper-managed virtual displays
+    List,
 }
 
 #[tokio::main]
@@ -823,6 +892,10 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         return Ok(());
     }
 
+    if cli.display_id.is_some() && cli.virtual_display.is_some() {
+        bail!("cannot specify both --display-id and --virtual-display");
+    }
+
     if let Commands::Mcp {
         mode: mcp_mode_arg,
         caps,
@@ -833,13 +906,63 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             .unwrap_or(&loaded.config.mcp.mode);
         let mcp_mode = McpMode::from_str_lossy(effective);
         let parsed_caps = McpCapabilities::parse(&caps)?;
-        let sess = Arc::new(Mutex::new(MobileSession::new(loaded.config, cli.serial)?));
-        return run_stdio_server(sess, mcp_mode, parsed_caps).await;
+        let mut raw_sess = MobileSession::new(loaded.config, cli.serial)?;
+        if let Some(did) = cli.display_id {
+            raw_sess.set_active_display(Some(did));
+        }
+        let ephemeral_vd = if let Some(spec_str) = cli.virtual_display.as_deref() {
+            let spec = parse_virtual_display_spec(spec_str)?;
+            Some(raw_sess.create_virtual_display(None, &spec, true).await?)
+        } else {
+            None
+        };
+        let sess = Arc::new(Mutex::new(raw_sess));
+        let srv_res = run_stdio_server(Arc::clone(&sess), mcp_mode, parsed_caps).await;
+        if let Some(vd_id) = ephemeral_vd {
+            let mut guard = sess.lock().await;
+            let _ = guard.destroy_virtual_display(None, vd_id).await;
+        }
+        return srv_res;
     }
 
     let mut sess = MobileSession::new(loaded.config, cli.serial)?;
+    if let Some(did) = cli.display_id {
+        sess.set_active_display(Some(did));
+    }
 
-    match cli.command {
+    let skip_ephemeral_vd = matches!(
+        cli.command,
+        Commands::ReplayInfo { .. }
+            | Commands::PairedDevices { .. }
+            | Commands::Leases { .. }
+            | Commands::PairHost { .. }
+            | Commands::Vdisplay { .. }
+    );
+    let ephemeral_vd = if !skip_ephemeral_vd {
+        if let Some(spec_str) = cli.virtual_display.as_deref() {
+            let spec = parse_virtual_display_spec(spec_str)?;
+            Some(sess.create_virtual_display(None, &spec, true).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let cmd_res = run_cli_command(&mut sess, cli.command, mode, loaded.source_path.as_ref()).await;
+    if let Some(vd_id) = ephemeral_vd {
+        let _ = sess.destroy_virtual_display(None, vd_id).await;
+    }
+    cmd_res
+}
+
+async fn run_cli_command(
+    sess: &mut MobileSession,
+    command: Commands,
+    mode: OutputMode,
+    config_source_path: Option<&PathBuf>,
+) -> Result<()> {
+    match command {
         Commands::Doctor => {
             let ver = sess.adb.server_version().await.ok();
             let devices = sess.list_devices().await.unwrap_or_default();
@@ -847,9 +970,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 .iter()
                 .filter(|d| d.state == papz_mobile_core::DeviceState::Online)
                 .count();
-            let cfg_src = loaded
-                .source_path
-                .as_ref()
+            let cfg_src = config_source_path
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "defaults".to_string());
             match mode {
@@ -1574,7 +1695,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             continue_on_error,
         } => {
             let parsed = suite::parse_batch_steps(&steps)?;
-            let report = suite::run_batch_steps(&mut sess, "cli-batch", &parsed, continue_on_error).await?;
+            let report = suite::run_batch_steps(sess, "cli-batch", &parsed, continue_on_error).await?;
             print_suite_report(mode, "batch", &report)?;
             if !report.ok {
                 bail!("batch failed ({}/{} steps failed)", report.failed, report.steps.len());
@@ -1583,14 +1704,16 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         Commands::Test {
             file,
             continue_on_error,
+            trace_out,
         } => {
             let loaded_suite = suite::load_toml_suite(&file)?;
             let report = suite::run_test_suite_with_base_dir(
-                &mut sess,
+                sess,
                 &loaded_suite,
                 file.parent(),
                 Some(&file),
                 continue_on_error,
+                trace_out.as_deref(),
             )
             .await?;
             print_suite_report(mode, "test", &report)?;
@@ -2174,6 +2297,142 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 ),
             }
         }
+        Commands::Vdisplay { action } => match action {
+            VdisplayAction::Create { spec, name } => {
+                let mut parsed = parse_virtual_display_spec(&spec)?;
+                if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+                    parsed.name = n;
+                }
+                let id = sess.create_virtual_display(None, &parsed, true).await?;
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "display_id": id,
+                            "width": parsed.width,
+                            "height": parsed.height,
+                            "density_dpi": parsed.density_dpi,
+                            "name": parsed.name
+                        }))?
+                    ),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=vdisplay-create ok=true id={} w={} h={} dpi={} name={}",
+                        id,
+                        parsed.width,
+                        parsed.height,
+                        parsed.density_dpi,
+                        sanitize_field(&parsed.name)
+                    ),
+                    OutputMode::Human => println!(
+                        "Created virtual display id={} ({}x{}@{} dpi, name={})",
+                        id, parsed.width, parsed.height, parsed.density_dpi, parsed.name
+                    ),
+                }
+            }
+            VdisplayAction::Resize { id, spec } => {
+                let parsed = parse_virtual_display_spec(&spec)?;
+                sess.resize_virtual_display(None, id, parsed.width, parsed.height, parsed.density_dpi)
+                    .await?;
+                print_simple(
+                    mode,
+                    "vdisplay-resize",
+                    &format!(
+                        "resized display_id={id} to {}x{}@{} dpi",
+                        parsed.width, parsed.height, parsed.density_dpi
+                    ),
+                    json!({
+                        "ok": true,
+                        "display_id": id,
+                        "width": parsed.width,
+                        "height": parsed.height,
+                        "density_dpi": parsed.density_dpi
+                    }),
+                )?;
+            }
+            VdisplayAction::Destroy { id } => {
+                sess.destroy_virtual_display(None, id).await?;
+                print_simple(
+                    mode,
+                    "vdisplay-destroy",
+                    &format!("destroyed display_id={id}"),
+                    json!({ "ok": true, "display_id": id }),
+                )?;
+            }
+            VdisplayAction::List => {
+                let displays = sess.list_virtual_displays(None).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&displays)?),
+                    OutputMode::Ai => {
+                        println!("@papz-mobile cmd=vdisplay-list total={}", displays.len());
+                        println!(
+                            "#displays[{}/{}]\tid\twidth\theight\tdpi\tframe_seq",
+                            displays.len(),
+                            displays.len()
+                        );
+                        for d in &displays {
+                            println!(
+                                "{}\t{}\t{}\t{}\t{}",
+                                d.display_id, d.width, d.height, d.density_dpi, d.frame_seq
+                            );
+                        }
+                    }
+                    OutputMode::Human => {
+                        if displays.is_empty() {
+                            println!("No active virtual displays.");
+                        } else {
+                            for d in &displays {
+                                println!(
+                                    "  id={}  {}x{}@{} dpi  frame_seq={}",
+                                    d.display_id, d.width, d.height, d.density_dpi, d.frame_seq
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        Commands::Replay {
+            duration_secs,
+            max_width,
+            fps,
+            out,
+            trace,
+        } => {
+            let target_path = out.unwrap_or_else(|| {
+                if trace {
+                    PathBuf::from("replay.papztrace")
+                } else {
+                    PathBuf::from("replay.mp4")
+                }
+            });
+            let outcome = sess
+                .save_replay(None, &target_path, duration_secs, max_width, fps, trace)
+                .await?;
+            match mode {
+                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&outcome)?),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=replay ok=true format={} path={} bytes={} secs={} frames={} w={} h={}",
+                    outcome.format,
+                    sanitize_field(&outcome.path.display().to_string()),
+                    outcome.bytes,
+                    outcome.duration_secs,
+                    outcome.frames,
+                    outcome.width,
+                    outcome.height
+                ),
+                OutputMode::Human => println!(
+                    "Saved {} replay to {} ({}x{}, {} frames, {}s, {} bytes)",
+                    outcome.format,
+                    outcome.path.display(),
+                    outcome.width,
+                    outcome.height,
+                    outcome.frames,
+                    outcome.duration_secs,
+                    outcome.bytes
+                ),
+            }
+        }
         Commands::Watch {
             bind,
             fps,
@@ -2181,7 +2440,14 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             quality,
             token,
             record,
+            stream,
         } => {
+            let (video_mode, prefer_h264) = match stream.trim().to_ascii_lowercase().as_str() {
+                "auto" => (WatchVideoMode::Auto, true),
+                "h264" => (WatchVideoMode::H264Preferred, true),
+                "webp" => (WatchVideoMode::WebPOnly, false),
+                other => bail!("invalid --stream '{other}' (expected auto, h264, or webp)"),
+            };
             let dev = sess.active_device(None).await?;
             let opts = WatchOptions {
                 bind_addr: bind,
@@ -2192,7 +2458,105 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 token,
                 record_lmirec: record,
             };
-            run_watch_server(dev, opts).await?;
+            let config = WatchServerConfig {
+                options: opts,
+                prefer_h264,
+                video_mode,
+                ..WatchServerConfig::default()
+            };
+
+            if video_mode == WatchVideoMode::WebPOnly {
+                run_watch_server_with_config(dev, config).await?;
+            } else {
+                let (handle, server_task) = start_watch_server(dev.clone(), config).await?;
+                let h264_fps = if fps >= 10.0 {
+                    (fps.round() as u32).clamp(10, 60)
+                } else {
+                    30
+                };
+                let stream_cfg = VideoStreamConfig {
+                    display_id: sess.active_display_id(),
+                    max_width: max_dimension.clamp(240, 1920),
+                    max_fps: h264_fps,
+                    bit_rate_bps: 4_000_000,
+                };
+
+                let mut video_started = false;
+                let mut pump_stop_tx: Option<watch::Sender<bool>> = None;
+                let mut pump_task: Option<tokio::task::JoinHandle<()>> = None;
+
+                match dev.start_video_stream(&stream_cfg).await {
+                    Ok(()) => {
+                        video_started = true;
+                        match dev.connect_video_stream().await {
+                            Ok(mut vid_stream) => {
+                                let (stop_tx, mut stop_rx) = watch::channel(false);
+                                let pump_handle = handle.clone();
+                                let task = tokio::spawn(async move {
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            changed = stop_rx.changed() => {
+                                                if changed.is_err() || *stop_rx.borrow() {
+                                                    break;
+                                                }
+                                            }
+                                            pkt = Pmv1Packet::read_async(&mut vid_stream) => {
+                                                match pkt {
+                                                    Ok(p) => {
+                                                        pump_handle.push_video_packet(p).await;
+                                                    }
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                pump_stop_tx = Some(stop_tx);
+                                pump_task = Some(task);
+                            }
+                            Err(e) => {
+                                let _ = dev.stop_video_stream().await;
+                                video_started = false;
+                                if video_mode == WatchVideoMode::H264Preferred {
+                                    handle.shutdown();
+                                    let _ = server_task.await;
+                                    bail!("failed to connect hardware H.264 stream: {e}");
+                                }
+                                eprintln!(
+                                    "[papz-mobile] H.264 video stream connect failed ({e}); falling back to WebP watch mode"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if video_mode == WatchVideoMode::H264Preferred {
+                            handle.shutdown();
+                            let _ = server_task.await;
+                            bail!("failed to start hardware H.264 stream: {e}");
+                        }
+                        eprintln!(
+                            "[papz-mobile] H.264 video stream unavailable ({e}); falling back to WebP watch mode"
+                        );
+                    }
+                }
+
+                let server_res = server_task.await;
+                if let Some(tx) = pump_stop_tx {
+                    let _ = tx.send(true);
+                }
+                if video_started {
+                    let _ = dev.stop_video_stream().await;
+                }
+                if let Some(task) = pump_task {
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), task).await;
+                }
+                match server_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(e) => bail!("watch server task panicked: {e}"),
+                }
+            }
         }
         Commands::ReplayInfo { file } => {
             let summary = inspect_lmirec(&file)?;
@@ -2216,6 +2580,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             font_scales,
             html_out,
             wcag,
+            virtual_displays,
         } => {
             let scales: Vec<f32> = font_scales
                 .split(',')
@@ -2226,16 +2591,33 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             } else {
                 scales
             };
+            let vd_specs = match virtual_displays.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(parse_virtual_display_spec)
+                    .collect::<Result<Vec<_>>>()?,
+                _ => Vec::new(),
+            };
             let report = sess
-                .qa_matrix(None, &out_dir, &scales, html_out.as_deref(), wcag)
+                .qa_matrix(
+                    None,
+                    &out_dir,
+                    &scales,
+                    html_out.as_deref(),
+                    wcag,
+                    &vd_specs,
+                )
                 .await?;
             match mode {
                 OutputMode::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputMode::Ai => {
                     println!(
-                        "@papz-mobile cmd=qa-matrix dir={} runs={} sheet={} html={}",
+                        "@papz-mobile cmd=qa-matrix dir={} runs={} vdisplays={} sheet={} html={}",
                         sanitize_field(&out_dir.display().to_string()),
                         report.entries.len(),
+                        vd_specs.len(),
                         report
                             .contact_sheet_path
                             .as_ref()
@@ -2248,13 +2630,14 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                             .unwrap_or_else(|| "-".to_string())
                     );
                     println!(
-                        "#matrix[{}/{}]\ttheme\tscale\tpath\terrors\twarnings",
+                        "#matrix[{}/{}]\tviewport\ttheme\tscale\tpath\terrors\twarnings",
                         report.entries.len(),
                         report.entries.len()
                     );
                     for e in &report.entries {
                         println!(
-                            "{}\t{:.2}\t{}\t{}\t{}",
+                            "{}\t{}\t{:.2}\t{}\t{}\t{}",
+                            sanitize_field(e.viewport.as_deref().unwrap_or("default")),
                             e.theme,
                             e.font_scale,
                             sanitize_field(&e.screenshot_path.display().to_string()),
@@ -2265,8 +2648,14 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 }
                 OutputMode::Human => {
                     for e in &report.entries {
+                        let vp = e
+                            .viewport
+                            .as_deref()
+                            .map(|v| format!("{v} "))
+                            .unwrap_or_default();
                         println!(
-                            "  [{:<5} {:.2}x] {} -> {} errors, {} warnings",
+                            "  [{}{:<5} {:.2}x] {} -> {} errors, {} warnings",
+                            vp,
                             e.theme,
                             e.font_scale,
                             e.screenshot_path.display(),
@@ -3020,14 +3409,19 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
         OutputMode::Json => println!("{}", serde_json::to_string_pretty(report)?),
         OutputMode::Ai => {
             println!(
-                "@papz-mobile cmd={cmd} suite={} ok={} passed={} failed={} elapsed_ms={} deadline_exceeded={} crashes={}",
+                "@papz-mobile cmd={cmd} suite={} ok={} passed={} failed={} elapsed_ms={} deadline_exceeded={} crashes={} trace={}",
                 sanitize_field(&report.name),
                 report.ok,
                 report.passed,
                 report.failed,
                 report.elapsed_ms,
                 report.deadline_exceeded,
-                report.recent_crashes.len()
+                report.recent_crashes.len(),
+                report
+                    .trace_path
+                    .as_ref()
+                    .map(|p| sanitize_field(&p.display().to_string()))
+                    .unwrap_or_else(|| "-".to_string())
             );
             println!(
                 "#steps[{}/{}]\tidx\taction\tok\tms\tdetail",
@@ -3093,6 +3487,9 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
                         c.kind, c.timestamp, c.package, c.summary
                     );
                 }
+            }
+            if let Some(trace) = &report.trace_path {
+                println!("Failure trace bundle: {}", trace.display());
             }
         }
     }
