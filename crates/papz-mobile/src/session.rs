@@ -13,7 +13,7 @@ use papz_mobile_core::{
     atomic_write_file, default_lease_store_path, default_local_approver_key_path,
     ensure_confined_output_path, now_unix_secs, CidrSet, CoordScaleHint, CrashEntry, CropRegion,
     DeviceDetails, DeviceDriver, DeviceInfo, DeviceLease, DeviceState, GfxStats, LeaseScope,
-    LocalApproverKey, MemInfoMetrics, MobileConfig, MobileKey, PolicyGuard, Rect,
+    LocalApproverKey, MemInfoMetrics, MobileConfig, MobileKey, PolicyGuard, RecordingState, Rect,
     SessionLeaseStore, StartupMetrics, SwipeDirection, SystemHealth, TrustedApprover, UiNode,
     UiSnapshot, VideoStreamConfig, VirtualDisplaySpec,
 };
@@ -262,9 +262,9 @@ impl MobileSession {
             .context("failed to query ADB device list")
     }
 
-    /// Selects a device serial (or auto-selects when exactly one online device is attached)
-    /// and acquires its exclusive advisory `flock` lease.
-    pub async fn select_device(&mut self, serial: Option<&str>) -> Result<DeviceInfo> {
+    /// Resolves a target device serial (or auto-selects when exactly one online device is attached)
+    /// without acquiring any advisory lock.
+    async fn resolve_online_device(&self, serial: Option<&str>) -> Result<DeviceInfo> {
         let devices = self.list_devices().await?;
         let chosen = if let Some(target) = serial.or(self.active_serial.as_deref()) {
             devices
@@ -299,12 +299,19 @@ impl MobileSession {
                 chosen.state
             );
         }
+        Ok(chosen)
+    }
 
-        // Acquire exclusive lease only when switching to a different serial.
+    /// Selects a device serial (or auto-selects when exactly one online device is attached)
+    /// and acquires its exclusive `"dev"` advisory `flock` lease.
+    pub async fn select_device(&mut self, serial: Option<&str>) -> Result<DeviceInfo> {
+        let chosen = self.resolve_online_device(serial).await?;
+
+        // Acquire exclusive `"dev"` lease only when switching to a different serial.
         if self.active_lease.as_ref().map(|l| l.serial()) != Some(chosen.serial.as_str()) {
             self.active_lease = None;
             let lock_dir = self.config.resolved_lock_dir();
-            let lease = DeviceLease::try_acquire(&lock_dir, &chosen.serial)?;
+            let lease = DeviceLease::try_acquire_scoped(&lock_dir, &chosen.serial, "dev")?;
             self.active_lease = Some(lease);
             self.last_snapshot = None;
             self.last_density_dpi = None;
@@ -314,6 +321,20 @@ impl MobileSession {
         self.active_serial = Some(chosen.serial.clone());
         self.sync_active_session_lease(&chosen.serial);
         Ok(chosen)
+    }
+
+    /// Resolves the target online device and acquires ONLY the `"rec"` recording lock
+    /// (`rec-<serial>.lock`) without touching `dev-<serial>.lock`, so UI automation
+    /// commands (`tap`/`swipe`/`snap`/`batch`) can run concurrently while recording.
+    pub async fn acquire_recording_device(
+        &mut self,
+        serial_override: Option<&str>,
+    ) -> Result<(AndroidDevice, DeviceLease)> {
+        let chosen = self.resolve_online_device(serial_override).await?;
+        let lock_dir = self.config.resolved_lock_dir();
+        let rec_lease = DeviceLease::try_acquire_scoped(&lock_dir, &chosen.serial, "rec")?;
+        self.sync_active_session_lease(&chosen.serial);
+        Ok((self.adb.device(&chosen.serial), rec_lease))
     }
 
     /// Loads any cryptographically verified, unexpired Approver-signed Session Lease for `serial`
@@ -2087,7 +2108,8 @@ impl MobileSession {
         Ok(res?)
     }
 
-    /// Records a hardware-encoded H.264 `.mp4` screen capture and saves it atomically to disk.
+    /// Records a hardware-encoded H.264 `.mp4` screen capture using the scoped `"rec"` lock
+    /// (allowing concurrent `papz-mobile` UI automation) and saves it atomically to disk.
     pub async fn record_video(
         &mut self,
         serial_override: Option<&str>,
@@ -2096,8 +2118,9 @@ impl MobileSession {
         max_size: Option<&str>,
         out_path: &Path,
     ) -> Result<VideoCaptureOutcome> {
-        let dev = self.active_device(serial_override).await?;
+        let (dev, _rec_lease) = self.acquire_recording_device(serial_override).await?;
         self.enforce_read_policy("record_video", &dev).await?;
+        self.ensure_no_live_detached_recording(&dev).await?;
         let mp4 = dev
             .record_screen_mp4(duration_secs, bit_rate_bps, max_size)
             .await?;
@@ -2107,6 +2130,110 @@ impl MobileSession {
             bytes: mp4.len(),
             duration_secs: duration_secs.clamp(1, 180),
         })
+    }
+
+    /// Starts a non-blocking detached on-device `screenrecord` session under the `"rec"` lock,
+    /// persisting `rec-<safe>.json` so a subsequent `stop_video_recording` can finalize and pull it.
+    pub async fn start_video_recording(
+        &mut self,
+        serial_override: Option<&str>,
+        max_duration_secs: u32,
+        bit_rate_bps: u32,
+        max_size: Option<&str>,
+    ) -> Result<RecordingState> {
+        // 1. Acquire `"rec"` lock only (never blocks `"dev"` UI automation) and check read policy.
+        let (dev, _rec_lease) = self.acquire_recording_device(serial_override).await?;
+        self.enforce_read_policy("record_video", &dev).await?;
+
+        // 2. Reject if a live recording PID exists; otherwise clean up stale state automatically.
+        self.ensure_no_live_detached_recording(&dev).await?;
+
+        // 3. Launch detached `screenrecord` and atomically persist `rec-<safe>.json`.
+        let started = dev
+            .start_screen_recording(max_duration_secs, bit_rate_bps, max_size)
+            .await?;
+        let state = RecordingState {
+            serial: dev.serial().to_string(),
+            pid: started.pid,
+            remote_path: started.remote_path,
+            started_at_unix: now_unix_secs(),
+            max_duration_secs: started.max_duration_secs,
+            bit_rate_bps: started.bit_rate_bps,
+        };
+        let lock_dir = self.config.resolved_lock_dir();
+        if let Err(e) = state.write(&lock_dir) {
+            let _ = dev.cleanup_recording_file(&state.remote_path).await;
+            return Err(anyhow!("failed to persist recording state: {e}"));
+        }
+        Ok(state)
+    }
+
+    /// Stops the active detached `screenrecord` session for the target device (`SIGINT` + flush
+    /// wait), pulls the finalized `.mp4` atomically to `out_path`, cleans up device + state files,
+    /// and returns `VideoCaptureOutcome`.
+    pub async fn stop_video_recording(
+        &mut self,
+        serial_override: Option<&str>,
+        out_path: &Path,
+    ) -> Result<VideoCaptureOutcome> {
+        // 1. Acquire `"rec"` lock only, enforce read policy, and confine output path upfront.
+        let (dev, _rec_lease) = self.acquire_recording_device(serial_override).await?;
+        self.enforce_read_policy("record_video", &dev).await?;
+        let resolved_out = resolve_confined_output_path(out_path)?;
+
+        // 2. Load persisted recording metadata.
+        let lock_dir = self.config.resolved_lock_dir();
+        let state = RecordingState::read(&lock_dir, dev.serial())
+            .context("read recording state")?
+            .ok_or_else(|| {
+                anyhow!(
+                    "no active screen recording found for device '{}' (start one with `papz-mobile record-video start`)",
+                    dev.serial()
+                )
+            })?;
+
+        // 3. Stop, flush, pull atomically, and ALWAYS remove local state + remote temp file.
+        let pull_res = dev
+            .stop_screen_recording(state.pid, &state.remote_path, &resolved_out)
+            .await;
+        let _ = RecordingState::remove(&lock_dir, dev.serial());
+        let bytes = pull_res?;
+        let elapsed_secs = now_unix_secs()
+            .saturating_sub(state.started_at_unix)
+            .max(1)
+            .min(u64::from(state.max_duration_secs)) as u32;
+        Ok(VideoCaptureOutcome {
+            path: out_path.to_path_buf(),
+            bytes,
+            duration_secs: elapsed_secs,
+        })
+    }
+
+    /// Ensures no live detached recording is active on `dev`, cleaning up any stale `rec-*.json`
+    /// whose PID has already exited.
+    async fn ensure_no_live_detached_recording(&self, dev: &AndroidDevice) -> Result<()> {
+        let lock_dir = self.config.resolved_lock_dir();
+        let existing = match RecordingState::read(&lock_dir, dev.serial()) {
+            Ok(Some(st)) => st,
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                // Corrupt state file: remove so recordings are not permanently wedged.
+                let _ = RecordingState::remove(&lock_dir, dev.serial());
+                return Ok(());
+            }
+        };
+        if dev.is_process_alive(existing.pid).await.unwrap_or(false) {
+            bail!(
+                "screen recording is already active on '{}' (pid={}, remote={}); stop it first with `papz-mobile record-video stop -o <out.mp4>`",
+                dev.serial(),
+                existing.pid,
+                existing.remote_path
+            );
+        }
+        // Stale state from an expired/crashed recording: clean up remote + local state files.
+        let _ = dev.cleanup_recording_file(&existing.remote_path).await;
+        let _ = RecordingState::remove(&lock_dir, dev.serial());
+        Ok(())
     }
 
     /// Captures hardware MediaCodec H.264 video via `papz-helper.dex` into a `GopRingBuffer` for

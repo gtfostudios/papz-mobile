@@ -384,6 +384,133 @@ impl AdbWire {
         })?
     }
 
+    /// Streams a remote file directly to `local_path` over native ADB `sync:RECV` via a sibling
+    /// temp file + atomic rename, avoiding RAM buffering for large recordings.
+    pub async fn sync_pull_to_file(
+        &self,
+        serial: &str,
+        remote_path: &str,
+        local_path: &Path,
+        max_bytes: usize,
+        min_bytes: usize,
+    ) -> Result<usize, AdbError> {
+        let parent = local_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| AdbError::LocalFile(format!("{}: {e}", parent.display())))?;
+
+        let rand_suffix = &papz_mobile_core::sha256_hex(&papz_mobile_core::random_bytes_32())[..12];
+        let fname = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let tmp_path = parent.join(format!(".{fname}.{rand_suffix}.tmp"));
+
+        let pull_timeout = self
+            .command_timeout
+            .saturating_mul(8)
+            .max(Duration::from_secs(120));
+
+        let stream_res: Result<usize, AdbError> = async {
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                opts.mode(0o644);
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .await
+                .map_err(|e| AdbError::LocalFile(format!("{}: {e}", tmp_path.display())))?;
+
+            let mut stream = self.connect_stream().await?;
+            let total = timeout(pull_timeout, async {
+                select_transport(&mut stream, serial).await?;
+                send_command(&mut stream, "sync:").await?;
+                read_status(&mut stream).await?;
+
+                let path_bytes = remote_path.as_bytes();
+                let mut req = Vec::with_capacity(8 + path_bytes.len());
+                req.extend_from_slice(b"RECV");
+                req.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+                req.extend_from_slice(path_bytes);
+                stream.write_all(&req).await?;
+                stream.flush().await?;
+
+                let mut buf = vec![0u8; SYNC_CHUNK_MAX];
+                let mut total: usize = 0;
+                loop {
+                    let mut tag = [0u8; 4];
+                    stream.read_exact(&mut tag).await?;
+                    let mut len_buf = [0u8; 4];
+                    stream.read_exact(&mut len_buf).await?;
+                    let chunk_len = u32::from_le_bytes(len_buf) as usize;
+                    match &tag {
+                        b"DATA" => {
+                            if total.saturating_add(chunk_len) > max_bytes {
+                                return Err(AdbError::PayloadTooLarge { limit: max_bytes });
+                            }
+                            if buf.len() < chunk_len {
+                                buf.resize(chunk_len, 0);
+                            }
+                            stream.read_exact(&mut buf[..chunk_len]).await?;
+                            file.write_all(&buf[..chunk_len]).await.map_err(|e| {
+                                AdbError::LocalFile(format!("{}: {e}", tmp_path.display()))
+                            })?;
+                            total += chunk_len;
+                        }
+                        b"DONE" => break,
+                        b"FAIL" => {
+                            let capped = chunk_len.min(4096);
+                            let mut err_buf = vec![0u8; capped];
+                            stream.read_exact(&mut err_buf).await?;
+                            return Err(AdbError::ProtocolFail(
+                                String::from_utf8_lossy(&err_buf).into_owned(),
+                            ));
+                        }
+                        other => {
+                            return Err(AdbError::MalformedResponse(format!(
+                                "unexpected sync RECV tag: {:?}",
+                                String::from_utf8_lossy(other)
+                            )));
+                        }
+                    }
+                }
+                file.flush()
+                    .await
+                    .map_err(|e| AdbError::LocalFile(format!("{}: {e}", tmp_path.display())))?;
+                file.sync_all()
+                    .await
+                    .map_err(|e| AdbError::LocalFile(format!("{}: {e}", tmp_path.display())))?;
+                Ok(total)
+            })
+            .await
+            .map_err(|_| AdbError::Timeout {
+                timeout_ms: pull_timeout.as_millis() as u64,
+            })??;
+
+            if total < min_bytes {
+                return Err(AdbError::MalformedResponse(format!(
+                    "pulled file is empty or truncated ({total} bytes, expected >= {min_bytes})"
+                )));
+            }
+            drop(file);
+            tokio::fs::rename(&tmp_path, local_path)
+                .await
+                .map_err(|e| AdbError::LocalFile(format!("{}: {e}", local_path.display())))?;
+            Ok(total)
+        }
+        .await;
+
+        if stream_res.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        }
+        stream_res
+    }
+
     async fn with_timeout<F, T>(&self, fut: F) -> Result<T, AdbError>
     where
         F: std::future::Future<Output = Result<T, AdbError>>,

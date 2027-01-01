@@ -24,7 +24,7 @@ pub use driver::{
     SystemStateExt, TelemetryExt, TelemetrySummary, ThermalStatus, VideoStreamConfig,
     VideoStreamExt, VirtualDisplayExt, VirtualDisplaySpec,
 };
-pub use lease::{DeviceLease, LeaseError};
+pub use lease::{DeviceLease, LeaseError, RecordingState};
 pub use net::{normalize_ip, parse_ip, CidrSet, GcraLimiter, IpCidr};
 pub use os::{run_cmd, CmdOutput, FileLock};
 pub use policy::{PolicyError, PolicyGuard};

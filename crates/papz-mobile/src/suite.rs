@@ -259,6 +259,12 @@ pub struct SuiteReport {
     pub recent_crashes: Vec<CrashEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_error: Option<String>,
 }
 
 /// Resolution result for `$SECRET:ENV_VAR` placeholders inside `text` fields.
@@ -1682,6 +1688,9 @@ fn finish_report(
         steps,
         recent_crashes,
         trace_path: None,
+        video_path: None,
+        video_bytes: None,
+        video_error: None,
     }
 }
 

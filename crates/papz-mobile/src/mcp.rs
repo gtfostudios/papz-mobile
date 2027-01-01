@@ -2,7 +2,7 @@
 //!
 //! Invariant: `stdout` is strictly reserved for MCP JSON-RPC frames; all diagnostics go to `stderr`.
 //! Supports modular `--caps` profiles (`core` = 20 tools by default, plus opt-in `device`,
-//! `flutter`, `webview`, `media`, `perf`, or `all` = 41 tools) and `--mode code` (2-tool batch profile).
+//! `flutter`, `webview`, `media`, `perf`, or `all` = 43 tools) and `--mode code` (2-tool batch profile).
 
 use crate::session::{
     AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, MobileSession, VoiceSpeakRequest,
@@ -889,7 +889,7 @@ fn media_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_record_video",
-            "Record hardware-encoded H.264 .mp4 screen video on Android and save locally via pure-Rust ADB sync.",
+            "Record hardware-encoded H.264 .mp4 screen video on Android and save locally via pure-Rust ADB sync (uses scoped rec lock so UI automation stays unblocked).",
             json!({
                 "type": "object",
                 "required": ["path"],
@@ -899,6 +899,31 @@ fn media_tool_defs() -> Vec<Value> {
                     "duration_secs": { "type": "integer", "default": 8, "minimum": 1, "maximum": 180 },
                     "bitrate_bps": { "type": "integer", "default": 4000000 },
                     "size": { "type": "string", "description": "Optional WxH cap (e.g. 720x1600)" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_record_start",
+            "Start a non-blocking detached hardware H.264 screen recording on Android (uses scoped rec lock so UI automation runs concurrently).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "max_duration_secs": { "type": "integer", "default": 180, "minimum": 1, "maximum": 180 },
+                    "bitrate_bps": { "type": "integer", "default": 4000000 },
+                    "size": { "type": "string", "description": "Optional WxH cap (e.g. 720x1600)" }
+                }
+            }),
+        ),
+        tool_def(
+            "mobile_record_stop",
+            "Gracefully stop the active detached screen recording (SIGINT + MP4 flush wait) and pull the .mp4 locally via pure-Rust ADB sync.",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "serial": { "type": "string" },
+                    "path": { "type": "string", "description": "Local .mp4 output path" }
                 }
             }),
         ),
@@ -1206,6 +1231,8 @@ async fn dispatch_tool(
         | "mobile_flutter_tree"
         | "mobile_flutter_reload"
         | "mobile_record_video"
+        | "mobile_record_start"
+        | "mobile_record_stop"
         | "mobile_replay_save"
         | "mobile_webview_forward"
         | "mobile_discover" => {
@@ -2304,6 +2331,29 @@ async fn dispatch_ext_tool(
                 .await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&outcome)?)])
         }
+        "mobile_record_start" => {
+            let max_duration = args
+                .get("max_duration_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(180) as u32;
+            let bitrate = args
+                .get("bitrate_bps")
+                .and_then(Value::as_u64)
+                .unwrap_or(4_000_000) as u32;
+            let size = args.get("size").and_then(Value::as_str);
+            let state = sess
+                .start_video_recording(serial, max_duration, bitrate, size)
+                .await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&state)?)])
+        }
+        "mobile_record_stop" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("missing required argument 'path'"))?;
+            let outcome = sess.stop_video_recording(serial, Path::new(path)).await?;
+            Ok(vec![text_block(serde_json::to_string_pretty(&outcome)?)])
+        }
         "mobile_replay_save" => {
             let out_path = args
                 .get("out_path")
@@ -2756,7 +2806,7 @@ mod tests {
         );
         assert_eq!(core_tools.len(), 20);
 
-        // `all` profile includes every group (20 core + 5 device + 2 flutter + 1 webview + 7 media + 6 perf = 41).
+        // `all` profile includes every group (20 core + 5 device + 2 flutter + 1 webview + 9 media + 6 perf = 43).
         let all_list = handle_raw_frame(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
             &sess,
@@ -2769,7 +2819,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(all_tools.len(), 41);
+        assert_eq!(all_tools.len(), 43);
         let all_names: Vec<&str> = all_tools
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -2789,6 +2839,8 @@ mod tests {
             "mobile_webview_forward",
             "mobile_visual_diff",
             "mobile_record_video",
+            "mobile_record_start",
+            "mobile_record_stop",
             "mobile_display",
             "mobile_replay_save",
             "mobile_voice_speak",
@@ -2862,7 +2914,13 @@ mod tests {
 
         let media_only = McpCapabilities::parse("media").unwrap();
         let media_tools = tool_defs_for_caps(media_only);
-        assert_eq!(media_tools.len(), 7);
+        assert_eq!(media_tools.len(), 9);
+        assert!(media_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_record_start"));
+        assert!(media_tools
+            .iter()
+            .any(|t| t["name"] == "mobile_record_stop"));
         assert!(media_tools
             .iter()
             .any(|t| t["name"] == "mobile_replay_save"));
@@ -2886,7 +2944,7 @@ mod tests {
 
         let all = McpCapabilities::parse("all").unwrap();
         assert_eq!(all, McpCapabilities::all());
-        assert_eq!(tool_defs_for_caps(all).len(), 41);
+        assert_eq!(tool_defs_for_caps(all).len(), 43);
 
         assert!(McpCapabilities::parse("core,bogus").is_err());
     }

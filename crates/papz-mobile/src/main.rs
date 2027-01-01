@@ -493,6 +493,15 @@ enum Commands {
         /// Continue executing remaining steps after a failure
         #[arg(long)]
         continue_on_error: bool,
+        /// Record the batch run to an H.264 `.mp4` file (always stopped & pulled even on step failure)
+        #[arg(long)]
+        record_video: Option<PathBuf>,
+        /// Video bitrate in bps when `--record-video` is set (default 4000000)
+        #[arg(long, default_value_t = 4_000_000)]
+        record_bitrate: u32,
+        /// Optional WxH resolution cap when `--record-video` is set (e.g. 720x1600)
+        #[arg(long)]
+        record_size: Option<String>,
     },
     /// Run a declarative TOML v1.1 / v2 AI test suite file
     Test {
@@ -504,6 +513,15 @@ enum Commands {
         /// Optional path to write a redacted `.papztrace` bundle (H.264 replay + screenshot + UI tree + crashes) on failure
         #[arg(long)]
         trace_out: Option<PathBuf>,
+        /// Record the test suite run to an H.264 `.mp4` file (always stopped & pulled even on failure)
+        #[arg(long)]
+        record_video: Option<PathBuf>,
+        /// Video bitrate in bps when `--record-video` is set (default 4000000)
+        #[arg(long, default_value_t = 4_000_000)]
+        record_bitrate: u32,
+        /// Optional WxH resolution cap when `--record-video` is set (e.g. 720x1600)
+        #[arg(long)]
+        record_size: Option<String>,
     },
     /// Swipe by direction (up|down|left|right)
     Swipe {
@@ -631,11 +649,13 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Record a hardware-encoded H.264 .mp4 screen video and pull via pure-Rust ADB sync
+    /// Record hardware-encoded H.264 .mp4 screen video (one-shot `-d <secs> -o <out.mp4>` or non-blocking `start` / `stop`)
     RecordVideo {
+        #[command(subcommand)]
+        action: Option<RecordVideoAction>,
         #[arg(long, short = 'o')]
-        out: PathBuf,
-        #[arg(long, default_value_t = 8)]
+        out: Option<PathBuf>,
+        #[arg(long, short = 'd', default_value_t = 8)]
         duration: u32,
         #[arg(long, default_value_t = 4_000_000)]
         bitrate: u32,
@@ -724,6 +744,28 @@ enum Commands {
     },
     /// Print active configuration as redacted TOML
     DumpConfig,
+}
+
+#[derive(Debug, Subcommand)]
+enum RecordVideoAction {
+    /// Start a detached on-device `screenrecord` session and return immediately
+    Start {
+        /// Maximum recording duration in seconds (1..=180, default 180)
+        #[arg(long, short = 'd', alias = "duration", default_value_t = 180)]
+        max_duration: u32,
+        /// Encoder bitrate in bps (500000..=16000000, default 4000000)
+        #[arg(long, default_value_t = 4_000_000)]
+        bitrate: u32,
+        /// Optional WxH resolution cap (e.g. 720x1600)
+        #[arg(long)]
+        size: Option<String>,
+    },
+    /// Gracefully stop the active recording (`SIGINT` + flush wait) and pull the `.mp4` locally
+    Stop {
+        /// Local `.mp4` output path
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2299,21 +2341,71 @@ async fn run_cli_command(
         Commands::Batch {
             steps,
             continue_on_error,
+            record_video,
+            record_bitrate,
+            record_size,
         } => {
             let parsed = suite::parse_batch_steps(&steps)?;
-            let report = suite::run_batch_steps(sess, "cli-batch", &parsed, continue_on_error).await?;
+            if let Some(video_out) = &record_video {
+                session::resolve_confined_output_path(video_out)?;
+                sess.start_video_recording(None, 180, record_bitrate, record_size.as_deref())
+                    .await?;
+            }
+            let run_res =
+                suite::run_batch_steps(sess, "cli-batch", &parsed, continue_on_error).await;
+            let stop_res = match &record_video {
+                Some(video_out) => Some(sess.stop_video_recording(None, video_out).await),
+                None => None,
+            };
+            let mut report = match run_res {
+                Ok(r) => r,
+                Err(run_err) => {
+                    if let Some(Ok(outcome)) = stop_res {
+                        eprintln!(
+                            "Saved batch failure video: {} ({} bytes)",
+                            outcome.path.display(),
+                            outcome.bytes
+                        );
+                    }
+                    return Err(run_err);
+                }
+            };
+            let mut video_err: Option<anyhow::Error> = None;
+            if let Some(res) = stop_res {
+                match res {
+                    Ok(outcome) => {
+                        report.video_path = Some(outcome.path);
+                        report.video_bytes = Some(outcome.bytes);
+                    }
+                    Err(e) => {
+                        report.video_error = Some(e.to_string());
+                        video_err = Some(e);
+                    }
+                }
+            }
             print_suite_report(mode, "batch", &report)?;
             if !report.ok {
                 bail!("batch failed ({}/{} steps failed)", report.failed, report.steps.len());
+            }
+            if let Some(e) = video_err {
+                return Err(e);
             }
         }
         Commands::Test {
             file,
             continue_on_error,
             trace_out,
+            record_video,
+            record_bitrate,
+            record_size,
         } => {
             let loaded_suite = suite::load_toml_suite(&file)?;
-            let report = suite::run_test_suite_with_base_dir(
+            if let Some(video_out) = &record_video {
+                session::resolve_confined_output_path(video_out)?;
+                sess.start_video_recording(None, 180, record_bitrate, record_size.as_deref())
+                    .await?;
+            }
+            let run_res = suite::run_test_suite_with_base_dir(
                 sess,
                 &loaded_suite,
                 file.parent(),
@@ -2321,7 +2413,37 @@ async fn run_cli_command(
                 continue_on_error,
                 trace_out.as_deref(),
             )
-            .await?;
+            .await;
+            let stop_res = match &record_video {
+                Some(video_out) => Some(sess.stop_video_recording(None, video_out).await),
+                None => None,
+            };
+            let mut report = match run_res {
+                Ok(r) => r,
+                Err(run_err) => {
+                    if let Some(Ok(outcome)) = stop_res {
+                        eprintln!(
+                            "Saved test failure video: {} ({} bytes)",
+                            outcome.path.display(),
+                            outcome.bytes
+                        );
+                    }
+                    return Err(run_err);
+                }
+            };
+            let mut video_err: Option<anyhow::Error> = None;
+            if let Some(res) = stop_res {
+                match res {
+                    Ok(outcome) => {
+                        report.video_path = Some(outcome.path);
+                        report.video_bytes = Some(outcome.bytes);
+                    }
+                    Err(e) => {
+                        report.video_error = Some(e.to_string());
+                        video_err = Some(e);
+                    }
+                }
+            }
             print_suite_report(mode, "test", &report)?;
             if !report.ok {
                 bail!(
@@ -2330,6 +2452,9 @@ async fn run_cli_command(
                     report.failed,
                     report.steps.len()
                 );
+            }
+            if let Some(e) = video_err {
+                return Err(e);
             }
         }
         Commands::Swipe {
@@ -2879,30 +3004,80 @@ async fn run_cli_command(
             }
         }
         Commands::RecordVideo {
+            action,
             out,
             duration,
             bitrate,
             size,
-        } => {
-            let outcome = sess
-                .record_video(None, duration, bitrate, size.as_deref(), &out)
-                .await?;
-            match mode {
-                OutputMode::Json => println!("{}", serde_json::to_string_pretty(&outcome)?),
-                OutputMode::Ai => println!(
-                    "@papz-mobile cmd=record-video path={} secs={} bytes={}",
-                    sanitize_field(&outcome.path.display().to_string()),
-                    outcome.duration_secs,
-                    outcome.bytes
-                ),
-                OutputMode::Human => println!(
-                    "Saved {} ({}s, {} bytes)",
-                    outcome.path.display(),
-                    outcome.duration_secs,
-                    outcome.bytes
-                ),
+        } => match action {
+            Some(RecordVideoAction::Start {
+                max_duration,
+                bitrate,
+                size,
+            }) => {
+                let state = sess
+                    .start_video_recording(None, max_duration, bitrate, size.as_deref())
+                    .await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&state)?),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=record-video-start ok=true serial={} pid={} remote={} max_secs={} bitrate={}",
+                        sanitize_field(&state.serial),
+                        state.pid,
+                        sanitize_field(&state.remote_path),
+                        state.max_duration_secs,
+                        state.bit_rate_bps
+                    ),
+                    OutputMode::Human => println!(
+                        "Started screen recording on {} (pid={}, max {}s, remote={})",
+                        state.serial, state.pid, state.max_duration_secs, state.remote_path
+                    ),
+                }
             }
-        }
+            Some(RecordVideoAction::Stop { out }) => {
+                let outcome = sess.stop_video_recording(None, &out).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&outcome)?),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=record-video-stop ok=true path={} secs={} bytes={}",
+                        sanitize_field(&outcome.path.display().to_string()),
+                        outcome.duration_secs,
+                        outcome.bytes
+                    ),
+                    OutputMode::Human => println!(
+                        "Saved {} ({}s, {} bytes)",
+                        outcome.path.display(),
+                        outcome.duration_secs,
+                        outcome.bytes
+                    ),
+                }
+            }
+            None => {
+                let out = out.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing required `-o/--out <PATH>` (or use `record-video start` / `record-video stop -o <PATH>`)"
+                    )
+                })?;
+                let outcome = sess
+                    .record_video(None, duration, bitrate, size.as_deref(), &out)
+                    .await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&outcome)?),
+                    OutputMode::Ai => println!(
+                        "@papz-mobile cmd=record-video path={} secs={} bytes={}",
+                        sanitize_field(&outcome.path.display().to_string()),
+                        outcome.duration_secs,
+                        outcome.bytes
+                    ),
+                    OutputMode::Human => println!(
+                        "Saved {} ({}s, {} bytes)",
+                        outcome.path.display(),
+                        outcome.duration_secs,
+                        outcome.bytes
+                    ),
+                }
+            }
+        },
         Commands::Vdisplay { action } => match action {
             VdisplayAction::Create { spec, name } => {
                 let mut parsed = parse_virtual_display_spec(&spec)?;
@@ -4015,7 +4190,7 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
         OutputMode::Json => println!("{}", serde_json::to_string_pretty(report)?),
         OutputMode::Ai => {
             println!(
-                "@papz-mobile cmd={cmd} suite={} ok={} passed={} failed={} elapsed_ms={} deadline_exceeded={} crashes={} trace={}",
+                "@papz-mobile cmd={cmd} suite={} ok={} passed={} failed={} elapsed_ms={} deadline_exceeded={} crashes={} trace={} video={}",
                 sanitize_field(&report.name),
                 report.ok,
                 report.passed,
@@ -4025,6 +4200,11 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
                 report.recent_crashes.len(),
                 report
                     .trace_path
+                    .as_ref()
+                    .map(|p| sanitize_field(&p.display().to_string()))
+                    .unwrap_or_else(|| "-".to_string()),
+                report
+                    .video_path
                     .as_ref()
                     .map(|p| sanitize_field(&p.display().to_string()))
                     .unwrap_or_else(|| "-".to_string())
@@ -4096,6 +4276,15 @@ fn print_suite_report(mode: OutputMode, cmd: &str, report: &suite::SuiteReport) 
             }
             if let Some(trace) = &report.trace_path {
                 println!("Failure trace bundle: {}", trace.display());
+            }
+            if let Some(video) = &report.video_path {
+                println!(
+                    "Recorded video: {} ({} bytes)",
+                    video.display(),
+                    report.video_bytes.unwrap_or(0)
+                );
+            } else if let Some(err) = &report.video_error {
+                println!("Video recording error: {err}");
             }
         }
     }
@@ -4378,5 +4567,117 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn cli_parses_record_video_one_shot_start_stop_and_batch_test_flags() {
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "record-video",
+            "-d",
+            "30",
+            "-o",
+            "demo.mp4",
+            "--size",
+            "720x1600",
+        ]) {
+            Commands::RecordVideo {
+                action: None,
+                out,
+                duration: 30,
+                bitrate: 4_000_000,
+                size,
+            } => {
+                assert_eq!(out, Some(PathBuf::from("demo.mp4")));
+                assert_eq!(size.as_deref(), Some("720x1600"));
+            }
+            other => panic!("unexpected one-shot record-video parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "record-video",
+            "start",
+            "--max-duration",
+            "120",
+            "--bitrate",
+            "6000000",
+            "--size",
+            "720x1600",
+            "--ai",
+        ]) {
+            Commands::RecordVideo {
+                action:
+                    Some(RecordVideoAction::Start {
+                        max_duration: 120,
+                        bitrate: 6_000_000,
+                        size,
+                    }),
+                ..
+            } => {
+                assert_eq!(size.as_deref(), Some("720x1600"));
+            }
+            other => panic!("unexpected record-video start parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "record-video",
+            "stop",
+            "-o",
+            "stopped.mp4",
+            "--ai",
+        ]) {
+            Commands::RecordVideo {
+                action: Some(RecordVideoAction::Stop { out }),
+                ..
+            } => {
+                assert_eq!(out, PathBuf::from("stopped.mp4"));
+            }
+            other => panic!("unexpected record-video stop parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "batch",
+            "[]",
+            "--record-video",
+            "batch.mp4",
+            "--record-bitrate",
+            "3000000",
+            "--record-size",
+            "720x1280",
+        ]) {
+            Commands::Batch {
+                record_video,
+                record_bitrate: 3_000_000,
+                record_size,
+                ..
+            } => {
+                assert_eq!(record_video, Some(PathBuf::from("batch.mp4")));
+                assert_eq!(record_size.as_deref(), Some("720x1280"));
+            }
+            other => panic!("unexpected batch --record-video parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "test",
+            "suite.toml",
+            "--record-video",
+            "suite.mp4",
+        ]) {
+            Commands::Test {
+                file,
+                record_video,
+                record_bitrate: 4_000_000,
+                record_size: None,
+                ..
+            } => {
+                assert_eq!(file, PathBuf::from("suite.toml"));
+                assert_eq!(record_video, Some(PathBuf::from("suite.mp4")));
+            }
+            other => panic!("unexpected test --record-video parse: {other:?}"),
+        }
     }
 }

@@ -1054,17 +1054,9 @@ impl AndroidDevice {
     ) -> Result<Vec<u8>, AdbError> {
         let secs = duration_secs.clamp(1, 180);
         let bps = bit_rate_bps.clamp(500_000, 16_000_000);
-        let remote = format!("/data/local/tmp/papz-rec-{}.mp4", std::process::id());
-        let size_flag = match max_size {
-            Some(sz)
-                if sz
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == 'x') =>
-            {
-                format!(" --size {sz}")
-            }
-            _ => String::new(),
-        };
+        let tag = &papz_mobile_core::sha256_hex(&papz_mobile_core::random_bytes_32())[..8];
+        let remote = format!("/data/local/tmp/papz-rec-{}-{tag}.mp4", std::process::id());
+        let size_flag = format_screenrecord_size_flag(max_size);
 
         // Run screenrecord with extended timeout (duration + 15s grace for mux flush).
         let mut rec_wire = self.wire.clone();
@@ -1089,6 +1081,139 @@ impl AndroidDevice {
             ));
         }
         Ok(mp4)
+    }
+
+    /// Checks whether a remote Android shell PID is currently alive (`kill -0`).
+    pub async fn is_process_alive(&self, pid: u32) -> Result<bool, AdbError> {
+        if pid == 0 {
+            return Ok(false);
+        }
+        let out = self
+            .exec_text(&format!("kill -0 {pid} 2>/dev/null && echo 1 || echo 0"))
+            .await?;
+        Ok(out.trim() == "1")
+    }
+
+    /// Removes a previously created temporary `papz-rec-*` file on-device.
+    pub async fn cleanup_recording_file(&self, remote_path: &str) -> Result<(), AdbError> {
+        validate_recording_remote_path(remote_path)?;
+        let _ = self.exec_text(&format!("rm -f {remote_path}")).await?;
+        Ok(())
+    }
+
+    /// Launches a detached on-device `screenrecord` process and returns immediately with its PID.
+    ///
+    /// Uses `nohup setsid` (with `nohup` fallback) + `exec screenrecord` so `adbd` closing the
+    /// `exec:` session cannot SIGHUP the encoder, while capturing the exact `screenrecord` PID.
+    pub async fn start_screen_recording(
+        &self,
+        max_duration_secs: u32,
+        bit_rate_bps: u32,
+        max_size: Option<&str>,
+    ) -> Result<StartedRecording, AdbError> {
+        let secs = max_duration_secs.clamp(1, 180);
+        let bps = bit_rate_bps.clamp(500_000, 16_000_000);
+        let tag = &papz_mobile_core::sha256_hex(&papz_mobile_core::random_bytes_32())[..8];
+        let base = format!("/data/local/tmp/papz-rec-{}-{tag}", std::process::id());
+        let remote = format!("{base}.mp4");
+        let pid_file = format!("{base}.pid");
+        let size_flag = format_screenrecord_size_flag(max_size);
+
+        // 1. Spawn detached `screenrecord`, record exact child PID via `$$` before `exec`, and
+        //    hold briefly so `screenrecord` reparents cleanly before `exec:` closes.
+        let inner = format!(
+            "echo $$ > {pid_file}; exec screenrecord --time-limit {secs} --bit-rate {bps}{size_flag} {remote}"
+        );
+        let launch_cmd = format!(
+            "rm -f {pid_file} {remote}; \
+             if command -v setsid >/dev/null 2>&1; then \
+             nohup setsid sh -c '{inner}' </dev/null >/dev/null 2>&1 & \
+             else \
+             nohup sh -c '{inner}' </dev/null >/dev/null 2>&1 & \
+             fi; \
+             i=0; while [ ! -s {pid_file} ] && [ $i -lt 15 ]; do sleep 0.1; i=$((i+1)); done; \
+             sleep 0.25; \
+             cat {pid_file} 2>/dev/null; \
+             rm -f {pid_file}"
+        );
+        let raw_pid = self.exec_text(&launch_cmd).await?;
+        let pid = raw_pid
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find_map(|line| line.parse::<u32>().ok())
+            .filter(|&p| p > 0)
+            .ok_or_else(|| {
+                AdbError::MalformedResponse(format!(
+                    "failed to capture screenrecord PID (output: {:?})",
+                    raw_pid.trim()
+                ))
+            })?;
+
+        // 2. Verify `screenrecord` did not immediately exit on encoder/argument error.
+        if !self.is_process_alive(pid).await? {
+            let _ = self.exec_text(&format!("rm -f {remote} {pid_file}")).await;
+            return Err(AdbError::HelperFailed(format!(
+                "screenrecord (pid={pid}) exited immediately after launch (check --size or encoder availability)"
+            )));
+        }
+
+        Ok(StartedRecording {
+            pid,
+            remote_path: remote,
+            max_duration_secs: secs,
+            bit_rate_bps: bps,
+        })
+    }
+
+    /// Gracefully stops a detached `screenrecord` (`SIGINT` so Android flushes the MP4 `moov` atom),
+    /// polls until exit, streams the finalized `.mp4` atomically to `out_path`, and always removes
+    /// the temporary file from `/data/local/tmp/`.
+    pub async fn stop_screen_recording(
+        &self,
+        pid: u32,
+        remote_path: &str,
+        out_path: &Path,
+    ) -> Result<usize, AdbError> {
+        validate_recording_remote_path(remote_path)?;
+
+        // 1. Send SIGINT so `screenrecord` finishes muxing and writes the MP4 `moov` atom.
+        if pid > 0 {
+            let _ = self
+                .exec_text(&format!("kill -INT {pid} 2>/dev/null || true"))
+                .await;
+
+            // 2. Poll up to ~6s (40 x 150ms) until `screenrecord` finishes flushing and exits.
+            let mut exited = false;
+            for _ in 0..40 {
+                if !self.is_process_alive(pid).await.unwrap_or(false) {
+                    exited = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            if !exited {
+                // Fallback SIGTERM (also caught by screenrecord's clean-flush signalHandler).
+                let _ = self
+                    .exec_text(&format!("kill -TERM {pid} 2>/dev/null || true"))
+                    .await;
+                for _ in 0..14 {
+                    if !self.is_process_alive(pid).await.unwrap_or(false) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        }
+
+        // 3. Stream MP4 directly to `out_path` via sibling temp file + rename (512 MiB safety cap)
+        //    and ALWAYS delete the temporary remote file afterward.
+        let pull_res = self
+            .wire
+            .sync_pull_to_file(&self.serial, remote_path, out_path, 512 * 1024 * 1024, 16)
+            .await;
+        let _ = self.exec_text(&format!("rm -f {remote_path}")).await;
+        pull_res
     }
 
     // -------------------------------------------------------------------------
@@ -1881,6 +2006,38 @@ fn extract_notification_extra(line: &str, key: &str) -> Option<String> {
     Some(rhs.to_string())
 }
 
+/// Metadata returned when launching a detached on-device `screenrecord` session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StartedRecording {
+    pub pid: u32,
+    pub remote_path: String,
+    pub max_duration_secs: u32,
+    pub bit_rate_bps: u32,
+}
+
+fn format_screenrecord_size_flag(max_size: Option<&str>) -> String {
+    match max_size {
+        Some(sz) if !sz.is_empty() && sz.chars().all(|c| c.is_ascii_digit() || c == 'x') => {
+            format!(" --size {sz}")
+        }
+        _ => String::new(),
+    }
+}
+
+fn validate_recording_remote_path(remote_path: &str) -> Result<(), AdbError> {
+    if !remote_path.starts_with("/data/local/tmp/papz-rec-")
+        || !remote_path.ends_with(".mp4")
+        || !remote_path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+    {
+        return Err(AdbError::MalformedResponse(format!(
+            "refusing unsafe recording remote path: {remote_path:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn posix_single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -2115,5 +2272,19 @@ Packages:
             None
         );
         assert_eq!(parse_package_uid("Packages:\n"), None);
+    }
+
+    #[test]
+    fn screenrecord_helpers_validate_size_and_remote_path() {
+        assert_eq!(
+            format_screenrecord_size_flag(Some("720x1600")),
+            " --size 720x1600"
+        );
+        assert_eq!(format_screenrecord_size_flag(Some("720x1600;rm -rf /")), "");
+        assert_eq!(format_screenrecord_size_flag(None), "");
+
+        assert!(validate_recording_remote_path("/data/local/tmp/papz-rec-123-abcd1234.mp4").is_ok());
+        assert!(validate_recording_remote_path("/data/local/tmp/other.mp4").is_err());
+        assert!(validate_recording_remote_path("/data/local/tmp/papz-rec-1;id.mp4").is_err());
     }
 }

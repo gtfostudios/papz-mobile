@@ -12,7 +12,7 @@ pub use client::{
     classify_adb_transport, escape_android_input_text, parse_animation_scales, parse_devices_long,
     parse_foreground_component, parse_gfxinfo_frame_count, parse_notifications_dumpsys,
     parse_package_list, parse_package_uid, AdbClient, AndroidDevice, AnimationScales,
-    DeviceNotification,
+    DeviceNotification, StartedRecording,
 };
 pub use helper::{
     helper_dex_hash, helper_dex_size, parse_clipboard_get_response, parse_display_create_response,
