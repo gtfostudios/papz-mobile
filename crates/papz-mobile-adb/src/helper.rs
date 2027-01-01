@@ -218,9 +218,29 @@ pub struct SmartFrame {
 pub struct HelperEvent {
     pub seq: u64,
     pub timestamp_ms: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_display_id"
+    )]
+    pub display_id: Option<u32>,
     pub event_type: String,
     pub package: String,
     pub text: String,
+}
+
+fn deserialize_opt_display_id<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<i64>::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(v) if v < 0 => Ok(None),
+        Some(v) => u32::try_from(v)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 /// Offline Android on-device TTS voice metadata reported by `TTS_VOICES`.
@@ -361,6 +381,16 @@ impl HelperClient {
 
     pub async fn recent_events(&self, since_seq: u64) -> Result<(u64, Vec<HelperEvent>), AdbError> {
         self.device.helper_recent_events(since_seq).await
+    }
+
+    pub async fn recent_events_for_display(
+        &self,
+        since_seq: u64,
+        display_id: Option<u32>,
+    ) -> Result<(u64, Vec<HelperEvent>), AdbError> {
+        self.device
+            .helper_recent_events_for_display(since_seq, display_id)
+            .await
     }
 
     pub async fn screencap_png(&self) -> Result<Vec<u8>, AdbError> {
@@ -1124,10 +1154,35 @@ impl AndroidDevice {
         &self,
         since_seq: u64,
     ) -> Result<(u64, Vec<HelperEvent>), AdbError> {
-        let req = format!("EVENTS_GET {since_seq}\n");
+        self.helper_recent_events_for_display(since_seq, None).await
+    }
+
+    /// Fetches ephemeral accessibility events with `seq > since_seq`, optionally filtered to a
+    /// single Android `display_id` (`None` returns events across all displays).
+    pub async fn helper_recent_events_for_display(
+        &self,
+        since_seq: u64,
+        display_id: Option<u32>,
+    ) -> Result<(u64, Vec<HelperEvent>), AdbError> {
+        let req = match display_id {
+            Some(id) => format!("EVENTS_GET {since_seq} {id}\n"),
+            None => format!("EVENTS_GET {since_seq}\n"),
+        };
         let body = self.helper_simple_cmd(&req).await?;
         let text = String::from_utf8_lossy(&body);
         parse_helper_events_response(&text)
+    }
+
+    /// Ensures `papz-helper.dex` is running and fetches ephemeral accessibility events with
+    /// `seq > since_seq`, optionally filtered to a single Android `display_id`.
+    pub async fn recent_events_for_display(
+        &self,
+        since_seq: u64,
+        display_id: Option<u32>,
+    ) -> Result<(u64, Vec<HelperEvent>), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_recent_events_for_display(since_seq, display_id)
+            .await
     }
 
     pub async fn helper_screencap_png(&self) -> Result<Vec<u8>, AdbError> {
@@ -2086,15 +2141,18 @@ mod tests {
         assert_eq!(latest, 6);
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].seq, 4);
+        assert_eq!(events[0].display_id, None);
         assert_eq!(events[0].event_type, "toast");
         assert_eq!(events[0].text, "Saved ✓");
         assert_eq!(events[1].seq, 5);
+        assert_eq!(events[1].display_id, None);
         assert_eq!(events[1].event_type, "window_state_changed");
         assert_eq!(
             events[1].package,
             "com.google.android.permissioncontroller"
         );
         assert_eq!(events[2].seq, 6);
+        assert_eq!(events[2].display_id, None);
         assert_eq!(events[2].event_type, "announcement");
         assert_eq!(events[2].text, "Item added to cart");
 
@@ -2106,6 +2164,113 @@ mod tests {
 
         assert!(parse_helper_events_response("ERR boom").is_err());
         assert!(parse_helper_events_response("OK not_a_num W10=").is_err());
+    }
+
+    #[test]
+    fn parse_helper_events_handles_display_id_and_negative_values() {
+        let json = r#"[
+            {"seq":10,"timestamp_ms":1710000010000,"display_id":0,"event_type":"toast","package":"com.example.a","text":"Main"},
+            {"seq":11,"timestamp_ms":1710000011000,"display_id":3,"event_type":"window_state_changed","package":"com.example.b","text":"TabActivity"},
+            {"seq":12,"timestamp_ms":1710000012000,"display_id":-1,"event_type":"notification","package":"com.example.c","text":"UnknownDisplay"},
+            {"seq":13,"timestamp_ms":1710000013000,"display_id":null,"event_type":"announcement","package":"com.example.d","text":"NullDisplay"}
+        ]"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
+        let (latest, events) =
+            parse_helper_events_response(&format!("OK 13 {b64}")).expect("decode events");
+        assert_eq!(latest, 13);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].display_id, Some(0));
+        assert_eq!(events[1].display_id, Some(3));
+        assert_eq!(events[2].display_id, None);
+        assert_eq!(events[3].display_id, None);
+
+        let serialized_some = serde_json::to_string(&events[1]).expect("serialize with display_id");
+        assert!(serialized_some.contains("\"display_id\":3"));
+        let serialized_none = serde_json::to_string(&events[2]).expect("serialize without display_id");
+        assert!(!serialized_none.contains("display_id"));
+    }
+
+    #[tokio::test]
+    async fn helper_recent_events_for_display_sends_optional_display_arg() {
+        use crate::client::AdbClient;
+        use crate::wire::AdbWire;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let expected_cmds = ["EVENTS_GET 10\n", "EVENTS_GET 10 2\n"];
+            for (idx, expected_cmd) in expected_cmds.iter().enumerate() {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut len_buf = [0u8; 4];
+                sock.read_exact(&mut len_buf).await.expect("len1");
+                let len1 =
+                    usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+                let mut cmd1 = vec![0u8; len1];
+                sock.read_exact(&mut cmd1).await.expect("cmd1");
+                assert_eq!(std::str::from_utf8(&cmd1).unwrap(), "host:transport:ev-dev");
+                sock.write_all(b"OKAY").await.unwrap();
+
+                sock.read_exact(&mut len_buf).await.expect("len2");
+                let len2 =
+                    usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+                let mut cmd2 = vec![0u8; len2];
+                sock.read_exact(&mut cmd2).await.expect("cmd2");
+                assert_eq!(
+                    std::str::from_utf8(&cmd2).unwrap(),
+                    "localabstract:papz_mobile_helper"
+                );
+                sock.write_all(b"OKAY").await.unwrap();
+
+                let mut got = vec![0u8; expected_cmd.len()];
+                sock.read_exact(&mut got).await.expect("read req");
+                assert_eq!(std::str::from_utf8(&got).unwrap(), *expected_cmd);
+
+                let json = if idx == 0 {
+                    r#"[{"seq":11,"timestamp_ms":100,"display_id":0,"event_type":"toast","package":"p0","text":"d0"},{"seq":12,"timestamp_ms":200,"display_id":2,"event_type":"toast","package":"p2","text":"d2"}]"#
+                } else {
+                    r#"[{"seq":12,"timestamp_ms":200,"display_id":2,"event_type":"toast","package":"p2","text":"d2"}]"#
+                };
+                let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
+                let body = format!("OK 12 {b64}");
+                let mut resp = Vec::with_capacity(5 + body.len());
+                resp.push(0u8);
+                resp.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                resp.extend_from_slice(body.as_bytes());
+                sock.write_all(&resp).await.unwrap();
+            }
+        });
+
+        let client = AdbClient::with_wire(AdbWire::new(
+            "127.0.0.1",
+            port,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            false,
+        ));
+        let dev = client.device("ev-dev");
+
+        let (seq_all, ev_all) = dev
+            .helper_recent_events_for_display(10, None)
+            .await
+            .expect("all events");
+        assert_eq!(seq_all, 12);
+        assert_eq!(ev_all.len(), 2);
+        assert_eq!(ev_all[0].display_id, Some(0));
+        assert_eq!(ev_all[1].display_id, Some(2));
+
+        let (seq_d2, ev_d2) = dev
+            .helper()
+            .recent_events_for_display(10, Some(2))
+            .await
+            .expect("d2 events");
+        assert_eq!(seq_d2, 12);
+        assert_eq!(ev_d2.len(), 1);
+        assert_eq!(ev_d2[0].display_id, Some(2));
+        assert_eq!(ev_d2[0].text, "d2");
+
+        server.await.expect("server join");
     }
 
     #[test]

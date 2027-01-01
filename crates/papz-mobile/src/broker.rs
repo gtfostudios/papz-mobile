@@ -27,6 +27,7 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct CliBrokerOptions {
     pub lease_id: Option<String>,
+    pub tab_name: Option<String>,
     pub no_broker: bool,
     pub broker: Option<String>,
     pub broker_token: Option<String>,
@@ -41,6 +42,7 @@ impl Default for CliBrokerOptions {
     fn default() -> Self {
         Self {
             lease_id: None,
+            tab_name: None,
             no_broker: false,
             broker: None,
             broker_token: None,
@@ -296,9 +298,13 @@ pub fn is_auto_vdisplay_op(op: &str) -> bool {
     )
 }
 
-/// Builds a default virtual display geometry spec for auto-isolated per-package CLI runs.
+/// Builds a default virtual display geometry spec for auto-isolated per-package CLI runs,
+/// using `ClearingHouseConfig`'s configured defaults (`720x1600@320dpi` out of the box).
 #[must_use]
-pub fn default_auto_virtual_display_spec(package: &str) -> VirtualDisplaySpec {
+pub fn default_auto_virtual_display_spec(
+    cfg: &ClearingHouseConfig,
+    package: &str,
+) -> VirtualDisplaySpec {
     let mut sanitized: String = package
         .chars()
         .map(|c| {
@@ -314,11 +320,69 @@ pub fn default_auto_virtual_display_spec(package: &str) -> VirtualDisplaySpec {
         sanitized = "app".to_string();
     }
     VirtualDisplaySpec {
-        width: 1080,
-        height: 2400,
-        density_dpi: 420,
+        width: cfg.default_vd_width,
+        height: cfg.default_vd_height,
+        density_dpi: cfg.default_vd_dpi,
         name: format!("papz-ch-{sanitized}"),
     }
+}
+
+/// Parses an explicit `WxH` display size string (e.g. `720x1600` or `1080X2400`).
+pub fn parse_vd_size_wxh(raw: &str) -> Result<(u32, u32)> {
+    let trimmed = raw.trim();
+    let (w_str, h_str) = trimmed
+        .split_once('x')
+        .or_else(|| trimmed.split_once('X'))
+        .ok_or_else(|| anyhow!("invalid --size '{raw}' (expected WxH, e.g. 720x1600)"))?;
+    let width: u32 = w_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid width in --size '{raw}'"))?;
+    let height: u32 = h_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid height in --size '{raw}'"))?;
+    if !(128..=4096).contains(&width) || !(128..=4096).contains(&height) {
+        bail!("--size {width}x{height} out of allowed range 128..=4096");
+    }
+    Ok((width, height))
+}
+
+/// Builds a [`VirtualDisplaySpec`] for a named warm tab (`ch tab open` or MCP `tab_open`).
+pub fn build_tab_virtual_display_spec(
+    cfg: &ClearingHouseConfig,
+    tab_name: &str,
+    size_override: Option<(u32, u32)>,
+    dpi_override: Option<u32>,
+) -> Result<VirtualDisplaySpec> {
+    let (width, height) = size_override.unwrap_or((cfg.default_vd_width, cfg.default_vd_height));
+    let density_dpi = dpi_override.unwrap_or(cfg.default_vd_dpi);
+    if !(128..=4096).contains(&width) || !(128..=4096).contains(&height) {
+        bail!("virtual display dimensions {width}x{height} out of allowed range 128..=4096");
+    }
+    if !(72..=640).contains(&density_dpi) {
+        bail!("virtual display DPI {density_dpi} out of allowed range 72..=640");
+    }
+    let mut sanitized: String = tab_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(36)
+        .collect();
+    if sanitized.is_empty() {
+        sanitized = "tab".to_string();
+    }
+    Ok(VirtualDisplaySpec {
+        width,
+        height,
+        density_dpi,
+        name: format!("papz-tab-{sanitized}"),
+    })
 }
 
 /// Resolves the `host` identity placed on a [`ClaimRequest`].
@@ -498,19 +562,60 @@ pub async fn run_broker_foreground_until_signal(handle: BrokerHandle) -> Result<
 enum CliLeaseInner {
     Owned { guard: ClearingHouseLeaseGuard },
     External { client: ClearingHouseClient, lease: ActiveLease },
+    WarmTab { client: ClearingHouseClient, lease: ActiveLease },
 }
 
 /// Transparent per-command Clearing House check-in handle.
 ///
 /// Either owns a freshly acquired [`ClearingHouseLeaseGuard`] (released explicitly via
-/// [`Self::release`]) or references a caller-supplied sticky `--lease <id>` (heartbeated without
-/// claiming or releasing).
+/// [`Self::release`]), references a caller-supplied sticky `--lease <id>`, or binds a
+/// persistent warm named tab via `--tab <name>` (heartbeated without releasing or tearing
+/// down the attached virtual display on command exit).
 #[derive(Debug)]
 pub struct CliBrokerLease {
     inner: CliLeaseInner,
 }
 
 impl CliBrokerLease {
+    /// Looks up a warm named tab via `client.lookup_tab`, heartbeats its lease, and returns a
+    /// non-owning [`CliBrokerLease`] handle whose display stays alive after the command exits.
+    pub async fn acquire_warm_tab(
+        cfg: &ClearingHouseConfig,
+        opts: &CliBrokerOptions,
+        tab_name: &str,
+        serial_hint: Option<&str>,
+    ) -> Result<Self> {
+        let client = connect_broker(
+            cfg,
+            opts.broker.as_deref(),
+            opts.broker_token.as_deref(),
+            opts.broker_pin.as_deref(),
+            true,
+        )
+        .await?;
+
+        let found = client
+            .lookup_tab(tab_name, non_empty(serial_hint))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to look up warm clearing house tab '{tab_name}' (open one with `papz-mobile ch tab open --name {tab_name} --package <pkg>`)"
+                )
+            })?;
+        let lease = client
+            .heartbeat(&found.lease_id, None)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to heartbeat warm clearing house tab '{tab_name}' (lease '{}')",
+                    found.lease_id
+                )
+            })?;
+        Ok(Self {
+            inner: CliLeaseInner::WarmTab { client, lease },
+        })
+    }
+
     /// Checks in to the Clearing House for `(device_serial, op)` unless disabled by `--no-broker`
     /// or `clearinghouse.enabled = false`.
     pub async fn acquire(
@@ -521,8 +626,27 @@ impl CliBrokerLease {
         package: Option<&str>,
         explicit_display: Option<u32>,
     ) -> Result<Option<Self>> {
+        if let Some(tab) = non_empty(opts.tab_name.as_deref()) {
+            if opts.no_broker || !cfg.enabled {
+                bail!(
+                    "--tab '{tab}' requires the Clearing House broker (cannot combine with --no-broker or clearinghouse.enabled = false)"
+                );
+            }
+        }
         if opts.no_broker || !cfg.enabled {
             return Ok(None);
+        }
+
+        if non_empty(opts.tab_name.as_deref()).is_some()
+            && non_empty(opts.lease_id.as_deref()).is_some()
+        {
+            bail!("cannot specify both --tab and --lease");
+        }
+
+        // 1a. Warm named tab mode (`--tab <name>`): lookup + heartbeat without creating/destroying VD.
+        if let Some(tab) = non_empty(opts.tab_name.as_deref()) {
+            let warm = Self::acquire_warm_tab(cfg, opts, tab, non_empty(Some(device_serial))).await?;
+            return Ok(Some(warm));
         }
 
         let client = connect_broker(
@@ -534,7 +658,7 @@ impl CliBrokerLease {
         )
         .await?;
 
-        // 1. Existing sticky lease mode (`--lease <id>`): heartbeat without claiming/releasing.
+        // 1b. Existing sticky lease mode (`--lease <id>`): heartbeat without claiming/releasing.
         if let Some(existing_id) = non_empty(opts.lease_id.as_deref()) {
             let lease = client
                 .heartbeat(existing_id, None)
@@ -564,6 +688,8 @@ impl CliBrokerLease {
             host: resolve_client_host(client.endpoint()),
             ttl_secs: Some(cfg.default_ttl_secs),
             display_id: explicit_display,
+            tab_name: None,
+            keep_alive: false,
         };
 
         let mut last_printed_pos: Option<usize> = None;
@@ -594,13 +720,19 @@ impl CliBrokerLease {
     pub fn lease(&self) -> &ActiveLease {
         match &self.inner {
             CliLeaseInner::Owned { guard } => guard.lease(),
-            CliLeaseInner::External { lease, .. } => lease,
+            CliLeaseInner::External { lease, .. } | CliLeaseInner::WarmTab { lease, .. } => lease,
         }
     }
 
     #[must_use]
     pub fn slot_mode(&self) -> &SlotMode {
         &self.lease().mode
+    }
+
+    /// Returns `true` when this handle was bound to a warm named tab via `--tab <name>`.
+    #[must_use]
+    pub fn is_warm_tab(&self) -> bool {
+        matches!(self.inner, CliLeaseInner::WarmTab { .. })
     }
 
     #[cfg(test)]
@@ -618,7 +750,8 @@ impl CliBrokerLease {
                     .await
                     .with_context(|| format!("failed to attach display {display_id} to lease"))?;
             }
-            CliLeaseInner::External { client, lease } => {
+            CliLeaseInner::External { client, lease }
+            | CliLeaseInner::WarmTab { client, lease } => {
                 let updated = client
                     .attach_display(&lease.lease_id, display_id)
                     .await
@@ -629,7 +762,7 @@ impl CliBrokerLease {
         Ok(())
     }
 
-    /// Releases an owned lease explicitly before CLI exit (no-op for external `--lease <id>`).
+    /// Releases an owned lease explicitly before CLI exit (no-op for `--lease` and `--tab`).
     pub async fn release(self) -> Result<()> {
         match self.inner {
             CliLeaseInner::Owned { guard } => {
@@ -638,7 +771,7 @@ impl CliBrokerLease {
                     .await
                     .context("failed to release clearing house lease")?;
             }
-            CliLeaseInner::External { .. } => {}
+            CliLeaseInner::External { .. } | CliLeaseInner::WarmTab { .. } => {}
         }
         Ok(())
     }
@@ -947,6 +1080,47 @@ mod tests {
         .expect("no-broker acquire")
         .is_none());
 
+        // 1b. `--tab` with `--no-broker` or `clearinghouse.enabled = false` must fail closed.
+        let tab_no_broker_opts = CliBrokerOptions {
+            tab_name: Some("warm-1".to_string()),
+            no_broker: true,
+            ..CliBrokerOptions::default()
+        };
+        assert!(
+            CliBrokerLease::acquire(
+                &cfg,
+                &tab_no_broker_opts,
+                "emulator-5554",
+                "snapshot",
+                None,
+                None,
+            )
+            .await
+            .is_err(),
+            "--tab with --no-broker must fail closed"
+        );
+        let disabled_cfg = ClearingHouseConfig {
+            enabled: false,
+            ..cfg.clone()
+        };
+        let tab_only_opts = CliBrokerOptions {
+            tab_name: Some("warm-1".to_string()),
+            ..CliBrokerOptions::default()
+        };
+        assert!(
+            CliBrokerLease::acquire(
+                &disabled_cfg,
+                &tab_only_opts,
+                "emulator-5554",
+                "snapshot",
+                None,
+                None,
+            )
+            .await
+            .is_err(),
+            "--tab with clearinghouse.enabled=false must fail closed"
+        );
+
         // 2. Owned per-command lease acquires VirtualDisplay slot and attaches display_id.
         let opts = CliBrokerOptions {
             agent_id: Some("test-cli".to_string()),
@@ -1009,7 +1183,108 @@ mod tests {
         let snap_empty = (provider)().await.expect("snapshot after owned release");
         assert_eq!(snap_empty.total_active_leases, 0);
 
+        // 6. Warm named tab (`--tab <name>`) lookup, heartbeat, detach, and non-destructive release.
+        let tab_req = ClaimRequest {
+            device_serial: "emulator-5554".to_string(),
+            mode: SlotMode::VirtualDisplay {
+                package: "com.example.warm".to_string(),
+            },
+            priority: QueuePriority::Normal,
+            agent_id: "tab-opener".to_string(),
+            label: "tab:warm-1".to_string(),
+            pid: None,
+            host: DEFAULT_LOCAL_HOST.to_string(),
+            ttl_secs: Some(120),
+            display_id: None,
+            tab_name: Some("warm-1".to_string()),
+            keep_alive: true,
+        };
+        let mut tab_guard = ClearingHouseLeaseGuard::acquire(
+            direct_client.clone(),
+            tab_req,
+            Duration::from_secs(5),
+            |_, _| {},
+        )
+        .await
+        .expect("claim warm tab");
+        tab_guard.attach_display(11).await.expect("attach display 11");
+        let detached_lease = tab_guard.detach();
+        assert_eq!(detached_lease.tab_name.as_deref(), Some("warm-1"));
+        assert!(detached_lease.keep_alive);
+        assert_eq!(detached_lease.display_id, Some(11));
+
+        let tab_opts = CliBrokerOptions {
+            tab_name: Some("warm-1".to_string()),
+            ..CliBrokerOptions::default()
+        };
+        let warm_bound = CliBrokerLease::acquire(
+            &cfg,
+            &tab_opts,
+            "emulator-5554",
+            "snapshot",
+            None,
+            None,
+        )
+        .await
+        .expect("acquire warm tab")
+        .expect("warm tab lease");
+        assert!(warm_bound.is_warm_tab());
+        assert!(!warm_bound.is_owned());
+        assert_eq!(warm_bound.lease().display_id, Some(11));
+        assert_eq!(warm_bound.lease().tab_name.as_deref(), Some("warm-1"));
+        warm_bound.release().await.expect("warm tab release is no-op");
+
+        // Warm tab must remain alive and listed after CLI command exits.
+        let tabs = direct_client
+            .list_tabs(Some("emulator-5554"))
+            .await
+            .expect("list_tabs");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].tab_name.as_deref(), Some("warm-1"));
+        assert_eq!(tabs[0].display_id, Some(11));
+
+        // Clean up warm tab explicitly.
+        let _ = direct_client
+            .release(&detached_lease.lease_id)
+            .await
+            .expect("release warm tab");
+
         handle.shutdown().await.expect("shutdown temp broker");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_auto_and_tab_virtual_display_specs_use_config_defaults() {
+        let default_cfg = ClearingHouseConfig::default();
+        let spec = default_auto_virtual_display_spec(&default_cfg, "com.example.demo");
+        assert_eq!(spec.width, 720);
+        assert_eq!(spec.height, 1600);
+        assert_eq!(spec.density_dpi, 320);
+        assert_eq!(spec.name, "papz-ch-com.example.demo");
+
+        let custom_cfg = ClearingHouseConfig {
+            default_vd_width: 1080,
+            default_vd_height: 2400,
+            default_vd_dpi: 420,
+            ..ClearingHouseConfig::default()
+        };
+        let tab_spec = build_tab_virtual_display_spec(&custom_cfg, "work-tab", None, None)
+            .expect("default tab spec");
+        assert_eq!(tab_spec.width, 1080);
+        assert_eq!(tab_spec.height, 2400);
+        assert_eq!(tab_spec.density_dpi, 420);
+        assert_eq!(tab_spec.name, "papz-tab-work-tab");
+
+        let (w, h) = parse_vd_size_wxh("900x1800").expect("parse WxH");
+        assert_eq!((w, h), (900, 1800));
+        assert!(parse_vd_size_wxh("bad").is_err());
+        assert!(parse_vd_size_wxh("64x64").is_err());
+
+        let override_spec =
+            build_tab_virtual_display_spec(&default_cfg, "custom", Some((w, h)), Some(280))
+                .expect("override tab spec");
+        assert_eq!(override_spec.width, 900);
+        assert_eq!(override_spec.height, 1800);
+        assert_eq!(override_spec.density_dpi, 280);
     }
 }

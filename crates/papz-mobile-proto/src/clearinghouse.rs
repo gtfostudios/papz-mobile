@@ -907,22 +907,20 @@ async fn dispatch_broker_request(state: &Arc<BrokerState>, req: BrokerRequest) -
             ))
         }
         BrokerRequest::Claim(claim_req) => {
-            if claim_req.device_serial.trim().is_empty() {
-                return clearinghouse_err_response(ClearingHouseError::InvalidDeviceSerial);
-            }
             let now_ms = now_unix_ms();
             let mut sched = state.scheduler.lock().await;
             match sched.request_lease(claim_req, now_ms) {
-                ClaimOutcome::Granted(lease) => BrokerResponse::Claimed(lease),
-                ClaimOutcome::Queued {
+                Ok(ClaimOutcome::Granted(lease)) => BrokerResponse::Claimed(lease),
+                Ok(ClaimOutcome::Queued {
                     ticket_id,
                     position,
                     blocking_leases,
-                } => BrokerResponse::Queued {
+                }) => BrokerResponse::Queued {
                     ticket_id,
                     position,
                     blocking_leases,
                 },
+                Err(err) => clearinghouse_err_response(err),
             }
         }
         BrokerRequest::WaitTicket {
@@ -981,6 +979,23 @@ async fn dispatch_broker_request(state: &Arc<BrokerState>, req: BrokerRequest) -
                 }
                 Err(err) => clearinghouse_err_response(err),
             }
+        }
+        BrokerRequest::LookupTab {
+            tab_name,
+            device_serial,
+        } => {
+            let now_ms = now_unix_ms();
+            let sched = state.scheduler.lock().await;
+            match sched.lookup_tab(&tab_name, device_serial.as_deref(), now_ms) {
+                Ok(lease) => BrokerResponse::TabFound(lease),
+                Err(err) => clearinghouse_err_response(err),
+            }
+        }
+        BrokerRequest::ListTabs { device_serial } => {
+            let now_ms = now_unix_ms();
+            let sched = state.scheduler.lock().await;
+            let tabs = sched.list_tabs(device_serial.as_deref(), now_ms);
+            BrokerResponse::Tabs { tabs }
         }
         BrokerRequest::Shutdown => BrokerResponse::ShuttingDown,
     }
@@ -1333,6 +1348,34 @@ impl ClearingHouseClient {
         }
     }
 
+    pub async fn lookup_tab(
+        &self,
+        tab_name: &str,
+        device_serial: Option<&str>,
+    ) -> Result<ActiveLease, BrokerError> {
+        let req = BrokerRequest::LookupTab {
+            tab_name: tab_name.to_string(),
+            device_serial: device_serial.map(str::to_string),
+        };
+        match self.send_request(&req, Duration::from_secs(5)).await? {
+            BrokerResponse::TabFound(lease) => Ok(lease),
+            other => Err(unexpected_response("TabFound", &other)),
+        }
+    }
+
+    pub async fn list_tabs(
+        &self,
+        device_serial: Option<&str>,
+    ) -> Result<Vec<ActiveLease>, BrokerError> {
+        let req = BrokerRequest::ListTabs {
+            device_serial: device_serial.map(str::to_string),
+        };
+        match self.send_request(&req, Duration::from_secs(5)).await? {
+            BrokerResponse::Tabs { tabs } => Ok(tabs),
+            other => Err(unexpected_response("Tabs", &other)),
+        }
+    }
+
     pub async fn shutdown(&self) -> Result<(), BrokerError> {
         match self
             .send_request(&BrokerRequest::Shutdown, Duration::from_secs(5))
@@ -1645,6 +1688,16 @@ impl ClearingHouseLeaseGuard {
         &self.lease.lease_id
     }
 
+    #[must_use]
+    pub fn tab_name(&self) -> Option<&str> {
+        self.lease.tab_name.as_deref()
+    }
+
+    #[must_use]
+    pub const fn is_keep_alive(&self) -> bool {
+        self.lease.keep_alive
+    }
+
     /// Attaches a created virtual display ID to the active lease on the broker and updates
     /// the local lease copy.
     pub async fn attach_display(&mut self, display_id: u32) -> Result<ActiveLease, BrokerError> {
@@ -1667,6 +1720,19 @@ impl ClearingHouseLeaseGuard {
             .await?;
         self.lease = updated.clone();
         Ok(updated)
+    }
+
+    /// Detaches this guard without releasing the lease on the broker.
+    ///
+    /// Stops the background heartbeat task and disarms the `Drop` release so callers like
+    /// `ch tab open` can intentionally leave a warm `keep_alive` lease active after exiting.
+    #[must_use]
+    pub fn detach(mut self) -> ActiveLease {
+        self.released = true;
+        if let Some(task) = self.heartbeat_task.take() {
+            task.abort();
+        }
+        self.lease.clone()
     }
 
     /// Stops the heartbeat task and explicitly releases the lease on the broker.
@@ -2029,6 +2095,8 @@ mod tests {
             host: DEFAULT_LOCAL_HOST.to_string(),
             ttl_secs: Some(60),
             display_id: None,
+            tab_name: None,
+            keep_alive: false,
         }
     }
 
@@ -2630,6 +2698,145 @@ mod tests {
         assert_eq!(snap.total_queued_tickets, 0);
 
         let _ = client.release(&held.lease_id).await.expect("release");
+        handle.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn named_tabs_detach_lookup_list_conflict_and_keep_alive_reap() {
+        let dir = temp_test_dir("warm-tabs");
+        let sock = dir.join("broker.sock");
+        let reaped_events: Arc<Mutex<Vec<ReapedLease>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_events = Arc::clone(&reaped_events);
+
+        let hook: ReapDisplayHook = Arc::new(move |reaped: ReapedLease| {
+            let sink = Arc::clone(&hook_events);
+            Box::pin(async move {
+                sink.lock().await.push(reaped);
+            })
+        });
+
+        let handle = start_broker_server(BrokerServerOptions {
+            socket_path: sock.clone(),
+            reap_interval_ms: 60,
+            on_reap_display: Some(hook),
+            ..Default::default()
+        })
+        .await
+        .expect("start broker");
+
+        let client = ClearingHouseClient::new(BrokerEndpoint::Unix(sock.clone()));
+
+        // 1. Open a warm keep_alive named tab with a dead local PID (simulating CLI exit),
+        //    attach a virtual display, and detach the guard so Drop does NOT release it.
+        let mut req = make_claim(
+            "emu-tab-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.shop".to_string(),
+            },
+            "cli-open",
+        );
+        req.pid = Some(999_999_999);
+        req.tab_name = Some("shop".to_string());
+        req.keep_alive = true;
+        req.ttl_secs = Some(60);
+
+        let mut guard = ClearingHouseLeaseGuard::acquire(
+            client.clone(),
+            req,
+            Duration::from_secs(2),
+            |_, _| {},
+        )
+        .await
+        .expect("acquire warm tab");
+        assert_eq!(guard.tab_name(), Some("shop"));
+        assert!(guard.is_keep_alive());
+        guard.attach_display(15).await.expect("attach display");
+        let detached = guard.detach();
+        assert_eq!(detached.display_id, Some(15));
+        assert_eq!(detached.tab_name.as_deref(), Some("shop"));
+        assert!(detached.keep_alive);
+
+        // Wait through multiple reap cycles: dead PID must NOT reap keep_alive tab,
+        // and detach must NOT have sent Release on Drop.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let found = client
+            .lookup_tab("shop", Some("emu-tab-1"))
+            .await
+            .expect("warm tab must still be active");
+        assert_eq!(found.lease_id, detached.lease_id);
+        assert_eq!(found.display_id, Some(15));
+        assert!(found.keep_alive);
+
+        let tabs = client.list_tabs(None).await.expect("list_tabs");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].tab_name.as_deref(), Some("shop"));
+
+        // 2. Duplicate tab_name on the same device fails with tab_name_conflict.
+        let mut dup = make_claim(
+            "emu-tab-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.other".to_string(),
+            },
+            "cli-dup",
+        );
+        dup.tab_name = Some("shop".to_string());
+        let dup_err = client
+            .claim(dup)
+            .await
+            .expect_err("duplicate tab_name must be rejected");
+        assert!(
+            matches!(dup_err, BrokerError::Remote { ref code, .. } if code == "tab_name_conflict"),
+            "expected tab_name_conflict, got {dup_err:?}"
+        );
+
+        // 3. Unknown tab lookup fails with tab_not_found.
+        let missing_err = client
+            .lookup_tab("nonexistent", None)
+            .await
+            .expect_err("unknown tab must fail");
+        assert!(
+            matches!(missing_err, BrokerError::Remote { ref code, .. } if code == "tab_not_found"),
+            "expected tab_not_found, got {missing_err:?}"
+        );
+
+        // 4. Short-TTL (1s) warm keep_alive tab STILL expires via TTL and invokes on_reap_display.
+        let mut short_req = make_claim(
+            "emu-tab-2",
+            SlotMode::VirtualDisplay {
+                package: "com.example.expiring".to_string(),
+            },
+            "cli-short",
+        );
+        short_req.pid = Some(999_999_999);
+        short_req.tab_name = Some("ephemeral-warm".to_string());
+        short_req.keep_alive = true;
+        short_req.ttl_secs = Some(1);
+        short_req.display_id = Some(21);
+        let short_lease = match client.claim(short_req).await.expect("claim short warm") {
+            ClaimOutcome::Granted(l) => l,
+            other => panic!("expected grant, got {other:?}"),
+        };
+
+        // Wait past 1s TTL + reap interval.
+        tokio::time::sleep(Duration::from_millis(1_250)).await;
+        let recorded = reaped_events.lock().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].lease_id, short_lease.lease_id);
+        assert_eq!(recorded[0].display_id, Some(21));
+        assert_eq!(recorded[0].tab_name.as_deref(), Some("ephemeral-warm"));
+        assert!(recorded[0].keep_alive);
+        assert_eq!(recorded[0].reason, ReapReason::Expired);
+        drop(recorded);
+
+        // Original 60s warm tab is still alive until explicitly released.
+        assert!(client.lookup_tab("shop", Some("emu-tab-1")).await.is_ok());
+        let (released, _) = client.release(&detached.lease_id).await.expect("release");
+        assert_eq!(released.tab_name.as_deref(), Some("shop"));
+        assert!(released.keep_alive);
+        assert!(client.list_tabs(None).await.expect("list empty").is_empty());
+
         handle.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&dir);
     }

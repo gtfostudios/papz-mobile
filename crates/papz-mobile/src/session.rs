@@ -59,8 +59,50 @@ use papz_mobile_ui::{
     AuditOptions, CompactDelta, ContactTile, EncodedImage, MobileAuditReport, ParseUiOptions,
     QaCaseReport, QaCaseStatus, QaHtmlReportData, QaTelemetryMetrics, UiSelector,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// Default tab name representing physical Display 0 when no named tab is selected.
+pub const DEFAULT_TAB_NAME: &str = "main";
+
+fn normalize_tab_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_TAB_NAME
+    } else {
+        trimmed
+    }
+}
+
+/// Per-display / per-tab state isolated within a [`MobileSession`].
+///
+/// Switching active tabs preserves each tab's bound `display_id`, cached UI snapshot
+/// (for `diff: true` and `tap(ref_id)`), smart-diff virtual-display WebP frame cache,
+/// and accessibility event cursor without cross-tab interference.
+#[derive(Debug, Clone, Default)]
+pub struct TabState {
+    pub active_display_id: Option<u32>,
+    pub last_snapshot: Option<UiSnapshot>,
+    pub last_vd_frame_seq: u64,
+    pub last_vd_webp: Option<EncodedImage>,
+    pub last_vd_webp_key: Option<(u32, u32, u8)>,
+    pub last_event_seq: u64,
+}
+
+impl TabState {
+    pub fn invalidate_vd_frame_cache(&mut self) {
+        self.last_vd_frame_seq = 0;
+        self.last_vd_webp = None;
+        self.last_vd_webp_key = None;
+    }
+
+    pub fn clear_cached_state(&mut self) {
+        self.last_snapshot = None;
+        self.last_event_seq = 0;
+        self.invalidate_vd_frame_cache();
+    }
+}
 
 pub struct MobileSession {
     pub config: MobileConfig,
@@ -69,13 +111,9 @@ pub struct MobileSession {
     active_serial: Option<String>,
     active_lease: Option<DeviceLease>,
     broker_managed: bool,
-    active_display_id: Option<u32>,
-    last_snapshot: Option<UiSnapshot>,
     last_density_dpi: Option<u32>,
-    last_event_seq: u64,
-    last_vd_frame_seq: u64,
-    last_vd_webp: Option<EncodedImage>,
-    last_vd_webp_key: Option<(u32, u32, u8)>,
+    tabs: HashMap<String, TabState>,
+    active_tab: String,
 }
 
 impl MobileSession {
@@ -83,6 +121,8 @@ impl MobileSession {
         let policy = PolicyGuard::new(&config.policy, &config.network)
             .context("invalid security/network policy")?;
         let adb = AdbClient::from_config(&config.adb);
+        let mut tabs = HashMap::new();
+        tabs.insert(DEFAULT_TAB_NAME.to_string(), TabState::default());
         Ok(Self {
             config,
             policy,
@@ -90,25 +130,156 @@ impl MobileSession {
             active_serial: preferred_serial,
             active_lease: None,
             broker_managed: false,
-            active_display_id: None,
-            last_snapshot: None,
             last_density_dpi: None,
-            last_event_seq: 0,
-            last_vd_frame_seq: 0,
-            last_vd_webp: None,
-            last_vd_webp_key: None,
+            tabs,
+            active_tab: DEFAULT_TAB_NAME.to_string(),
+        })
+    }
+
+    /// Returns the name of the currently active tab (defaults to `"main"`).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn active_tab(&self) -> &str {
+        &self.active_tab
+    }
+
+    /// Returns a reference to the active tab's isolated display/snapshot/cache state.
+    #[must_use]
+    pub fn active_tab_state(&self) -> &TabState {
+        self.tabs
+            .get(&self.active_tab)
+            .expect("active_tab invariant: active tab always exists in tabs map")
+    }
+
+    /// Returns a mutable reference to the active tab's isolated state.
+    pub fn active_tab_state_mut(&mut self) -> &mut TabState {
+        let key = self.active_tab.clone();
+        self.tabs.entry(key).or_default()
+    }
+
+    /// Returns an immutable reference to a named tab's state, if present.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn tab_state(&self, name: &str) -> Option<&TabState> {
+        let normalized = normalize_tab_name(name);
+        self.tabs.get(normalized)
+    }
+
+    /// Switches the active tab to `name`, creating a fresh [`TabState`] if it does not exist yet.
+    ///
+    /// Existing tabs retain their `active_display_id`, `last_snapshot`, WebP cache, and event cursor.
+    pub fn select_tab(&mut self, name: &str) -> &mut TabState {
+        let normalized = normalize_tab_name(name).to_string();
+        self.tabs.entry(normalized.clone()).or_default();
+        self.active_tab = normalized;
+        self.active_tab_state_mut()
+    }
+
+    /// Removes a named tab (the default `"main"` tab is preserved and cannot be deleted).
+    ///
+    /// If the removed tab was active, switches back to `"main"`.
+    pub fn remove_tab(&mut self, name: &str) -> Option<TabState> {
+        let normalized = normalize_tab_name(name);
+        if normalized == DEFAULT_TAB_NAME {
+            return None;
+        }
+        let removed = self.tabs.remove(normalized);
+        if self.active_tab == normalized {
+            self.active_tab = DEFAULT_TAB_NAME.to_string();
+            self.tabs
+                .entry(DEFAULT_TAB_NAME.to_string())
+                .or_default();
+        }
+        removed
+    }
+
+    /// Returns a sorted list of all tab names currently tracked in this session.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn tab_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tabs.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Merges updated [`TabState`] back into `name` (used after forked concurrent tab execution).
+    pub fn merge_tab_state(&mut self, name: &str, state: TabState) {
+        let normalized = normalize_tab_name(name).to_string();
+        self.tabs.insert(normalized, state);
+    }
+
+    /// Returns the currently selected device serial, if any.
+    #[must_use]
+    pub fn active_serial(&self) -> Option<&str> {
+        self.active_serial.as_deref()
+    }
+
+    /// Sets the target device serial hint (used when binding a warm Clearing House tab).
+    pub fn set_preferred_serial(&mut self, serial: String) {
+        self.active_serial = Some(serial);
+    }
+
+    /// Creates a lightweight, broker-managed [`MobileSession`] clone bound to `display_id`
+    /// so concurrent Tokio tasks can operate on distinct virtual displays on the same device
+    /// without contending on a shared `MobileSession` mutex.
+    pub fn fork_for_tab(&self, display_id: Option<u32>) -> Result<Self> {
+        let mut tabs = HashMap::new();
+        tabs.insert(
+            DEFAULT_TAB_NAME.to_string(),
+            TabState {
+                active_display_id: display_id,
+                ..TabState::default()
+            },
+        );
+        Ok(Self {
+            config: self.config.clone(),
+            policy: self.policy.clone(),
+            adb: self.adb.clone(),
+            active_serial: self.active_serial.clone(),
+            active_lease: None,
+            broker_managed: true,
+            last_density_dpi: self.last_density_dpi,
+            tabs,
+            active_tab: DEFAULT_TAB_NAME.to_string(),
+        })
+    }
+
+    /// Forks a broker-managed [`MobileSession`] for `tab_name`, inheriting its cached [`TabState`]
+    /// when its bound display matches `display_id` (preserving cached snapshot refs for parallel batches).
+    pub fn fork_named_tab(&self, tab_name: &str, display_id: Option<u32>) -> Result<Self> {
+        let normalized = normalize_tab_name(tab_name).to_string();
+        let tab_state = match self.tabs.get(&normalized) {
+            Some(existing) if existing.active_display_id == display_id => existing.clone(),
+            _ => TabState {
+                active_display_id: display_id,
+                ..TabState::default()
+            },
+        };
+        let mut tabs = HashMap::new();
+        tabs.insert(DEFAULT_TAB_NAME.to_string(), TabState::default());
+        tabs.insert(normalized.clone(), tab_state);
+        Ok(Self {
+            config: self.config.clone(),
+            policy: self.policy.clone(),
+            adb: self.adb.clone(),
+            active_serial: self.active_serial.clone(),
+            active_lease: None,
+            broker_managed: true,
+            last_density_dpi: self.last_density_dpi,
+            tabs,
+            active_tab: normalized,
         })
     }
 
     #[must_use]
     pub fn last_snapshot(&self) -> Option<&UiSnapshot> {
-        self.last_snapshot.as_ref()
+        self.active_tab_state().last_snapshot.as_ref()
     }
 
     /// Returns the currently bound display ID (`None` = physical Display 0).
     #[must_use]
-    pub const fn active_display_id(&self) -> Option<u32> {
-        self.active_display_id
+    pub fn active_display_id(&self) -> Option<u32> {
+        self.active_tab_state().active_display_id
     }
 
     /// Marks whether cross-process device access is already coordinated by a Clearing House lease.
@@ -131,17 +302,12 @@ impl MobileSession {
 
     /// Binds or clears the active display target (`Some(id)` for a virtual display, `None` for Display 0).
     pub fn set_active_display(&mut self, display_id: Option<u32>) {
-        if self.active_display_id != display_id {
-            self.active_display_id = display_id;
-            self.last_snapshot = None;
-            self.invalidate_vd_frame_cache();
+        let tab = self.active_tab_state_mut();
+        if tab.active_display_id != display_id {
+            tab.active_display_id = display_id;
+            tab.last_snapshot = None;
+            tab.invalidate_vd_frame_cache();
         }
-    }
-
-    fn invalidate_vd_frame_cache(&mut self) {
-        self.last_vd_frame_seq = 0;
-        self.last_vd_webp = None;
-        self.last_vd_webp_key = None;
     }
 
     /// Creates a focus-isolated virtual display on the active device (optionally binding it).
@@ -177,9 +343,11 @@ impl MobileSession {
             .await?;
         dev.resize_virtual_display(display_id, width, height, density_dpi)
             .await?;
-        if self.active_display_id == Some(display_id) {
-            self.last_snapshot = None;
-            self.invalidate_vd_frame_cache();
+        for tab in self.tabs.values_mut() {
+            if tab.active_display_id == Some(display_id) {
+                tab.last_snapshot = None;
+                tab.invalidate_vd_frame_cache();
+            }
         }
         Ok(())
     }
@@ -194,10 +362,12 @@ impl MobileSession {
         self.enforce_mutation_policy("destroy_virtual_display", &dev)
             .await?;
         dev.destroy_virtual_display(display_id).await?;
-        if self.active_display_id == Some(display_id) {
-            self.active_display_id = None;
-            self.last_snapshot = None;
-            self.invalidate_vd_frame_cache();
+        for tab in self.tabs.values_mut() {
+            if tab.active_display_id == Some(display_id) {
+                tab.active_display_id = None;
+                tab.last_snapshot = None;
+                tab.invalidate_vd_frame_cache();
+            }
         }
         Ok(())
     }
@@ -215,7 +385,7 @@ impl MobileSession {
 
     /// Resolves `(width, height, optional_dpi)` for the active display (virtual display or Display 0).
     async fn resolve_display_geometry(&self, dev: &AndroidDevice) -> (u32, u32, Option<u32>) {
-        if let Some(did) = self.active_display_id {
+        if let Some(did) = self.active_display_id() {
             if let Ok(list) = dev.list_virtual_displays().await {
                 if let Some(vd) = list.into_iter().find(|d| d.display_id == did) {
                     return (vd.width, vd.height, Some(vd.density_dpi));
@@ -235,18 +405,21 @@ impl MobileSession {
         max_dim: u32,
     ) -> Result<EncodedImage> {
         let cache_key = (display_id, max_dim, quality);
-        let if_newer = if self.last_vd_webp_key == Some(cache_key) && self.last_vd_webp.is_some() {
-            self.last_vd_frame_seq
-        } else {
-            0
+        let if_newer = {
+            let tab = self.active_tab_state();
+            if tab.last_vd_webp_key == Some(cache_key) && tab.last_vd_webp.is_some() {
+                tab.last_vd_frame_seq
+            } else {
+                0
+            }
         };
 
         let frame = dev
             .screencap_webp_if_newer(Some(display_id), quality, max_dim, if_newer)
             .await?;
         if frame.unchanged {
-            if let Some(cached) = &self.last_vd_webp {
-                return Ok(cached.clone());
+            if let Some(cached) = self.active_tab_state().last_vd_webp.clone() {
+                return Ok(cached);
             }
             // Cache miss despite UNCHANGED: re-fetch unconditionally with seq=0.
             let fresh = dev
@@ -262,9 +435,10 @@ impl MobileSession {
                 h = dh;
             }
             let img = wrap_preencoded_webp(w, h, bytes);
-            self.last_vd_frame_seq = fresh.seq;
-            self.last_vd_webp = Some(img.clone());
-            self.last_vd_webp_key = Some(cache_key);
+            let tab = self.active_tab_state_mut();
+            tab.last_vd_frame_seq = fresh.seq;
+            tab.last_vd_webp = Some(img.clone());
+            tab.last_vd_webp_key = Some(cache_key);
             return Ok(img);
         }
 
@@ -278,9 +452,10 @@ impl MobileSession {
             h = dh;
         }
         let img = wrap_preencoded_webp(w, h, bytes);
-        self.last_vd_frame_seq = frame.seq;
-        self.last_vd_webp = Some(img.clone());
-        self.last_vd_webp_key = Some(cache_key);
+        let tab = self.active_tab_state_mut();
+        tab.last_vd_frame_seq = frame.seq;
+        tab.last_vd_webp = Some(img.clone());
+        tab.last_vd_webp_key = Some(cache_key);
         Ok(img)
     }
 
@@ -367,10 +542,10 @@ impl MobileSession {
             // the legacy exclusive `dev-<serial>.lock` flock.
             self.active_lease = None;
             if self.active_serial.as_deref() != Some(chosen.serial.as_str()) {
-                self.last_snapshot = None;
                 self.last_density_dpi = None;
-                self.last_event_seq = 0;
-                self.invalidate_vd_frame_cache();
+                for tab in self.tabs.values_mut() {
+                    tab.clear_cached_state();
+                }
             }
         } else if self.active_lease.as_ref().map(|l| l.serial()) != Some(chosen.serial.as_str()) {
             // Legacy exclusive `"dev"` flock fallback when running without Clearing House.
@@ -378,10 +553,10 @@ impl MobileSession {
             let lock_dir = self.config.resolved_lock_dir();
             let lease = DeviceLease::try_acquire_scoped(&lock_dir, &chosen.serial, "dev")?;
             self.active_lease = Some(lease);
-            self.last_snapshot = None;
             self.last_density_dpi = None;
-            self.last_event_seq = 0;
-            self.invalidate_vd_frame_cache();
+            for tab in self.tabs.values_mut() {
+                tab.clear_cached_state();
+            }
         }
         self.active_serial = Some(chosen.serial.clone());
         self.sync_active_session_lease(&chosen.serial);
@@ -554,8 +729,9 @@ impl MobileSession {
     ) -> Result<(UiSnapshot, String)> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_read_policy("snapshot", &dev).await?;
+        let active_did = self.active_display_id();
         let (sw, sh, _) = self.resolve_display_geometry(&dev).await;
-        let xml = match self.active_display_id {
+        let xml = match active_did {
             Some(did) => dev.dump_ui_xml_on_display(did).await?,
             None => dev.dump_ui_xml().await?,
         };
@@ -568,13 +744,13 @@ impl MobileSession {
                 include_all,
             },
         )?;
-        if let Some(did) = self.active_display_id {
+        if let Some(did) = active_did {
             snap.display_id = Some(did);
         }
 
         let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
         let formatted = if diff {
-            if let Some(prev) = &self.last_snapshot {
+            if let Some(prev) = self.last_snapshot() {
                 format_snapshot_diff(prev, &snap, limit)
             } else {
                 format_snapshot(&snap, limit)
@@ -582,8 +758,8 @@ impl MobileSession {
         } else {
             format_snapshot(&snap, limit)
         };
-        self.last_snapshot = Some(snap.clone());
-        save_cached_snapshot(dev.serial(), self.active_display_id, &snap);
+        self.active_tab_state_mut().last_snapshot = Some(snap.clone());
+        save_cached_snapshot(dev.serial(), active_did, &snap);
         Ok((snap, formatted))
     }
 
@@ -597,11 +773,12 @@ impl MobileSession {
     ) -> Result<CompactDelta> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_read_policy("snapshot", &dev).await?;
+        let active_did = self.active_display_id();
 
         // 1. Bounded (<=300ms) gfxinfo frame-idle settle probe when foreground package is known.
         let known_pkg = prev
             .and_then(|s| s.package.as_deref())
-            .or_else(|| self.last_snapshot.as_ref().and_then(|s| s.package.as_deref()))
+            .or_else(|| self.last_snapshot().and_then(|s| s.package.as_deref()))
             .map(ToString::to_string);
         if let Some(pkg) = known_pkg.as_deref() {
             let probe_deadline = Instant::now() + Duration::from_millis(300);
@@ -624,7 +801,7 @@ impl MobileSession {
 
         // 2. Capture fresh accessibility snapshot; re-read once after 180ms if mid-transition.
         let (sw, sh, _) = self.resolve_display_geometry(&dev).await;
-        let xml = match self.active_display_id {
+        let xml = match active_did {
             Some(did) => dev.dump_ui_xml_on_display(did).await?,
             None => dev.dump_ui_xml().await?,
         };
@@ -639,7 +816,7 @@ impl MobileSession {
         )?;
         if snap.nodes.len() <= 2 && snap.blocking_dialog.is_none() {
             tokio::time::sleep(Duration::from_millis(180)).await;
-            let retry_res = match self.active_display_id {
+            let retry_res = match active_did {
                 Some(did) => dev.dump_ui_xml_on_display(did).await,
                 None => dev.dump_ui_xml().await,
             };
@@ -657,12 +834,12 @@ impl MobileSession {
                 }
             }
         }
-        if let Some(did) = self.active_display_id {
+        if let Some(did) = active_did {
             snap.display_id = Some(did);
         }
 
-        self.last_snapshot = Some(snap.clone());
-        save_cached_snapshot(dev.serial(), self.active_display_id, &snap);
+        self.active_tab_state_mut().last_snapshot = Some(snap.clone());
+        save_cached_snapshot(dev.serial(), active_did, &snap);
 
         // 3. Build UTF-8 byte-smallest delta (diff vs full) and merge up to 3 unique sanitized toasts.
         let limit = max_chars.unwrap_or(self.config.capture.max_snapshot_chars);
@@ -683,12 +860,13 @@ impl MobileSession {
 
     /// Resolves a semantic ref (`e12` / `12`) from memory or from the cross-process CLI ref cache.
     fn resolve_cached_ref_node(&mut self, serial: &str, ref_id: &str) -> Result<UiNode> {
-        if self.last_snapshot.is_none() {
-            if let Some(cached) = load_cached_snapshot(serial, self.active_display_id) {
-                self.last_snapshot = Some(cached);
+        let active_did = self.active_display_id();
+        if self.active_tab_state().last_snapshot.is_none() {
+            if let Some(cached) = load_cached_snapshot(serial, active_did) {
+                self.active_tab_state_mut().last_snapshot = Some(cached);
             }
         }
-        let snap = self.last_snapshot.as_ref().ok_or_else(|| {
+        let snap = self.active_tab_state().last_snapshot.as_ref().ok_or_else(|| {
             anyhow!("no cached snapshot; run `papz-mobile snap` or `annotate` before targeting ref '{ref_id}'")
         })?;
         let node = snap
@@ -915,7 +1093,7 @@ impl MobileSession {
     ) -> Result<Vec<u8>> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_read_policy("screenshot", &dev).await?;
-        let display_id = self.active_display_id;
+        let display_id = self.active_display_id();
         if !wait_settle {
             return grab_raw_png(&dev, display_id).await;
         }
@@ -962,7 +1140,7 @@ impl MobileSession {
         let encoded = if !wait_settle && !fmt.eq_ignore_ascii_case("png") {
             let dev = self.active_device(serial_override).await?;
             self.enforce_read_policy("screenshot", &dev).await?;
-            if let Some(did) = self.active_display_id {
+            if let Some(did) = self.active_display_id() {
                 if let Ok(img) = self
                     .capture_virtual_display_webp(&dev, did, qual, max_dim)
                     .await
@@ -1028,7 +1206,7 @@ impl MobileSession {
         // Fast path for uncropped WebP when screen dimensions are available on-device.
         let (encoded, hint) =
             if crop_rect.is_none() && !wait_settle && !fmt.eq_ignore_ascii_case("png") {
-                if let Some(did) = self.active_display_id {
+                if let Some(did) = self.active_display_id() {
                     let (mut orig_w, mut orig_h, _) = self.resolve_display_geometry(&dev).await;
                     if let Ok(img) = self
                         .capture_virtual_display_webp(&dev, did, qual, max_dim)
@@ -1134,7 +1312,7 @@ impl MobileSession {
             .resolve_target_coords(serial_override, &serial, ref_id, selector, coords, action_name)
             .await?;
 
-        if let Some(did) = self.active_display_id {
+        if let Some(did) = self.active_display_id() {
             if double_tap {
                 dev.double_tap_on_display(x, y, did).await?;
             } else if let Some(ms) = long_press_ms {
@@ -1281,7 +1459,7 @@ impl MobileSession {
             let (w, h, _) = self.resolve_display_geometry(&dev).await;
             let (w, h) = if w > 0 && h > 0 { (w, h) } else { (1080, 2400) };
             let (x1, y1, x2, y2) = direction.endpoints(w, h);
-            if let Some(did) = self.active_display_id {
+            if let Some(did) = self.active_display_id() {
                 dev.swipe_on_display(x1, y1, x2, y2, duration_ms, did).await?;
             } else {
                 dev.swipe(x1, y1, x2, y2, duration_ms).await?;
@@ -1306,7 +1484,7 @@ impl MobileSession {
         self.enforce_mutation_policy("type", &dev).await?;
         let serial = dev.serial().to_string();
 
-        if let Some(did) = self.active_display_id {
+        if let Some(did) = self.active_display_id() {
             if ref_id.is_some() || selector.is_some() {
                 let (x, y) = self
                     .resolve_target_coords(serial_override, &serial, ref_id, selector, None, "type")
@@ -1378,9 +1556,10 @@ impl MobileSession {
     ) -> Result<(u64, Vec<HelperEvent>)> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_read_policy("recent_events", &dev).await?;
-        let cursor = since_seq.unwrap_or(self.last_event_seq);
-        let (latest_seq, mut events) = dev.recent_events(cursor).await?;
-        self.last_event_seq = latest_seq;
+        let cursor = since_seq.unwrap_or(self.active_tab_state().last_event_seq);
+        let active_did = self.active_display_id();
+        let (latest_seq, mut events) = dev.recent_events_for_display(cursor, active_did).await?;
+        self.active_tab_state_mut().last_event_seq = latest_seq;
         for ev in &mut events {
             ev.text = self.policy.sanitize_untrusted(&ev.text);
             ev.package = self.policy.sanitize_untrusted(&ev.package);
@@ -1407,7 +1586,7 @@ impl MobileSession {
         } else {
             bail!("swipe requires either direction (up|down|left|right) or explicit x1,y1,x2,y2");
         };
-        if let Some(did) = self.active_display_id {
+        if let Some(did) = self.active_display_id() {
             dev.swipe_on_display(x1, y1, x2, y2, duration_ms, did).await?;
         } else {
             dev.swipe(x1, y1, x2, y2, duration_ms).await?;
@@ -1424,7 +1603,7 @@ impl MobileSession {
             .ok_or_else(|| anyhow!("unknown key '{key_name}' (try back, home, recents, enter, del, power, or numeric keycode)"))?;
         let dev = self.active_device(serial_override).await?;
         self.enforce_mutation_policy("key", &dev).await?;
-        if let Some(did) = self.active_display_id {
+        if let Some(did) = self.active_display_id() {
             dev.key_on_display(key, did).await?;
         } else {
             dev.key_event(key).await?;
@@ -1444,7 +1623,7 @@ impl MobileSession {
             .check_scoped_action("launch", LeaseScope::Control, package)
             .map_err(|e| anyhow!("{e}"))?;
         if let Some(pkg) = package {
-            if let Some(did) = self.active_display_id {
+            if let Some(did) = self.active_display_id() {
                 return Ok(dev
                     .launch_on_display(pkg, activity, did)
                     .await?
@@ -1710,8 +1889,7 @@ impl MobileSession {
             }
         }
         if let Some(pkg) = self
-            .last_snapshot
-            .as_ref()
+            .last_snapshot()
             .and_then(|s| s.package.as_deref())
             .filter(|s| !s.trim().is_empty())
         {
@@ -2330,7 +2508,7 @@ impl MobileSession {
         let resolved_out = resolve_confined_output_path(out_path)?;
 
         let cfg = VideoStreamConfig {
-            display_id: self.active_display_id,
+            display_id: self.active_display_id(),
             max_width: mw,
             max_fps,
             bit_rate_bps: 4_000_000,
@@ -2387,8 +2565,7 @@ impl MobileSession {
                 .ok()
                 .map(|(_, txt)| txt);
             let fg_pkg = self
-                .last_snapshot
-                .as_ref()
+                .last_snapshot()
                 .and_then(|s| s.package.clone());
             let crashes = self
                 .collect_crashes_detailed(None, fg_pkg.as_deref(), Some(5))
@@ -2452,7 +2629,7 @@ impl MobileSession {
 
         // 1. Save current animation scales, active display, and foreground app before sweeping.
         let saved_scales = dev.get_animation_scales().await.ok();
-        let prev_display_id = self.active_display_id;
+        let prev_display_id = self.active_display_id();
         let fg_before = dev
             .foreground_app()
             .await
@@ -2552,8 +2729,7 @@ impl MobileSession {
             ..QaTelemetryMetrics::default()
         });
         let fg_pkg = self
-            .last_snapshot
-            .as_ref()
+            .last_snapshot()
             .and_then(|s| s.package.clone())
             .or(fg_before);
         let target_html_path = html_out
@@ -3438,7 +3614,7 @@ impl MobileSession {
             .await?;
 
         let dur = duration_ms.clamp(200, 30_000);
-        let start_cursor = self.last_event_seq;
+        let start_cursor = self.active_tab_state().last_event_seq;
         let mut announcements: Vec<HelperEvent> = Vec::new();
         let mut seen_seqs: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
@@ -5471,5 +5647,109 @@ mod tests {
 
         mock_srv.abort();
         let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[test]
+    fn tab_state_isolation_select_remove_and_fork_for_tab() {
+        let mut cfg = MobileConfig::default();
+        cfg.adb.port = 5037;
+        let mut sess =
+            MobileSession::new(cfg, Some("dev-123".to_string())).expect("new MobileSession");
+
+        // 1. Default tab is "main" on Display 0 (None).
+        assert_eq!(sess.active_tab(), DEFAULT_TAB_NAME);
+        assert_eq!(sess.active_display_id(), None);
+        assert_eq!(sess.tab_names(), vec!["main".to_string()]);
+        assert_eq!(sess.active_serial(), Some("dev-123"));
+
+        // 2. Populate distinct per-tab state across "main", "alpha", and "beta".
+        let make_snap = |pkg: &str, did: Option<u32>| UiSnapshot {
+            platform: Platform::Android,
+            package: Some(pkg.to_string()),
+            screen_width: 720,
+            screen_height: 1600,
+            total_raw_nodes: 0,
+            nodes: Vec::new(),
+            display_id: did,
+            scale_factor: None,
+            coord_unit: None,
+            blocking_dialog: None,
+            keyboard_visible: false,
+        };
+        sess.active_tab_state_mut().last_snapshot = Some(make_snap("com.example.main", None));
+        sess.active_tab_state_mut().last_event_seq = 10;
+
+        sess.select_tab("alpha");
+        sess.set_active_display(Some(7));
+        sess.active_tab_state_mut().last_snapshot = Some(make_snap("com.example.alpha", Some(7)));
+        sess.active_tab_state_mut().last_vd_frame_seq = 42;
+        sess.active_tab_state_mut().last_event_seq = 100;
+
+        sess.select_tab("beta");
+        sess.set_active_display(Some(8));
+        sess.active_tab_state_mut().last_snapshot = Some(make_snap("com.example.beta", Some(8)));
+        sess.active_tab_state_mut().last_vd_frame_seq = 99;
+        sess.active_tab_state_mut().last_event_seq = 200;
+
+        assert_eq!(
+            sess.tab_names(),
+            vec!["alpha".to_string(), "beta".to_string(), "main".to_string()]
+        );
+
+        // 3. Switching back to "alpha" preserves its display, snapshot, vd seq, and event cursor.
+        sess.select_tab("alpha");
+        assert_eq!(sess.active_tab(), "alpha");
+        assert_eq!(sess.active_display_id(), Some(7));
+        assert_eq!(
+            sess.last_snapshot().and_then(|s| s.package.as_deref()),
+            Some("com.example.alpha")
+        );
+        assert_eq!(sess.active_tab_state().last_vd_frame_seq, 42);
+        assert_eq!(sess.active_tab_state().last_event_seq, 100);
+
+        // Switching back to "main" still sees Display 0 and its snapshot.
+        sess.select_tab("main");
+        assert_eq!(sess.active_display_id(), None);
+        assert_eq!(
+            sess.last_snapshot().and_then(|s| s.package.as_deref()),
+            Some("com.example.main")
+        );
+        assert_eq!(sess.active_tab_state().last_event_seq, 10);
+
+        // 4. `fork_for_tab` creates a broker-managed isolated session sharing serial/config/adb.
+        let forked = sess.fork_for_tab(Some(9)).expect("fork_for_tab");
+        assert!(forked.is_broker_managed());
+        assert_eq!(forked.active_display_id(), Some(9));
+        assert_eq!(forked.active_serial(), Some("dev-123"));
+        assert!(forked.last_snapshot().is_none());
+        assert!(forked.active_lease.is_none());
+
+        // `fork_named_tab` inherits cached snapshot when display_id matches.
+        let mut forked_alpha = sess
+            .fork_named_tab("alpha", Some(7))
+            .expect("fork_named_tab alpha");
+        assert!(forked_alpha.is_broker_managed());
+        assert_eq!(forked_alpha.active_tab(), "alpha");
+        assert_eq!(forked_alpha.active_display_id(), Some(7));
+        assert_eq!(
+            forked_alpha
+                .last_snapshot()
+                .and_then(|s| s.package.as_deref()),
+            Some("com.example.alpha")
+        );
+        forked_alpha.active_tab_state_mut().last_event_seq = 105;
+        sess.merge_tab_state("alpha", forked_alpha.active_tab_state().clone());
+        assert_eq!(sess.tab_state("alpha").unwrap().last_event_seq, 105);
+
+        // 5. Removing active non-main tab falls back to "main"; removing "main" is a no-op.
+        sess.select_tab("beta");
+        let removed = sess.remove_tab("beta").expect("remove beta");
+        assert_eq!(removed.active_display_id, Some(8));
+        assert_eq!(sess.active_tab(), DEFAULT_TAB_NAME);
+        assert!(sess.remove_tab("main").is_none());
+        assert_eq!(
+            sess.tab_names(),
+            vec!["alpha".to_string(), "main".to_string()]
+        );
     }
 }

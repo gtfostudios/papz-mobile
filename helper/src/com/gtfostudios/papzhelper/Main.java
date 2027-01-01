@@ -26,6 +26,7 @@ import android.view.MotionEvent;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityRecord;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.view.inputmethod.InputMethodManager;
 
@@ -41,6 +42,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -53,7 +55,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code localabstract:papz_mobile_helper}.
  *
  * <p>Zero APK install required, zero network ports opened (abstract UNIX socket accessible only
- * over ADB). Serves concurrent clients via a bounded 4-thread pool.
+ * over ADB). Serves concurrent clients via a bounded 8-thread pool.
  *
  * <p>Protocol (line request -> 1-byte status + 4-byte BE length + payload):
  * <pre>
@@ -67,11 +69,13 @@ public final class Main {
     private static final String VERSION = "0.5.0";
     private static final String PROTOCOL_BANNER = "PONG papz-helper v" + VERSION;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
-    private static final int WORKER_THREADS = 4;
+    private static final int WORKER_THREADS = 8;
     private static final int EVENT_RING_CAPACITY = 64;
     private static final int MAX_XML_DEPTH = 64;
 
-    private static final Object INPUT_LOCK = new Object();
+    // Lock order: inputLockFor(displayId) -> CLIPBOARD_LOCK.
+    // Never acquire a display input lock while holding CLIPBOARD_LOCK.
+    private static final ConcurrentHashMap<Integer, Object> DISPLAY_INPUT_LOCKS = new ConcurrentHashMap<>();
     private static final Object CLIPBOARD_LOCK = new Object();
     private static final Object EVENT_RING_LOCK = new Object();
 
@@ -90,21 +94,30 @@ public final class Main {
     private static Object inputManagerObj;
     private static Method injectInputEventMethod;
     private static Method setDisplayIdMethod;
+    private static Method eventGetDisplayIdMethod;
+    private static Method windowGetDisplayIdMethod;
     private static UiAutomation uiAutomation;
     private static String uiAutomationErr = "";
     private static boolean eventListenerRegistered = false;
     private static String dexHash = "";
 
+    private static Object inputLockFor(int displayId) {
+        int normalized = displayId < 0 ? Display.DEFAULT_DISPLAY : displayId;
+        return DISPLAY_INPUT_LOCKS.computeIfAbsent(normalized, ignored -> new Object());
+    }
+
     private static final class EventItem {
         final long seq;
         final long timestampMs;
+        final int displayId;
         final String eventType;
         final String pkg;
         final String text;
 
-        EventItem(long seq, long timestampMs, String eventType, String pkg, String text) {
+        EventItem(long seq, long timestampMs, int displayId, String eventType, String pkg, String text) {
             this.seq = seq;
             this.timestampMs = timestampMs;
+            this.displayId = displayId;
             this.eventType = eventType;
             this.pkg = pkg;
             this.text = text;
@@ -320,6 +333,9 @@ public final class Main {
                 }
             } catch (Throwable ignored) {}
 
+            // Resolve display-ID reflection accessors once before registering the event listener.
+            initEventDisplayMethods();
+
             // Hook ephemeral Toast/status and window transition listener for zero-polling watchers.
             try {
                 uiAutomation.setOnAccessibilityEventListener(Main::onAccessibilityEvent);
@@ -333,6 +349,59 @@ public final class Main {
         }
     }
 
+    private static void initEventDisplayMethods() {
+        try {
+            eventGetDisplayIdMethod = AccessibilityEvent.class.getMethod("getDisplayId");
+        } catch (Throwable ignored) {
+            try {
+                eventGetDisplayIdMethod = AccessibilityRecord.class.getDeclaredMethod("getDisplayId");
+                eventGetDisplayIdMethod.setAccessible(true);
+            } catch (Throwable ignored2) {
+                eventGetDisplayIdMethod = null;
+            }
+        }
+        try {
+            windowGetDisplayIdMethod = AccessibilityWindowInfo.class.getMethod("getDisplayId");
+        } catch (Throwable ignored) {
+            windowGetDisplayIdMethod = null;
+        }
+    }
+
+    private static int extractEventDisplayId(AccessibilityEvent event) {
+        if (event == null) return Display.INVALID_DISPLAY;
+        if (eventGetDisplayIdMethod != null) {
+            try {
+                Object val = eventGetDisplayIdMethod.invoke(event);
+                if (val instanceof Integer) {
+                    int id = (Integer) val;
+                    if (id >= 0) return id;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (windowGetDisplayIdMethod != null) {
+            AccessibilityNodeInfo source = null;
+            AccessibilityWindowInfo win = null;
+            try {
+                source = event.getSource();
+                if (source != null) {
+                    win = source.getWindow();
+                    if (win != null) {
+                        Object val = windowGetDisplayIdMethod.invoke(win);
+                        if (val instanceof Integer) {
+                            int id = (Integer) val;
+                            if (id >= 0) return id;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                safeRecycleWindow(win);
+                safeRecycle(source);
+            }
+        }
+        return Display.INVALID_DISPLAY;
+    }
+
     @SuppressWarnings("deprecation")
     private static void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
@@ -344,6 +413,7 @@ public final class Main {
         }
         String pkg = event.getPackageName() != null ? event.getPackageName().toString() : "";
         String text = extractEventText(event, type);
+        int displayId = extractEventDisplayId(event);
         String eventType;
         if (type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
             eventType = (event.getParcelableData() instanceof Notification) ? "notification" : "toast";
@@ -358,7 +428,7 @@ public final class Main {
             if (EVENT_RING.size() >= EVENT_RING_CAPACITY) {
                 EVENT_RING.removeFirst();
             }
-            EVENT_RING.addLast(new EventItem(seq, now, eventType, pkg, text));
+            EVENT_RING.addLast(new EventItem(seq, now, displayId, eventType, pkg, text));
         }
     }
 
@@ -526,6 +596,9 @@ public final class Main {
                 case "DISPLAY_DESTROY": {
                     int id = Integer.parseInt(parts[1]);
                     VirtualDisplayManager.destroy(id);
+                    if (id > Display.DEFAULT_DISPLAY) {
+                        DISPLAY_INPUT_LOCKS.remove(id);
+                    }
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -612,7 +685,7 @@ public final class Main {
                     int keyCode = Integer.parseInt(parts[1]);
                     int dispId = parts.length >= 3 ? Integer.parseInt(parts[2]) : -1;
                     int metaState = parts.length >= 4 ? Integer.parseInt(parts[3]) : 0;
-                    synchronized (INPUT_LOCK) {
+                    synchronized (inputLockFor(dispId)) {
                         injectKey(keyCode, metaState, dispId);
                     }
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
@@ -655,7 +728,8 @@ public final class Main {
                 }
                 case "EVENTS_GET": {
                     long sinceSeq = parts.length >= 2 ? Long.parseLong(parts[1]) : 0L;
-                    String reply = formatEventsSince(sinceSeq);
+                    int displayFilter = parts.length >= 3 ? Integer.parseInt(parts[2]) : -1;
+                    String reply = formatEventsSince(sinceSeq, displayFilter);
                     writeResponse(out, true, reply.getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -732,7 +806,7 @@ public final class Main {
     }
 
     private static void injectTap(float x, float y, long durationMs, int displayId) throws Exception {
-        synchronized (INPUT_LOCK) {
+        synchronized (inputLockFor(displayId)) {
             injectTapUnlocked(x, y, durationMs, displayId);
         }
     }
@@ -755,7 +829,7 @@ public final class Main {
     }
 
     private static void injectDoubleTap(float x, float y, int displayId) throws Exception {
-        synchronized (INPUT_LOCK) {
+        synchronized (inputLockFor(displayId)) {
             injectTapUnlocked(x, y, 20L, displayId);
             Thread.sleep(60L);
             injectTapUnlocked(x, y, 20L, displayId);
@@ -765,7 +839,7 @@ public final class Main {
     private static void injectSwipe(float x1, float y1, float x2, float y2, long durationMs, int displayId) throws Exception {
         long dur = Math.max(50L, Math.min(durationMs, 5_000L));
         int steps = (int) Math.max(4, Math.min(30, dur / 16));
-        synchronized (INPUT_LOCK) {
+        synchronized (inputLockFor(displayId)) {
             long down = SystemClock.uptimeMillis();
             MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
             evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
@@ -794,7 +868,7 @@ public final class Main {
     private static void injectDrag(float x1, float y1, float x2, float y2, long durationMs, int displayId) throws Exception {
         long dur = Math.max(100L, Math.min(durationMs, 10_000L));
         int steps = (int) Math.max(6, Math.min(60, dur / 16));
-        synchronized (INPUT_LOCK) {
+        synchronized (inputLockFor(displayId)) {
             long down = SystemClock.uptimeMillis();
             MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
             evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
@@ -850,7 +924,7 @@ public final class Main {
         coords[1].pressure = 1.0f;
         coords[1].size = 1.0f;
 
-        synchronized (INPUT_LOCK) {
+        synchronized (inputLockFor(displayId)) {
             long downTime = SystemClock.uptimeMillis();
 
             // 1. Primary finger down
@@ -920,7 +994,7 @@ public final class Main {
      */
     @SuppressWarnings("deprecation")
     private static void injectUnicodeText(String text, boolean clear, int displayId) throws Exception {
-        synchronized (INPUT_LOCK) {
+        synchronized (inputLockFor(displayId)) {
             boolean ascii = isPurePrintableAscii(text);
             AccessibilityNodeInfo focused = findFocusedInputNode(displayId);
             try {
@@ -1083,7 +1157,7 @@ public final class Main {
             } catch (Throwable ignored) {}
         }
         // Reliable fallback: send KEYCODE_BACK only because we verified an IME window is visible.
-        synchronized (INPUT_LOCK) {
+        synchronized (inputLockFor(Display.DEFAULT_DISPLAY)) {
             if (isImeWindowVisible()) {
                 injectKey(KeyEvent.KEYCODE_BACK, 0, -1);
             }
@@ -1127,7 +1201,7 @@ public final class Main {
         return false;
     }
 
-    private static String formatEventsSince(long sinceSeq) {
+    private static String formatEventsSince(long sinceSeq, int displayFilter) {
         long latest;
         StringBuilder json = new StringBuilder(512);
         json.append('[');
@@ -1136,11 +1210,15 @@ public final class Main {
             boolean first = true;
             for (EventItem item : EVENT_RING) {
                 if (item.seq <= sinceSeq) continue;
+                if (displayFilter >= 0 && item.displayId != displayFilter) continue;
                 if (!first) json.append(',');
                 first = false;
                 json.append("{\"seq\":").append(item.seq)
-                    .append(",\"timestamp_ms\":").append(item.timestampMs)
-                    .append(",\"event_type\":\"").append(escapeJson(item.eventType)).append('"')
+                    .append(",\"timestamp_ms\":").append(item.timestampMs);
+                if (item.displayId >= 0) {
+                    json.append(",\"display_id\":").append(item.displayId);
+                }
+                json.append(",\"event_type\":\"").append(escapeJson(item.eventType)).append('"')
                     .append(",\"package\":\"").append(escapeJson(item.pkg)).append('"')
                     .append(",\"text\":\"").append(escapeJson(item.text)).append("\"}");
             }

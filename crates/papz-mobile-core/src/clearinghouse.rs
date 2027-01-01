@@ -185,6 +185,19 @@ pub enum ClearingHouseError {
     LeaseExpired { lease_id: String },
     #[error("ticket '{ticket_id}' not found")]
     TicketNotFound { ticket_id: String },
+    #[error("tab '{tab_name}' already exists on device '{device_serial}'")]
+    TabNameConflict {
+        device_serial: String,
+        tab_name: String,
+    },
+    #[error("tab '{tab_name}' not found")]
+    TabNotFound { tab_name: String },
+    #[error("tab '{tab_name}' matches multiple devices ({devices}); specify device_serial")]
+    TabNameAmbiguous { tab_name: String, devices: String },
+    #[error(
+        "invalid tab name '{tab_name}': must be 1..=48 ASCII characters matching [a-zA-Z0-9._-]"
+    )]
+    InvalidTabName { tab_name: String },
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 }
@@ -199,9 +212,29 @@ impl ClearingHouseError {
             Self::LeaseNotFound { .. } => "lease_not_found",
             Self::LeaseExpired { .. } => "lease_expired",
             Self::TicketNotFound { .. } => "ticket_not_found",
+            Self::TabNameConflict { .. } => "tab_name_conflict",
+            Self::TabNotFound { .. } => "tab_not_found",
+            Self::TabNameAmbiguous { .. } => "tab_name_ambiguous",
+            Self::InvalidTabName { .. } => "invalid_tab_name",
             Self::InvalidRequest(_) => "invalid_request",
         }
     }
+}
+
+/// Validates and normalizes an optional named-tab identifier (`[a-zA-Z0-9._-]{1,48}`).
+pub fn validate_tab_name(raw: &str) -> Result<String, ClearingHouseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 48
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ClearingHouseError::InvalidTabName {
+            tab_name: raw.to_string(),
+        });
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Tuning parameters for [`ClearingHouseScheduler`].
@@ -257,6 +290,10 @@ pub struct ClaimRequest {
     pub ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_name: Option<String>,
+    #[serde(default)]
+    pub keep_alive: bool,
 }
 
 /// An active granted lease held on a device.
@@ -272,6 +309,10 @@ pub struct ActiveLease {
     pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_name: Option<String>,
+    #[serde(default)]
+    pub keep_alive: bool,
     pub acquired_at_ms: u64,
     pub expires_at_ms: u64,
     pub last_heartbeat_ms: u64,
@@ -304,6 +345,10 @@ pub struct QueuedTicket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_name: Option<String>,
+    #[serde(default)]
+    pub keep_alive: bool,
     pub ttl_secs: u64,
     pub enqueued_at_ms: u64,
 }
@@ -352,6 +397,10 @@ pub struct ReleasedLease {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_name: Option<String>,
+    #[serde(default)]
+    pub keep_alive: bool,
     pub held_ms: u64,
 }
 
@@ -380,6 +429,10 @@ pub struct ReapedLease {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_name: Option<String>,
+    #[serde(default)]
+    pub keep_alive: bool,
     pub reason: ReapReason,
 }
 
@@ -459,6 +512,15 @@ pub enum BrokerRequest {
     ForceRelease {
         lease_id: String,
     },
+    LookupTab {
+        tab_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_serial: Option<String>,
+    },
+    ListTabs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_serial: Option<String>,
+    },
     Shutdown,
 }
 
@@ -488,6 +550,11 @@ pub enum BrokerResponse {
         cancelled: bool,
     },
     DisplayAttached(ActiveLease),
+    TabFound(ActiveLease),
+    // Internally tagged serde enums require struct/map variants rather than bare Vec newtypes.
+    Tabs {
+        tabs: Vec<ActiveLease>,
+    },
     ShuttingDown,
     Error {
         code: String,
@@ -563,20 +630,63 @@ impl ClearingHouseScheduler {
         }
     }
 
+    /// Validates a tab name according to `[a-zA-Z0-9._-]{1,48}`.
+    pub fn validate_tab_name(raw: &str) -> Result<String, ClearingHouseError> {
+        validate_tab_name(raw)
+    }
+
     /// Requests a lease on `req.device_serial`, either granting immediately or enqueueing a ticket.
-    pub fn request_lease(&mut self, req: ClaimRequest, now_ms: u64) -> ClaimOutcome {
+    ///
+    /// Rejects empty `device_serial`, invalid `tab_name`, or duplicate per-device `tab_name`
+    /// across active leases and queued tickets.
+    pub fn request_lease(
+        &mut self,
+        req: ClaimRequest,
+        now_ms: u64,
+    ) -> Result<ClaimOutcome, ClearingHouseError> {
         let device_serial = req.device_serial.trim().to_string();
+        if device_serial.is_empty() {
+            return Err(ClearingHouseError::InvalidDeviceSerial);
+        }
+
+        let tab_name = match req.tab_name.as_deref() {
+            Some(raw) => Some(validate_tab_name(raw)?),
+            None => None,
+        };
+
+        // 1. Enforce per-device unique tab_name across both active leases and queued tickets
+        //    before mutating device state.
+        if let Some(ref name) = tab_name {
+            if let Some(existing) = self.devices.get(&device_serial) {
+                let active_dup = existing
+                    .active
+                    .iter()
+                    .any(|l| l.tab_name.as_deref() == Some(name.as_str()));
+                let queued_dup = existing
+                    .queue
+                    .iter()
+                    .any(|t| t.tab_name.as_deref() == Some(name.as_str()));
+                if active_dup || queued_dup {
+                    return Err(ClearingHouseError::TabNameConflict {
+                        device_serial,
+                        tab_name: name.clone(),
+                    });
+                }
+            }
+        }
+
         let mode = normalize_mode(req.mode);
         let agent_id = normalize_non_empty(&req.agent_id, "anonymous");
         let label = req.label.trim().to_string();
         let host = normalize_non_empty(&req.host, &self.local_host);
         let ttl_secs = self.clamp_ttl(req.ttl_secs);
+        let keep_alive = req.keep_alive;
         let max_vd = self.config.max_virtual_displays;
         let threshold_ms = self.config.starvation_threshold_ms;
 
         let state = self.devices.entry(device_serial.clone()).or_default();
 
-        // 1. Check whether active leases AND any aged starving queued tickets permit immediate grant.
+        // 2. Check whether active leases AND any aged starving queued tickets permit immediate grant.
         let active_ok = can_grant_against_active(&state.active, &mode, max_vd);
         let blocked_by_starving = has_starving_barrier(
             &state.queue,
@@ -597,16 +707,18 @@ impl ClearingHouseScheduler {
                 pid: req.pid,
                 host,
                 display_id: req.display_id,
+                tab_name,
+                keep_alive,
                 acquired_at_ms: now_ms,
                 expires_at_ms: now_ms.saturating_add(ttl_secs.saturating_mul(1_000)),
                 last_heartbeat_ms: now_ms,
                 ttl_secs,
             };
             state.active.push(lease.clone());
-            return ClaimOutcome::Granted(lease);
+            return Ok(ClaimOutcome::Granted(lease));
         }
 
-        // 2. Enqueue in `(priority DESC, FIFO)` order and return blocking leases + 1-based position.
+        // 3. Enqueue in `(priority DESC, FIFO)` order and return blocking leases + 1-based position.
         let ticket_id = generate_ticket_id();
         let ticket = QueuedTicket {
             ticket_id: ticket_id.clone(),
@@ -617,17 +729,87 @@ impl ClearingHouseScheduler {
             label,
             pid: req.pid,
             host,
+            tab_name,
+            keep_alive,
             ttl_secs,
             enqueued_at_ms: now_ms,
         };
         let idx = insert_ticket_ordered(&mut state.queue, ticket);
         let blocking_leases = blocking_leases_for(&state.active, &mode, max_vd, blocked_by_starving);
 
-        ClaimOutcome::Queued {
+        Ok(ClaimOutcome::Queued {
             ticket_id,
             position: idx + 1,
             blocking_leases,
+        })
+    }
+
+    /// Looks up an active unexpired named tab across one device or all devices.
+    pub fn lookup_tab(
+        &self,
+        tab_name: &str,
+        device_serial: Option<&str>,
+        now_ms: u64,
+    ) -> Result<ActiveLease, ClearingHouseError> {
+        let target = tab_name.trim();
+        if target.is_empty() {
+            return Err(ClearingHouseError::TabNotFound {
+                tab_name: tab_name.to_string(),
+            });
         }
+        let filter = device_serial.map(str::trim).filter(|s| !s.is_empty());
+        let mut matches: Vec<ActiveLease> = Vec::new();
+
+        for (serial, state) in &self.devices {
+            if let Some(expected_serial) = filter {
+                if serial != expected_serial {
+                    continue;
+                }
+            }
+            for lease in &state.active {
+                if !lease.is_expired(now_ms) && lease.tab_name.as_deref() == Some(target) {
+                    matches.push(lease.clone());
+                }
+            }
+        }
+
+        match matches.len() {
+            0 => Err(ClearingHouseError::TabNotFound {
+                tab_name: target.to_string(),
+            }),
+            1 => Ok(matches.remove(0)),
+            _ => {
+                let devices = matches
+                    .iter()
+                    .map(|l| l.device_serial.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(ClearingHouseError::TabNameAmbiguous {
+                    tab_name: target.to_string(),
+                    devices,
+                })
+            }
+        }
+    }
+
+    /// Lists all active unexpired named tabs, optionally filtered to a single `device_serial`.
+    #[must_use]
+    pub fn list_tabs(&self, device_serial: Option<&str>, now_ms: u64) -> Vec<ActiveLease> {
+        let filter = device_serial.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        for (serial, state) in &self.devices {
+            if let Some(expected_serial) = filter {
+                if serial != expected_serial {
+                    continue;
+                }
+            }
+            for lease in &state.active {
+                if !lease.is_expired(now_ms) && lease.tab_name.is_some() {
+                    out.push(lease.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Associates a created virtual display ID with an active lease for Watch UI visibility
@@ -712,6 +894,8 @@ impl ClearingHouseScheduler {
             agent_id: lease.agent_id,
             label: lease.label,
             display_id: lease.display_id,
+            tab_name: lease.tab_name,
+            keep_alive: lease.keep_alive,
             held_ms: now_ms.saturating_sub(lease.acquired_at_ms),
         };
 
@@ -811,8 +995,9 @@ impl ClearingHouseScheduler {
 
     /// Sweeps expired leases and dead local-host PIDs, then promotes newly unblocked tickets.
     ///
-    /// `is_local_pid_alive` is ONLY consulted when `lease.host == local_host`; remote LAN
-    /// clients rely solely on lease TTL and heartbeats.
+    /// `is_local_pid_alive` is ONLY consulted when `lease.host == local_host` and
+    /// `!lease.keep_alive`; warm `keep_alive` tabs and remote LAN clients rely solely on
+    /// lease TTL, heartbeats, and explicit release/close.
     pub fn reap_expired<F>(&mut self, now_ms: u64, mut is_local_pid_alive: F) -> ReapReport
     where
         F: FnMut(u32) -> bool,
@@ -821,14 +1006,14 @@ impl ClearingHouseScheduler {
         let serials: Vec<String> = self.devices.keys().cloned().collect();
 
         for serial in serials {
-            // 1. Reap expired or dead-local-PID active leases.
+            // 1. Reap expired or dead-local-PID active leases (skipping dead-PID check for keep_alive).
             let mut reaped_ids: Vec<String> = Vec::new();
             if let Some(state) = self.devices.get_mut(&serial) {
                 let mut kept_active = Vec::with_capacity(state.active.len());
                 for lease in state.active.drain(..) {
                     let reason = if lease.is_expired(now_ms) {
                         Some(ReapReason::Expired)
-                    } else if lease.host == self.local_host {
+                    } else if !lease.keep_alive && lease.host == self.local_host {
                         lease
                             .pid
                             .filter(|&pid| !is_local_pid_alive(pid))
@@ -845,6 +1030,8 @@ impl ClearingHouseScheduler {
                             mode: lease.mode,
                             agent_id: lease.agent_id,
                             display_id: lease.display_id,
+                            tab_name: lease.tab_name,
+                            keep_alive: lease.keep_alive,
                             reason,
                         });
                     } else {
@@ -1026,6 +1213,8 @@ impl ClearingHouseScheduler {
                     pid: ticket.pid,
                     host: ticket.host.clone(),
                     display_id: None,
+                    tab_name: ticket.tab_name.clone(),
+                    keep_alive: ticket.keep_alive,
                     acquired_at_ms: now_ms,
                     expires_at_ms: now_ms.saturating_add(ttl_secs.saturating_mul(1_000)),
                     last_heartbeat_ms: now_ms,
@@ -1328,7 +1517,7 @@ pub fn format_lease_ai(lease: &ActiveLease) -> String {
     let label = sanitize_ai_token(&lease.label);
     let agent = sanitize_ai_token(&lease.agent_id);
     let host = sanitize_ai_token(&lease.host);
-    format!(
+    let mut out = format!(
         "lease={} dev={} mode={} agent={} label={} host={} pid={} disp={} ttl={}s exp={}",
         lease.lease_id,
         sanitize_ai_token(&lease.device_serial),
@@ -1340,7 +1529,14 @@ pub fn format_lease_ai(lease: &ActiveLease) -> String {
         disp,
         lease.ttl_secs,
         lease.expires_at_ms
-    )
+    );
+    if let Some(tab) = lease.tab_name.as_deref() {
+        let _ = write!(out, " tab={}", sanitize_ai_token(tab));
+    }
+    if lease.keep_alive {
+        out.push_str(" keep_alive=1");
+    }
+    out
 }
 
 /// Formats a [`BrokerStatusSnapshot`] into a compact, token-lean `--ai` summary.
@@ -1378,7 +1574,7 @@ pub fn format_broker_status_ai(snap: &BrokerStatusSnapshot) -> String {
             let _ = writeln!(out, "  active {}", format_lease_ai(lease));
         }
         for (idx, ticket) in dev.queued_tickets.iter().enumerate() {
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 "  queued pos={} ticket={} mode={} prio={} agent={} host={} wait_ms={}",
                 idx + 1,
@@ -1389,6 +1585,13 @@ pub fn format_broker_status_ai(snap: &BrokerStatusSnapshot) -> String {
                 sanitize_ai_token(&ticket.host),
                 ticket.waited_ms(snap.timestamp_ms)
             );
+            if let Some(tab) = ticket.tab_name.as_deref() {
+                let _ = write!(out, " tab={}", sanitize_ai_token(tab));
+            }
+            if ticket.keep_alive {
+                out.push_str(" keep_alive=1");
+            }
+            out.push('\n');
         }
     }
 
@@ -1421,6 +1624,8 @@ mod tests {
             host: DEFAULT_LOCAL_HOST.to_string(),
             ttl_secs: None,
             display_id: None,
+            tab_name: None,
+            keep_alive: false,
         }
     }
 
@@ -1515,31 +1720,37 @@ mod tests {
             ..SchedulerConfig::default()
         });
 
-        let g1 = match sched.request_lease(
-            claim(
-                "dev-1",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.a".into(),
-                },
-                "agent-1",
-            ),
-            1_000,
-        ) {
+        let g1 = match sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.a".into(),
+                    },
+                    "agent-1",
+                ),
+                1_000,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted, got {other:?}"),
         };
 
         // Same package must queue even while VD capacity remains.
-        let same_pkg_tkt = match sched.request_lease(
-            claim(
-                "dev-1",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.a".into(),
-                },
-                "agent-2",
-            ),
-            1_100,
-        ) {
+        let same_pkg_tkt = match sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.a".into(),
+                    },
+                    "agent-2",
+                ),
+                1_100,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Queued {
                 ticket_id,
                 position,
@@ -1554,31 +1765,37 @@ mod tests {
         };
 
         // Distinct package granted concurrently (slot 2 of 2).
-        let g2 = match sched.request_lease(
-            claim(
-                "dev-1",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.b".into(),
-                },
-                "agent-3",
-            ),
-            1_200,
-        ) {
+        let g2 = match sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.b".into(),
+                    },
+                    "agent-3",
+                ),
+                1_200,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted for distinct package, got {other:?}"),
         };
 
         // Third distinct package queues because max_virtual_displays == 2.
-        let cap_tkt = match sched.request_lease(
-            claim(
-                "dev-1",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.c".into(),
-                },
-                "agent-4",
-            ),
-            1_300,
-        ) {
+        let cap_tkt = match sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.c".into(),
+                    },
+                    "agent-4",
+                ),
+                1_300,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Queued {
                 ticket_id,
                 position,
@@ -1593,7 +1810,9 @@ mod tests {
 
         // ReadOnlyShared still runs concurrently alongside VirtualDisplay leases.
         assert!(matches!(
-            sched.request_lease(claim("dev-1", SlotMode::ReadOnlyShared, "reader"), 1_400),
+            sched
+                .request_lease(claim("dev-1", SlotMode::ReadOnlyShared, "reader"), 1_400)
+                .unwrap(),
             ClaimOutcome::Granted(_)
         ));
 
@@ -1621,10 +1840,13 @@ mod tests {
     fn exclusive_serializes_everything_and_priority_fifo_orders_queue() {
         let mut sched = ClearingHouseScheduler::default();
 
-        let excl = match sched.request_lease(
-            claim("dev-1", SlotMode::ExclusiveDevice, "agent-excl"),
-            1_000,
-        ) {
+        let excl = match sched
+            .request_lease(
+                claim("dev-1", SlotMode::ExclusiveDevice, "agent-excl"),
+                1_000,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted, got {other:?}"),
         };
@@ -1632,7 +1854,7 @@ mod tests {
         // ReadOnlyShared queues behind ExclusiveDevice.
         let mut ro_req = claim("dev-1", SlotMode::ReadOnlyShared, "ro-low");
         ro_req.priority = QueuePriority::Low;
-        let ro_tkt = match sched.request_lease(ro_req, 1_100) {
+        let ro_tkt = match sched.request_lease(ro_req, 1_100).unwrap() {
             ClaimOutcome::Queued {
                 ticket_id,
                 position,
@@ -1647,7 +1869,7 @@ mod tests {
         // Normal exclusive queues ahead of Low.
         let mut norm_req = claim("dev-1", SlotMode::ExclusiveDevice, "norm-1");
         norm_req.priority = QueuePriority::Normal;
-        let norm_tkt = match sched.request_lease(norm_req, 1_200) {
+        let norm_tkt = match sched.request_lease(norm_req, 1_200).unwrap() {
             ClaimOutcome::Queued {
                 ticket_id,
                 position,
@@ -1662,7 +1884,7 @@ mod tests {
         // Two High exclusive requests stay FIFO relative to each other, ahead of Normal & Low.
         let mut hi1_req = claim("dev-1", SlotMode::ExclusiveDevice, "high-1");
         hi1_req.priority = QueuePriority::High;
-        let hi1_tkt = match sched.request_lease(hi1_req, 1_300) {
+        let hi1_tkt = match sched.request_lease(hi1_req, 1_300).unwrap() {
             ClaimOutcome::Queued {
                 ticket_id,
                 position,
@@ -1676,7 +1898,7 @@ mod tests {
 
         let mut hi2_req = claim("dev-1", SlotMode::ExclusiveDevice, "high-2");
         hi2_req.priority = QueuePriority::High;
-        let hi2_tkt = match sched.request_lease(hi2_req, 1_400) {
+        let hi2_tkt = match sched.request_lease(hi2_req, 1_400).unwrap() {
             ClaimOutcome::Queued {
                 ticket_id,
                 position,
@@ -1717,40 +1939,46 @@ mod tests {
         });
 
         // 1. Grant VD for com.example.a at t=0.
-        let vd_a = match sched.request_lease(
-            claim(
-                "dev-1",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.a".into(),
-                },
-                "a",
-            ),
-            0,
-        ) {
+        let vd_a = match sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.a".into(),
+                    },
+                    "a",
+                ),
+                0,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted, got {other:?}"),
         };
 
         // 2. ExclusiveDevice enqueues at t=1_000.
-        let excl_tkt = match sched.request_lease(
-            claim("dev-1", SlotMode::ExclusiveDevice, "excl"),
-            1_000,
-        ) {
+        let excl_tkt = match sched
+            .request_lease(claim("dev-1", SlotMode::ExclusiveDevice, "excl"), 1_000)
+            .unwrap()
+        {
             ClaimOutcome::Queued { ticket_id, .. } => ticket_id,
             other => panic!("expected Queued, got {other:?}"),
         };
 
         // 3. Before starvation threshold (t=10_000, waited=9_000 < 30_000), distinct VD is allowed.
-        let vd_b = match sched.request_lease(
-            claim(
-                "dev-1",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.b".into(),
-                },
-                "b",
-            ),
-            10_000,
-        ) {
+        let vd_b = match sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.b".into(),
+                    },
+                    "b",
+                ),
+                10_000,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted before starvation threshold, got {other:?}"),
         };
@@ -1765,7 +1993,7 @@ mod tests {
             "c",
         );
         vd_c_req.priority = QueuePriority::High;
-        let vd_c_tkt = match sched.request_lease(vd_c_req, 31_000) {
+        let vd_c_tkt = match sched.request_lease(vd_c_req, 31_000).unwrap() {
             ClaimOutcome::Queued { ticket_id, .. } => ticket_id,
             other => panic!("expected Queued due to anti-starvation barrier, got {other:?}"),
         };
@@ -1806,7 +2034,7 @@ mod tests {
         );
         local_req.host = "host-local".to_string();
         local_req.pid = Some(99_999);
-        let local_lease = match sched.request_lease(local_req, 1_000) {
+        let local_lease = match sched.request_lease(local_req, 1_000).unwrap() {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted, got {other:?}"),
         };
@@ -1823,22 +2051,25 @@ mod tests {
         );
         remote_req.host = "192.0.2.10".to_string();
         remote_req.pid = Some(99_999);
-        let remote_lease = match sched.request_lease(remote_req, 1_000) {
+        let remote_lease = match sched.request_lease(remote_req, 1_000).unwrap() {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted, got {other:?}"),
         };
 
         // Queued same-package waiter behind local_lease.
-        let waiter_tkt = match sched.request_lease(
-            claim(
-                "dev-1",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.local".into(),
-                },
-                "waiter",
-            ),
-            2_000,
-        ) {
+        let waiter_tkt = match sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.local".into(),
+                    },
+                    "waiter",
+                ),
+                2_000,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Queued { ticket_id, .. } => ticket_id,
             other => panic!("expected Queued, got {other:?}"),
         };
@@ -1875,16 +2106,19 @@ mod tests {
     #[test]
     fn rpc_protocol_round_trips_and_ai_formatters_are_compact() {
         let mut sched = ClearingHouseScheduler::default();
-        let lease = match sched.request_lease(
-            claim(
-                "emulator-5554",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.shop".into(),
-                },
-                "worker-1",
-            ),
-            10_000,
-        ) {
+        let lease = match sched
+            .request_lease(
+                claim(
+                    "emulator-5554",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.shop".into(),
+                    },
+                    "worker-1",
+                ),
+                10_000,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted, got {other:?}"),
         };
@@ -1939,6 +2173,13 @@ mod tests {
             BrokerRequest::ForceRelease {
                 lease_id: lease.lease_id.clone(),
             },
+            BrokerRequest::LookupTab {
+                tab_name: "shop".into(),
+                device_serial: Some("emulator-5554".into()),
+            },
+            BrokerRequest::ListTabs {
+                device_serial: None,
+            },
             BrokerRequest::Shutdown,
         ];
         for req in reqs {
@@ -1970,12 +2211,16 @@ mod tests {
                     agent_id: lease.agent_id.clone(),
                     label: lease.label.clone(),
                     display_id: lease.display_id,
+                    tab_name: lease.tab_name.clone(),
+                    keep_alive: lease.keep_alive,
                     held_ms: 2_000,
                 },
                 promoted_count: 1,
             },
             BrokerResponse::Cancelled { cancelled: true },
-            BrokerResponse::DisplayAttached(lease),
+            BrokerResponse::DisplayAttached(lease.clone()),
+            BrokerResponse::TabFound(lease.clone()),
+            BrokerResponse::Tabs { tabs: vec![lease] },
             BrokerResponse::ShuttingDown,
             BrokerResponse::Error {
                 code: "lease_not_found".into(),
@@ -2050,12 +2295,18 @@ mod tests {
             starvation_threshold_ms: 10_000,
         });
 
-        let d1 = match sched.request_lease(claim("dev-1", SlotMode::ExclusiveDevice, "a1"), 1_000) {
+        let d1 = match sched
+            .request_lease(claim("dev-1", SlotMode::ExclusiveDevice, "a1"), 1_000)
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted on dev-1, got {other:?}"),
         };
         // dev-2 is completely independent of dev-1's exclusive lock.
-        let d2 = match sched.request_lease(claim("dev-2", SlotMode::ExclusiveDevice, "a2"), 1_000) {
+        let d2 = match sched
+            .request_lease(claim("dev-2", SlotMode::ExclusiveDevice, "a2"), 1_000)
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted on dev-2, got {other:?}"),
         };
@@ -2116,16 +2367,19 @@ mod tests {
             "host-a",
         );
 
-        let vd_a = match sched.request_lease(
-            claim(
-                "dev-1",
-                SlotMode::VirtualDisplay {
-                    package: "com.example.a".into(),
-                },
-                "a",
-            ),
-            0,
-        ) {
+        let vd_a = match sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.a".into(),
+                    },
+                    "a",
+                ),
+                0,
+            )
+            .unwrap()
+        {
             ClaimOutcome::Granted(l) => l,
             other => panic!("expected Granted, got {other:?}"),
         };
@@ -2134,7 +2388,7 @@ mod tests {
         let mut excl_req = claim("dev-1", SlotMode::ExclusiveDevice, "excl");
         excl_req.host = "host-a".into();
         excl_req.pid = Some(5555);
-        let excl_tkt = match sched.request_lease(excl_req, 0) {
+        let excl_tkt = match sched.request_lease(excl_req, 0).unwrap() {
             ClaimOutcome::Queued { ticket_id, .. } => ticket_id,
             other => panic!("expected Queued, got {other:?}"),
         };
@@ -2149,7 +2403,7 @@ mod tests {
         );
         vd_b_req.host = "192.0.2.20".into();
         vd_b_req.pid = Some(5555);
-        let vd_b_tkt = match sched.request_lease(vd_b_req, 12_000) {
+        let vd_b_tkt = match sched.request_lease(vd_b_req, 12_000).unwrap() {
             ClaimOutcome::Queued { ticket_id, .. } => ticket_id,
             other => panic!("expected Queued behind starving exclusive, got {other:?}"),
         };
@@ -2181,5 +2435,315 @@ mod tests {
             },
         ));
         assert!(ai.contains("devices=none"));
+    }
+
+    #[test]
+    fn tab_name_validation_and_per_device_uniqueness() {
+        let mut sched = ClearingHouseScheduler::new(SchedulerConfig {
+            max_virtual_displays: 2,
+            ..SchedulerConfig::default()
+        });
+
+        // 1. Reject invalid tab names (empty, spaces, slashes, >48 chars).
+        for bad in ["", "   ", "has space", "bad/slash", &"a".repeat(49)] {
+            let mut req = claim(
+                "dev-1",
+                SlotMode::VirtualDisplay {
+                    package: "com.example.a".into(),
+                },
+                "agent-1",
+            );
+            req.tab_name = Some(bad.to_string());
+            let err = sched
+                .request_lease(req, 1_000)
+                .expect_err("invalid tab name must be rejected");
+            assert_eq!(err.error_code(), "invalid_tab_name");
+        }
+
+        // 2. Valid trimmed tab name succeeds and is normalized.
+        let mut req_a = claim(
+            "dev-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.a".into(),
+            },
+            "agent-1",
+        );
+        req_a.tab_name = Some("  shop_tab-1.0  ".into());
+        let lease_a = match sched.request_lease(req_a, 1_000).unwrap() {
+            ClaimOutcome::Granted(l) => l,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        assert_eq!(lease_a.tab_name.as_deref(), Some("shop_tab-1.0"));
+
+        // 3. Duplicate tab_name on SAME device conflicts even for a different package.
+        let mut dup_active = claim(
+            "dev-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.b".into(),
+            },
+            "agent-2",
+        );
+        dup_active.tab_name = Some("shop_tab-1.0".into());
+        let err = sched
+            .request_lease(dup_active, 1_100)
+            .expect_err("duplicate active tab_name must conflict");
+        assert_eq!(err.error_code(), "tab_name_conflict");
+        assert_eq!(
+            err,
+            ClearingHouseError::TabNameConflict {
+                device_serial: "dev-1".into(),
+                tab_name: "shop_tab-1.0".into(),
+            }
+        );
+
+        // 4. Same tab_name on a DIFFERENT device is allowed.
+        let mut other_dev = claim(
+            "dev-2",
+            SlotMode::VirtualDisplay {
+                package: "com.example.a".into(),
+            },
+            "agent-3",
+        );
+        other_dev.tab_name = Some("shop_tab-1.0".into());
+        let lease_dev2 = match sched.request_lease(other_dev, 1_200).unwrap() {
+            ClaimOutcome::Granted(l) => l,
+            other => panic!("expected Granted on dev-2, got {other:?}"),
+        };
+        assert_eq!(lease_dev2.device_serial, "dev-2");
+
+        // 5. Duplicate tab_name against a QUEUED ticket on the same device also conflicts.
+        let mut queued_tab = claim(
+            "dev-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.a".into(),
+            },
+            "agent-4",
+        );
+        queued_tab.tab_name = Some("queued-a".into());
+        let queued_tkt = match sched.request_lease(queued_tab, 1_300).unwrap() {
+            ClaimOutcome::Queued { ticket_id, .. } => ticket_id,
+            other => panic!("expected Queued, got {other:?}"),
+        };
+        let mut dup_queued = claim(
+            "dev-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.c".into(),
+            },
+            "agent-5",
+        );
+        dup_queued.tab_name = Some("queued-a".into());
+        let err2 = sched
+            .request_lease(dup_queued, 1_400)
+            .expect_err("duplicate queued tab_name must conflict");
+        assert_eq!(err2.error_code(), "tab_name_conflict");
+
+        // 6. Releasing lease_a promotes queued_tkt with tab_name preserved and allows reusing shop_tab-1.0.
+        let (released, promoted) = sched.release(&lease_a.lease_id, 2_000).unwrap();
+        assert_eq!(released.tab_name.as_deref(), Some("shop_tab-1.0"));
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].ticket_id, queued_tkt);
+        assert_eq!(promoted[0].lease.tab_name.as_deref(), Some("queued-a"));
+
+        let mut reuse = claim(
+            "dev-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.b".into(),
+            },
+            "agent-6",
+        );
+        reuse.tab_name = Some("shop_tab-1.0".into());
+        assert!(matches!(
+            sched.request_lease(reuse, 2_100).unwrap(),
+            ClaimOutcome::Granted(_)
+        ));
+    }
+
+    #[test]
+    fn keep_alive_survives_dead_pid_reap_but_respects_ttl_expiry() {
+        let mut sched = ClearingHouseScheduler::with_local_host(
+            SchedulerConfig {
+                default_ttl_secs: 60,
+                ..SchedulerConfig::default()
+            },
+            "host-local",
+        );
+
+        // Warm keep_alive tab with a local PID that immediately exits.
+        let mut warm_req = claim(
+            "dev-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.warm".into(),
+            },
+            "cli-tab-open",
+        );
+        warm_req.host = "host-local".into();
+        warm_req.pid = Some(88_888);
+        warm_req.tab_name = Some("warm-shop".into());
+        warm_req.keep_alive = true;
+        warm_req.ttl_secs = Some(60);
+        let warm = match sched.request_lease(warm_req, 1_000).unwrap() {
+            ClaimOutcome::Granted(l) => l,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        assert!(warm.keep_alive);
+        assert_eq!(warm.tab_name.as_deref(), Some("warm-shop"));
+        let warm = sched.attach_display(&warm.lease_id, 9).unwrap();
+
+        // Ephemeral (keep_alive = false) local lease with same dead PID.
+        let mut ephem_req = claim(
+            "dev-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.ephem".into(),
+            },
+            "cli-ephem",
+        );
+        ephem_req.host = "host-local".into();
+        ephem_req.pid = Some(88_888);
+        ephem_req.keep_alive = false;
+        let ephem = match sched.request_lease(ephem_req, 1_000).unwrap() {
+            ClaimOutcome::Granted(l) => l,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+
+        // At t=10_000 (unexpired), dead PID 88_888 reaps ephemeral lease ONLY; warm tab survives!
+        let r1 = sched.reap_expired(10_000, |pid| pid != 88_888);
+        assert_eq!(r1.reaped_leases.len(), 1);
+        assert_eq!(r1.reaped_leases[0].lease_id, ephem.lease_id);
+        assert_eq!(r1.reaped_leases[0].reason, ReapReason::DeadPid);
+        assert!(!r1.reaped_leases[0].keep_alive);
+        assert!(sched.lookup_tab("warm-shop", Some("dev-1"), 10_000).is_ok());
+
+        // At t=61_000 (past 60s TTL), warm keep_alive tab IS reaped as Expired with display_id=9!
+        let r2 = sched.reap_expired(61_000, |_| true);
+        assert_eq!(r2.reaped_leases.len(), 1);
+        assert_eq!(r2.reaped_leases[0].lease_id, warm.lease_id);
+        assert_eq!(r2.reaped_leases[0].display_id, Some(9));
+        assert_eq!(r2.reaped_leases[0].tab_name.as_deref(), Some("warm-shop"));
+        assert!(r2.reaped_leases[0].keep_alive);
+        assert_eq!(r2.reaped_leases[0].reason, ReapReason::Expired);
+        assert_eq!(
+            sched
+                .lookup_tab("warm-shop", Some("dev-1"), 61_000)
+                .unwrap_err()
+                .error_code(),
+            "tab_not_found"
+        );
+    }
+
+    #[test]
+    fn lookup_tab_list_tabs_ai_formatters_and_legacy_json_compat() {
+        let mut sched = ClearingHouseScheduler::default();
+
+        // Untabbed lease (must not appear in list_tabs).
+        let _untabbed = sched
+            .request_lease(
+                claim(
+                    "dev-1",
+                    SlotMode::VirtualDisplay {
+                        package: "com.example.anon".into(),
+                    },
+                    "anon",
+                ),
+                1_000,
+            )
+            .unwrap();
+
+        // Named tab on dev-1 and same-named tab on dev-2.
+        let mut t1 = claim(
+            "dev-1",
+            SlotMode::VirtualDisplay {
+                package: "com.example.shop".into(),
+            },
+            "a1",
+        );
+        t1.tab_name = Some("shop".into());
+        t1.keep_alive = true;
+        t1.ttl_secs = Some(30);
+        let l1 = match sched.request_lease(t1, 1_000).unwrap() {
+            ClaimOutcome::Granted(l) => l,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+
+        let mut t2 = claim(
+            "dev-2",
+            SlotMode::VirtualDisplay {
+                package: "com.example.shop".into(),
+            },
+            "a2",
+        );
+        t2.tab_name = Some("shop".into());
+        let l2 = match sched.request_lease(t2, 1_000).unwrap() {
+            ClaimOutcome::Granted(l) => l,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+
+        // list_tabs excludes untabbed lease and supports optional device filter.
+        assert_eq!(sched.list_tabs(None, 2_000).len(), 2);
+        let dev1_tabs = sched.list_tabs(Some("dev-1"), 2_000);
+        assert_eq!(dev1_tabs.len(), 1);
+        assert_eq!(dev1_tabs[0].lease_id, l1.lease_id);
+
+        // lookup_tab with explicit device succeeds; without device errors as ambiguous.
+        assert_eq!(
+            sched.lookup_tab("shop", Some("dev-2"), 2_000).unwrap().lease_id,
+            l2.lease_id
+        );
+        assert_eq!(
+            sched.lookup_tab("shop", None, 2_000).unwrap_err().error_code(),
+            "tab_name_ambiguous"
+        );
+        assert_eq!(
+            sched
+                .lookup_tab("missing", None, 2_000)
+                .unwrap_err()
+                .error_code(),
+            "tab_not_found"
+        );
+        // Expired tab is not returned by lookup_tab or list_tabs.
+        assert_eq!(
+            sched
+                .lookup_tab("shop", Some("dev-1"), 31_000)
+                .unwrap_err()
+                .error_code(),
+            "tab_not_found"
+        );
+        assert!(sched.list_tabs(Some("dev-1"), 31_000).is_empty());
+
+        // --ai formatters include tab=<name> when present.
+        let lease_ai = format_lease_ai(&l1);
+        assert!(lease_ai.contains("tab=shop"));
+        assert!(lease_ai.contains("keep_alive=1"));
+        let status_ai = format_broker_status_ai(&sched.status_snapshot(
+            2_000,
+            BrokerEndpointInfo {
+                mode: "unix".into(),
+                ..BrokerEndpointInfo::default()
+            },
+        ));
+        assert!(status_ai.contains("tab=shop"));
+
+        // Wire JSON backwards compatibility: legacy payloads omitting tab_name & keep_alive deserialize cleanly.
+        let legacy_claim_json = r#"{"device_serial":"emu-5554","mode":{"kind":"exclusive_device"}}"#;
+        let parsed_claim: ClaimRequest =
+            serde_json::from_str(legacy_claim_json).expect("legacy ClaimRequest must deserialize");
+        assert_eq!(parsed_claim.tab_name, None);
+        assert!(!parsed_claim.keep_alive);
+
+        let legacy_lease_json = r#"{
+            "lease_id":"lease_old",
+            "device_serial":"emu-5554",
+            "mode":{"kind":"read_only_shared"},
+            "agent_id":"a",
+            "label":"l",
+            "host":"localhost",
+            "acquired_at_ms":1,
+            "expires_at_ms":2,
+            "last_heartbeat_ms":1,
+            "ttl_secs":1
+        }"#;
+        let parsed_lease: ActiveLease =
+            serde_json::from_str(legacy_lease_json).expect("legacy ActiveLease must deserialize");
+        assert_eq!(parsed_lease.tab_name, None);
+        assert!(!parsed_lease.keep_alive);
     }
 }

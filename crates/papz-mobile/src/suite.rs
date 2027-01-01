@@ -922,7 +922,7 @@ fn execute_step_list<'a>(
     base_dir: Option<&'a Path>,
     depth: usize,
     ctx: &'a mut RunCtx,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
     Box::pin(async move {
         for step in items {
             if ctx.check_deadline() {

@@ -51,3 +51,20 @@ max_snapshot_chars = 24000
 [mcp]
 # "standard" (all mobile_* tools) or "code" (token-lean 2-tool batch mode)
 mode = "standard"
+
+[clearinghouse]
+# Enable the local Unix Clearing House broker for concurrent multi-agent slot scheduling.
+enabled = true
+# Default lease TTL and queue wait timeout in seconds.
+default_ttl_secs = 120
+wait_timeout_secs = 90
+# Maximum concurrent per-package virtual displays on a single device.
+max_virtual_displays = 3
+# Queue wait threshold (seconds) before anti-starvation barriers protect waiting requests.
+starvation_threshold_secs = 30
+# Lightweight headless virtual-display defaults for auto-provisioned and named tabs.
+# Override via PAPZ_MOBILE_CLEARINGHOUSE_VD_WIDTH, PAPZ_MOBILE_CLEARINGHOUSE_VD_HEIGHT,
+# and PAPZ_MOBILE_CLEARINGHOUSE_VD_DPI.
+default_vd_width = 720
+default_vd_height = 1600
+default_vd_dpi = 320

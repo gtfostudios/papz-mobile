@@ -135,6 +135,27 @@ impl Default for McpConfig {
     }
 }
 
+/// Default headless virtual-display width for Clearing House auto-provisioned tabs.
+pub const DEFAULT_VD_WIDTH: u32 = 720;
+
+/// Default headless virtual-display height for Clearing House auto-provisioned tabs.
+pub const DEFAULT_VD_HEIGHT: u32 = 1600;
+
+/// Default headless virtual-display density DPI for Clearing House auto-provisioned tabs.
+pub const DEFAULT_VD_DPI: u32 = 320;
+
+const fn default_vd_width() -> u32 {
+    DEFAULT_VD_WIDTH
+}
+
+const fn default_vd_height() -> u32 {
+    DEFAULT_VD_HEIGHT
+}
+
+const fn default_vd_dpi() -> u32 {
+    DEFAULT_VD_DPI
+}
+
 /// `[clearinghouse]` broker and multi-agent slot scheduling configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -148,6 +169,12 @@ pub struct ClearingHouseConfig {
     pub wait_timeout_secs: u64,
     pub max_virtual_displays: usize,
     pub starvation_threshold_secs: u64,
+    #[serde(default = "default_vd_width")]
+    pub default_vd_width: u32,
+    #[serde(default = "default_vd_height")]
+    pub default_vd_height: u32,
+    #[serde(default = "default_vd_dpi")]
+    pub default_vd_dpi: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan_listen_addr: Option<String>,
     pub lan_allowed_cidrs: Vec<String>,
@@ -171,6 +198,9 @@ impl Default for ClearingHouseConfig {
             wait_timeout_secs: 90,
             max_virtual_displays: 3,
             starvation_threshold_secs: 30,
+            default_vd_width: DEFAULT_VD_WIDTH,
+            default_vd_height: DEFAULT_VD_HEIGHT,
+            default_vd_dpi: DEFAULT_VD_DPI,
             lan_listen_addr: None,
             lan_allowed_cidrs: vec![
                 "127.0.0.1/32".to_string(),
@@ -307,6 +337,42 @@ impl MobileConfig {
         {
             cfg.clearinghouse.starvation_threshold_secs = starv;
         }
+        if let Some(w) = env
+            .get_u32("clearinghouse_default_vd_width")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.default_vd_width = w;
+        }
+        if let Some(w) = env
+            .get_u32("clearinghouse_vd_width")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.default_vd_width = w;
+        }
+        if let Some(h) = env
+            .get_u32("clearinghouse_default_vd_height")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.default_vd_height = h;
+        }
+        if let Some(h) = env
+            .get_u32("clearinghouse_vd_height")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.default_vd_height = h;
+        }
+        if let Some(dpi) = env
+            .get_u32("clearinghouse_default_vd_dpi")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.default_vd_dpi = dpi;
+        }
+        if let Some(dpi) = env
+            .get_u32("clearinghouse_vd_dpi")
+            .map_err(ConfigError::Env)?
+        {
+            cfg.clearinghouse.default_vd_dpi = dpi;
+        }
         if let Some(addr) = env.get_string("clearinghouse_lan_listen_addr") {
             let trimmed = addr.trim();
             cfg.clearinghouse.lan_listen_addr = (!trimmed.is_empty()).then(|| trimmed.to_string());
@@ -339,6 +405,7 @@ impl MobileConfig {
         }
         // Consumed by CLI/MCP at runtime; never persisted into MobileConfig (keeps `--dump-config` secret-safe).
         let _ = env.get_string("lease");
+        let _ = env.get_string("tab");
         let _ = env.get_string("broker_token");
         let _ = env.get_string("agent");
         env.finish_strict().map_err(ConfigError::Env)?;
@@ -430,6 +497,24 @@ impl MobileConfig {
             errors.push(format!(
                 "clearinghouse.starvation_threshold_secs: {} out of range 1..=600",
                 self.clearinghouse.starvation_threshold_secs
+            ));
+        }
+        if !(128..=4_096).contains(&self.clearinghouse.default_vd_width) {
+            errors.push(format!(
+                "clearinghouse.default_vd_width: {} out of range 128..=4096",
+                self.clearinghouse.default_vd_width
+            ));
+        }
+        if !(128..=4_096).contains(&self.clearinghouse.default_vd_height) {
+            errors.push(format!(
+                "clearinghouse.default_vd_height: {} out of range 128..=4096",
+                self.clearinghouse.default_vd_height
+            ));
+        }
+        if !(72..=640).contains(&self.clearinghouse.default_vd_dpi) {
+            errors.push(format!(
+                "clearinghouse.default_vd_dpi: {} out of range 72..=640",
+                self.clearinghouse.default_vd_dpi
             ));
         }
         for cidr in &self.clearinghouse.lan_allowed_cidrs {
@@ -549,6 +634,17 @@ impl EnvOverrides {
         }
     }
 
+    fn get_u32(&mut self, key: &str) -> Result<Option<u32>, String> {
+        match self.get_string(key) {
+            Some(v) => v
+                .trim()
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| format!("{}_{}: invalid u32 {:?}", self.prefix, key.to_ascii_uppercase(), v)),
+            None => Ok(None),
+        }
+    }
+
     fn get_u64(&mut self, key: &str) -> Result<Option<u64>, String> {
         match self.get_string(key) {
             Some(v) => v
@@ -610,6 +706,23 @@ impl EnvOverrides {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Serialize tests that mutate process-global PAPZ_MOBILE_* env vars.
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.0 {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
 
     #[test]
     fn default_config_validates_and_dumps() {
@@ -618,6 +731,9 @@ mod tests {
         let dumped = cfg.dump_redacted_toml();
         assert!(dumped.contains("port = 5037"));
         assert!(dumped.contains("default_format = \"webp\""));
+        assert!(dumped.contains("default_vd_width = 720"));
+        assert!(dumped.contains("default_vd_height = 1600"));
+        assert!(dumped.contains("default_vd_dpi = 320"));
     }
 
     #[test]
@@ -639,40 +755,60 @@ mod tests {
         assert_eq!(cfg.clearinghouse.wait_timeout_secs, 90);
         assert_eq!(cfg.clearinghouse.max_virtual_displays, 3);
         assert_eq!(cfg.clearinghouse.starvation_threshold_secs, 30);
+        assert_eq!(cfg.clearinghouse.default_vd_width, 720);
+        assert_eq!(cfg.clearinghouse.default_vd_height, 1600);
+        assert_eq!(cfg.clearinghouse.default_vd_dpi, 320);
         assert_eq!(cfg.clearinghouse.lan_allowed_cidrs.len(), 5);
+
+        // Partial TOML without default_vd_* preserves lightweight 720x1600@320 defaults.
+        let partial: MobileConfig = toml::from_str("[clearinghouse]\nmax_virtual_displays = 4\n")
+            .expect("partial clearinghouse TOML must parse");
+        assert_eq!(partial.clearinghouse.max_virtual_displays, 4);
+        assert_eq!(partial.clearinghouse.default_vd_width, 720);
+        assert_eq!(partial.clearinghouse.default_vd_height, 1600);
+        assert_eq!(partial.clearinghouse.default_vd_dpi, 320);
+
+        // Explicit TOML overrides for default_vd_* parse and validate cleanly.
+        let custom: MobileConfig = toml::from_str(
+            "[clearinghouse]\ndefault_vd_width = 1080\ndefault_vd_height = 2400\ndefault_vd_dpi = 420\n",
+        )
+        .expect("custom default_vd_* TOML must parse");
+        custom.validate().expect("custom default_vd_* must validate");
+        assert_eq!(custom.clearinghouse.default_vd_width, 1080);
+        assert_eq!(custom.clearinghouse.default_vd_height, 2400);
+        assert_eq!(custom.clearinghouse.default_vd_dpi, 420);
 
         let mut bad = cfg;
         bad.clearinghouse.max_virtual_displays = 0;
+        bad.clearinghouse.default_vd_width = 64;
+        bad.clearinghouse.default_vd_height = 8192;
+        bad.clearinghouse.default_vd_dpi = 50;
         bad.clearinghouse.lan_allowed_cidrs.push("bad-cidr".into());
         bad.clearinghouse.lan_tls_pin_sha256 = Some("not-hex".into());
         let err = bad.validate().expect_err("must reject invalid clearinghouse config");
         let msg = err.to_string();
         assert!(msg.contains("clearinghouse.max_virtual_displays"));
+        assert!(msg.contains("clearinghouse.default_vd_width"));
+        assert!(msg.contains("clearinghouse.default_vd_height"));
+        assert!(msg.contains("clearinghouse.default_vd_dpi"));
         assert!(msg.contains("clearinghouse.lan_allowed_cidrs"));
         assert!(msg.contains("clearinghouse.lan_tls_pin_sha256"));
     }
 
     #[test]
     fn mobile_config_load_accepts_clearinghouse_cli_mcp_env_vars() {
-        struct EnvGuard(Vec<(&'static str, Option<String>)>);
-        impl Drop for EnvGuard {
-            fn drop(&mut self) {
-                for (k, prev) in &self.0 {
-                    match prev {
-                        Some(v) => std::env::set_var(k, v),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
-        }
-
+        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let keys = [
             "PAPZ_MOBILE_LEASE",
+            "PAPZ_MOBILE_TAB",
             "PAPZ_MOBILE_NO_BROKER",
             "PAPZ_MOBILE_BROKER",
             "PAPZ_MOBILE_BROKER_TOKEN",
             "PAPZ_MOBILE_BROKER_PIN",
             "PAPZ_MOBILE_AGENT",
+            "PAPZ_MOBILE_CLEARINGHOUSE_VD_WIDTH",
+            "PAPZ_MOBILE_CLEARINGHOUSE_VD_HEIGHT",
+            "PAPZ_MOBILE_CLEARINGHOUSE_VD_DPI",
         ];
         let saved = keys
             .iter()
@@ -682,14 +818,21 @@ mod tests {
 
         let pin = "a".repeat(64);
         std::env::set_var("PAPZ_MOBILE_LEASE", "lease_env_test");
+        std::env::set_var("PAPZ_MOBILE_TAB", "warm-shop");
         std::env::set_var("PAPZ_MOBILE_NO_BROKER", "true");
         std::env::set_var("PAPZ_MOBILE_BROKER", "tls://127.0.0.1:9443");
         std::env::set_var("PAPZ_MOBILE_BROKER_TOKEN", "ephemeral-secret-token");
         std::env::set_var("PAPZ_MOBILE_BROKER_PIN", &pin);
         std::env::set_var("PAPZ_MOBILE_AGENT", "ci-agent-1");
+        std::env::set_var("PAPZ_MOBILE_CLEARINGHOUSE_VD_WIDTH", "1080");
+        std::env::set_var("PAPZ_MOBILE_CLEARINGHOUSE_VD_HEIGHT", "1920");
+        std::env::set_var("PAPZ_MOBILE_CLEARINGHOUSE_VD_DPI", "400");
 
         let loaded = MobileConfig::load(None).expect("load must accept clearinghouse runtime env vars");
         assert!(!loaded.config.clearinghouse.enabled);
+        assert_eq!(loaded.config.clearinghouse.default_vd_width, 1080);
+        assert_eq!(loaded.config.clearinghouse.default_vd_height, 1920);
+        assert_eq!(loaded.config.clearinghouse.default_vd_dpi, 400);
         assert_eq!(
             loaded.config.clearinghouse.broker_url.as_deref(),
             Some("tls://127.0.0.1:9443")

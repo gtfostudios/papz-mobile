@@ -15,6 +15,7 @@ use papz_mobile_adb::{
     audit_artifact, AdbClient, ApkAuditReport, ArtifactKind, AuditSeverity, AudioUsage,
     DetailedCrashEntry,
 };
+use papz_mobile_core::clearinghouse::validate_tab_name;
 use papz_mobile_core::{
     default_fleet_lock_dir, default_lease_store_path, default_local_approver_key_path,
     format_broker_status_ai, format_lease_ai, list_active_locks, now_unix_ms, now_unix_secs,
@@ -30,15 +31,15 @@ use papz_mobile_ios::{
     IosVoiceTtsRequest, PrivacyAction, SimAppearance,
 };
 use papz_mobile_media::{
-    inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchOptions,
-    WatchServerConfig, WatchVideoMode,
+    inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchHandle,
+    WatchOptions, WatchServerConfig, WatchVideoMode,
 };
 use papz_mobile_proto::{
     default_paired_store_path, discover_devices, fetch_companion_status,
     pair_approver_with_companion, pair_with_companion, request_and_wait_lease,
     request_companion_lease, run_pair_host_server, send_signed_admin_command, start_broker_server,
-    BrokerEndpoint, ClearingHouseClient, DiscoverOptions, LeaseRequestParams, PairHostOptions,
-    PairedDeviceStore, COMPANION_DEFAULT_PORT,
+    BrokerEndpoint, ClearingHouseClient, ClearingHouseLeaseGuard, DiscoverOptions,
+    LeaseRequestParams, PairHostOptions, PairedDeviceStore, COMPANION_DEFAULT_PORT,
 };
 use papz_mobile_ui::{format_snapshot, UiSelector};
 use serde_json::json;
@@ -96,8 +97,12 @@ struct Cli {
     require_biometric_lease: bool,
 
     /// Reuse an existing sticky Clearing House lease ID (heartbeats without claiming or releasing)
-    #[arg(long, global = true, env = "PAPZ_MOBILE_LEASE")]
+    #[arg(long, global = true, env = "PAPZ_MOBILE_LEASE", conflicts_with = "tab")]
     lease: Option<String>,
+
+    /// Target a warm named Clearing House VirtualDisplay tab (heartbeats & binds its display without creating/destroying it)
+    #[arg(long, global = true, env = "PAPZ_MOBILE_TAB", conflicts_with = "lease")]
+    tab: Option<String>,
 
     /// Bypass the Clearing House broker for this invocation
     #[arg(long, global = true, env = "PAPZ_MOBILE_NO_BROKER")]
@@ -596,6 +601,12 @@ enum Commands {
     Test {
         /// Path to a TOML test suite file
         file: PathBuf,
+        /// Additional TOML test suite files (run concurrently with `--parallel-tabs` or sequentially)
+        #[arg(value_name = "EXTRA_SUITE")]
+        extra_files: Vec<PathBuf>,
+        /// Run multiple test suites concurrently on isolated per-package VirtualDisplay tabs via Tokio JoinSet
+        #[arg(long)]
+        parallel_tabs: bool,
         /// Continue executing remaining steps after a failure
         #[arg(long)]
         continue_on_error: bool,
@@ -980,8 +991,61 @@ enum ClearingHouseCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Manage warm named VirtualDisplay tabs (`open`, `list`, `close`)
+    Tab {
+        #[command(subcommand)]
+        action: ClearingHouseTabCmd,
+    },
     /// Gracefully shut down the local Clearing House broker daemon
     Stop,
+}
+
+#[derive(Debug, Subcommand)]
+enum ClearingHouseTabCmd {
+    /// Open a persistent warm named VirtualDisplay tab (stays alive after CLI exits)
+    Open {
+        /// Unique tab name on the target device (`[a-zA-Z0-9._-]{1,48}`)
+        #[arg(long)]
+        name: String,
+        /// Target Android package isolated on this virtual display
+        #[arg(long)]
+        package: String,
+        /// Target device serial (defaults to --serial or single connected online device)
+        #[arg(long)]
+        device: Option<String>,
+        /// Virtual display resolution WxH (defaults to config clearinghouse.default_vd_width x height)
+        #[arg(long)]
+        size: Option<String>,
+        /// Virtual display DPI (defaults to config clearinghouse.default_vd_dpi)
+        #[arg(long)]
+        dpi: Option<u32>,
+        /// Lease TTL in seconds (defaults to config clearinghouse.default_ttl_secs)
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Max wait timeout in seconds when queued (defaults to config clearinghouse.wait_timeout_secs)
+        #[arg(long)]
+        wait: Option<u64>,
+        /// Launch the package onto the newly created virtual display
+        #[arg(long)]
+        launch: bool,
+        /// Optional human-readable label recorded on the broker lease
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List active warm named VirtualDisplay tabs on the Clearing House broker
+    List {
+        /// Optional device serial filter
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Close a warm named VirtualDisplay tab (destroys its virtual display BEFORE releasing its lease)
+    Close {
+        /// Tab name to close
+        name: String,
+        /// Optional device serial disambiguator if the same tab name exists on multiple devices
+        #[arg(long)]
+        device: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1497,6 +1561,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
 
     let ch_opts = broker::CliBrokerOptions {
         lease_id: cli.lease.clone(),
+        tab_name: cli.tab.clone(),
         no_broker: cli.no_broker,
         broker: cli.broker.clone(),
         broker_token: cli.broker_token.clone(),
@@ -1601,6 +1666,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
     if cli.display_id.is_some() && cli.virtual_display.is_some() {
         bail!("cannot specify both --display-id and --virtual-display");
     }
+    if cli.tab.is_some() && (cli.display_id.is_some() || cli.virtual_display.is_some()) {
+        bail!("cannot combine --tab with --display-id or --virtual-display");
+    }
 
     if let Commands::Mcp {
         mode: mcp_mode_arg,
@@ -1637,10 +1705,32 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         sess.set_active_display(Some(did));
     }
 
-    // 1. Transparent Clearing House check-in for device-interacting commands (skips offline/meta & watch).
+    // 1. Transparent Clearing House check-in for device-interacting commands (plus `--tab` binding for `watch`).
     let ch_classification = classify_cli_command(&cli.command);
+    let is_watch_cmd = matches!(cli.command, Commands::Watch { .. });
     let mut ch_lease: Option<broker::CliBrokerLease> = None;
-    if let Some((ch_op, ref cmd_pkg)) = ch_classification {
+    if let Some(ref tab_name) = cli.tab {
+        if ch_classification.is_some() || is_watch_cmd {
+            if ch_opts.no_broker || !sess.config.clearinghouse.enabled {
+                bail!(
+                    "--tab '{tab_name}' requires the Clearing House broker (cannot combine with --no-broker or clearinghouse.enabled = false)"
+                );
+            }
+            let warm = broker::CliBrokerLease::acquire_warm_tab(
+                &sess.config.clearinghouse,
+                &ch_opts,
+                tab_name,
+                serial_hint.as_deref(),
+            )
+            .await?;
+            let warm_serial = warm.lease().device_serial.clone();
+            let warm_did = warm.lease().display_id;
+            sess.set_preferred_serial(warm_serial);
+            sess.select_tab(tab_name);
+            sess.set_active_display(warm_did);
+            ch_lease = Some(warm);
+        }
+    } else if let Some((ch_op, ref cmd_pkg)) = ch_classification {
         let resolved_serial = resolve_broker_target_serial(&sess, serial_hint.as_deref()).await;
         if let Some(target_serial) = resolved_serial {
             ch_lease = broker::CliBrokerLease::acquire(
@@ -1658,19 +1748,22 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         sess.set_broker_managed(true);
     }
 
-    let skip_ephemeral_vd = matches!(
-        cli.command,
-        Commands::ReplayInfo { .. }
-            | Commands::PairedDevices { .. }
-            | Commands::Leases { .. }
-            | Commands::PairHost { .. }
-            | Commands::Vdisplay { .. }
-            | Commands::Ios { .. }
-            | Commands::Fleet { .. }
-            | Commands::Voice {
-                action: VoiceAction::Providers
-            }
-    );
+    let skip_ephemeral_vd = ch_lease
+        .as_ref()
+        .is_some_and(broker::CliBrokerLease::is_warm_tab)
+        || matches!(
+            cli.command,
+            Commands::ReplayInfo { .. }
+                | Commands::PairedDevices { .. }
+                | Commands::Leases { .. }
+                | Commands::PairHost { .. }
+                | Commands::Vdisplay { .. }
+                | Commands::Ios { .. }
+                | Commands::Fleet { .. }
+                | Commands::Voice {
+                    action: VoiceAction::Providers
+                }
+        );
 
     // 2. Provision ephemeral `--virtual-display` OR auto virtual display for isolated parallel package runs.
     let mut ephemeral_vd: Option<u32> = None;
@@ -1709,7 +1802,10 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                     .as_ref()
                     .is_some_and(|(op, _)| broker::is_auto_vdisplay_op(op));
                 if eligible && !sess.policy.read_only {
-                    let spec = broker::default_auto_virtual_display_spec(&package);
+                    let spec = broker::default_auto_virtual_display_spec(
+                        &sess.config.clearinghouse,
+                        &package,
+                    );
                     match sess.create_virtual_display(None, &spec, true).await {
                         Ok(did) => {
                             sess.set_active_display(Some(did));
@@ -3224,69 +3320,103 @@ async fn run_cli_command(
         }
         Commands::Test {
             file,
+            extra_files,
+            parallel_tabs,
             continue_on_error,
             trace_out,
             record_video,
             record_bitrate,
             record_size,
-            package: _,
+            package,
         } => {
-            let loaded_suite = suite::load_toml_suite(&file)?;
-            if let Some(video_out) = &record_video {
-                session::resolve_confined_output_path(video_out)?;
-                sess.start_video_recording(None, 180, record_bitrate, record_size.as_deref())
-                    .await?;
-            }
-            let run_res = suite::run_test_suite_with_base_dir(
-                sess,
-                &loaded_suite,
-                file.parent(),
-                Some(&file),
-                continue_on_error,
-                trace_out.as_deref(),
-            )
-            .await;
-            let stop_res = match &record_video {
-                Some(video_out) => Some(sess.stop_video_recording(None, video_out).await),
-                None => None,
-            };
-            let mut report = match run_res {
-                Ok(r) => r,
-                Err(run_err) => {
-                    if let Some(Ok(outcome)) = stop_res {
-                        eprintln!(
-                            "Saved test failure video: {} ({} bytes)",
-                            outcome.path.display(),
-                            outcome.bytes
+            if parallel_tabs && !extra_files.is_empty() {
+                if record_video.is_some() {
+                    bail!("--record-video cannot be combined with multi-suite --parallel-tabs");
+                }
+                let mut all_files = Vec::with_capacity(1 + extra_files.len());
+                all_files.push(file);
+                all_files.extend(extra_files);
+                run_parallel_tab_suites(
+                    sess,
+                    &all_files,
+                    package.as_deref(),
+                    ch_opts,
+                    continue_on_error,
+                    trace_out.as_deref(),
+                    mode,
+                )
+                .await?;
+            } else {
+                let mut all_files = Vec::with_capacity(1 + extra_files.len());
+                all_files.push(file);
+                all_files.extend(extra_files);
+                if record_video.is_some() && all_files.len() > 1 {
+                    bail!("--record-video supports a single suite file");
+                }
+                for suite_file in all_files {
+                    let loaded_suite = suite::load_toml_suite(&suite_file)?;
+                    if let Some(video_out) = &record_video {
+                        session::resolve_confined_output_path(video_out)?;
+                        sess.start_video_recording(
+                            None,
+                            180,
+                            record_bitrate,
+                            record_size.as_deref(),
+                        )
+                        .await?;
+                    }
+                    let run_res = suite::run_test_suite_with_base_dir(
+                        sess,
+                        &loaded_suite,
+                        suite_file.parent(),
+                        Some(&suite_file),
+                        continue_on_error,
+                        trace_out.as_deref(),
+                    )
+                    .await;
+                    let stop_res = match &record_video {
+                        Some(video_out) => Some(sess.stop_video_recording(None, video_out).await),
+                        None => None,
+                    };
+                    let mut report = match run_res {
+                        Ok(r) => r,
+                        Err(run_err) => {
+                            if let Some(Ok(outcome)) = stop_res {
+                                eprintln!(
+                                    "Saved test failure video: {} ({} bytes)",
+                                    outcome.path.display(),
+                                    outcome.bytes
+                                );
+                            }
+                            return Err(run_err);
+                        }
+                    };
+                    let mut video_err: Option<anyhow::Error> = None;
+                    if let Some(res) = stop_res {
+                        match res {
+                            Ok(outcome) => {
+                                report.video_path = Some(outcome.path);
+                                report.video_bytes = Some(outcome.bytes);
+                            }
+                            Err(e) => {
+                                report.video_error = Some(e.to_string());
+                                video_err = Some(e);
+                            }
+                        }
+                    }
+                    print_suite_report(mode, "test", &report)?;
+                    if !report.ok {
+                        bail!(
+                            "test suite {:?} failed ({}/{} steps failed)",
+                            report.name,
+                            report.failed,
+                            report.steps.len()
                         );
                     }
-                    return Err(run_err);
-                }
-            };
-            let mut video_err: Option<anyhow::Error> = None;
-            if let Some(res) = stop_res {
-                match res {
-                    Ok(outcome) => {
-                        report.video_path = Some(outcome.path);
-                        report.video_bytes = Some(outcome.bytes);
-                    }
-                    Err(e) => {
-                        report.video_error = Some(e.to_string());
-                        video_err = Some(e);
+                    if let Some(e) = video_err {
+                        return Err(e);
                     }
                 }
-            }
-            print_suite_report(mode, "test", &report)?;
-            if !report.ok {
-                bail!(
-                    "test suite {:?} failed ({}/{} steps failed)",
-                    report.name,
-                    report.failed,
-                    report.steps.len()
-                );
-            }
-            if let Some(e) = video_err {
-                return Err(e);
             }
         }
         Commands::Swipe {
@@ -4060,6 +4190,7 @@ async fn run_cli_command(
                 video_mode,
                 ..WatchServerConfig::default()
             }
+            .with_initial_display(sess.active_display_id())
             .with_clearinghouse_status(ch_provider);
 
             if video_mode == WatchVideoMode::WebPOnly {
@@ -4071,92 +4202,83 @@ async fn run_cli_command(
                 } else {
                     30
                 };
-                let stream_cfg = VideoStreamConfig {
-                    display_id: sess.active_display_id(),
-                    max_width: max_dimension.clamp(240, 1920),
-                    max_fps: h264_fps,
-                    bit_rate_bps: 4_000_000,
-                };
+                let h264_max_width = max_dimension.clamp(240, 1920);
+                let mut display_rx = handle.subscribe_display();
+                let initial_display = *display_rx.borrow_and_update();
 
-                let mut video_started = false;
-                let mut pump_stop_tx: Option<watch::Sender<bool>> = None;
-                let mut pump_task: Option<tokio::task::JoinHandle<()>> = None;
-
-                match dev.start_video_stream(&stream_cfg).await {
-                    Ok(()) => {
-                        video_started = true;
-                        match dev.connect_video_stream().await {
-                            Ok(mut vid_stream) => {
-                                let (stop_tx, mut stop_rx) = watch::channel(false);
-                                let pump_handle = handle.clone();
-                                let task = tokio::spawn(async move {
-                                    loop {
-                                        tokio::select! {
-                                            biased;
-                                            changed = stop_rx.changed() => {
-                                                if changed.is_err() || *stop_rx.borrow() {
-                                                    break;
-                                                }
-                                            }
-                                            pkt = Pmv1Packet::read_async(&mut vid_stream) => {
-                                                match pkt {
-                                                    Ok(p) => {
-                                                        pump_handle.push_video_packet(p).await;
-                                                    }
-                                                    Err(_) => break,
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                                pump_stop_tx = Some(stop_tx);
-                                pump_task = Some(task);
+                let (mut video_started, mut pump_stop_tx, mut pump_task) =
+                    match start_watch_h264_pump(
+                        &dev,
+                        &handle,
+                        initial_display,
+                        h264_max_width,
+                        h264_fps,
+                    )
+                    .await
+                    {
+                        Ok((tx, task)) => (true, Some(tx), Some(task)),
+                        Err(e) => {
+                            if video_mode == WatchVideoMode::H264Preferred {
+                                handle.shutdown();
+                                let _ = server_task.await;
+                                bail!("{e}");
                             }
-                            Err(e) => {
-                                let _ = dev.stop_video_stream().await;
-                                video_started = false;
-                                if video_mode == WatchVideoMode::H264Preferred {
-                                    handle.shutdown();
-                                    let _ = server_task.await;
-                                    bail!("failed to connect hardware H.264 stream: {e}");
-                                }
-                                eprintln!(
-                                    "[papz-mobile] H.264 video stream connect failed ({e}); falling back to WebP watch mode"
-                                );
-                            }
+                            eprintln!(
+                                "[papz-mobile] H.264 video stream unavailable ({e}); falling back to WebP watch mode"
+                            );
+                            (false, None, None)
                         }
-                    }
-                    Err(e) => {
-                        if video_mode == WatchVideoMode::H264Preferred {
+                    };
+
+                // Wait for watch server exit, SIGINT/SIGTERM, or live display tab switches so
+                // `papz-video-mirror` always restarts onto the chosen display and tears down cleanly.
+                let server_res = loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut server_task => break res,
+                        _ = wait_shutdown_signal() => {
                             handle.shutdown();
-                            let _ = server_task.await;
-                            bail!("failed to start hardware H.264 stream: {e}");
+                            break server_task.await;
                         }
-                        eprintln!(
-                            "[papz-mobile] H.264 video stream unavailable ({e}); falling back to WebP watch mode"
-                        );
-                    }
-                }
-
-                // Wait for either the watch server task to exit or SIGINT/SIGTERM so
-                // `stop_video_stream()` always tears down `papz-video-mirror` cleanly.
-                let server_res = tokio::select! {
-                    biased;
-                    res = &mut server_task => res,
-                    _ = wait_shutdown_signal() => {
-                        handle.shutdown();
-                        server_task.await
+                        changed = display_rx.changed() => {
+                            if changed.is_err() {
+                                break server_task.await;
+                            }
+                            let next_display = *display_rx.borrow_and_update();
+                            stop_watch_h264_pump(
+                                &dev,
+                                video_started,
+                                pump_stop_tx.take(),
+                                pump_task.take(),
+                            )
+                            .await;
+                            video_started = false;
+                            handle.reset_video_stream_state().await;
+                            match start_watch_h264_pump(
+                                &dev,
+                                &handle,
+                                next_display,
+                                h264_max_width,
+                                h264_fps,
+                            )
+                            .await
+                            {
+                                Ok((tx, task)) => {
+                                    video_started = true;
+                                    pump_stop_tx = Some(tx);
+                                    pump_task = Some(task);
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[papz-mobile] H.264 stream restart for display {:?} failed ({e}); WebP fallback active",
+                                        next_display
+                                    );
+                                }
+                            }
+                        }
                     }
                 };
-                if let Some(tx) = pump_stop_tx {
-                    let _ = tx.send(true);
-                }
-                if video_started {
-                    let _ = dev.stop_video_stream().await;
-                }
-                if let Some(task) = pump_task {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), task).await;
-                }
+                stop_watch_h264_pump(&dev, video_started, pump_stop_tx, pump_task).await;
                 match server_res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return Err(e.into()),
@@ -5099,7 +5221,18 @@ fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)
         Commands::Audit { package, .. } => Some(("audit", package.clone())),
         Commands::VisualRegression { .. } => Some(("diff", None)),
         Commands::Batch { package, .. } => Some(("batch", package.clone())),
-        Commands::Test { package, .. } => Some(("test", package.clone())),
+        Commands::Test {
+            package,
+            parallel_tabs,
+            extra_files,
+            ..
+        } => {
+            if *parallel_tabs && !extra_files.is_empty() {
+                None
+            } else {
+                Some(("test", package.clone()))
+            }
+        }
         Commands::FlutterTree { .. } | Commands::FlutterReload { .. } => Some(("flutter", None)),
         Commands::RecordVideo { .. } => Some(("record", None)),
         Commands::Replay { .. } => Some(("replay", None)),
@@ -5429,6 +5562,8 @@ async fn run_ch_command(
                 host: broker::resolve_client_host(client.endpoint()),
                 ttl_secs: Some(ttl.unwrap_or(cfg.clearinghouse.default_ttl_secs)),
                 display_id: None,
+                tab_name: None,
+                keep_alive: false,
             };
 
             let wait_secs = wait.unwrap_or(cfg.clearinghouse.wait_timeout_secs);
@@ -5524,6 +5659,9 @@ async fn run_ch_command(
                 }
             }
         }
+        ClearingHouseCmd::Tab { action } => {
+            run_ch_tab_command(cfg, global_serial, ch_opts, action, mode).await?;
+        }
         ClearingHouseCmd::Stop => {
             let endpoint = broker::resolve_broker_endpoint(
                 &cfg.clearinghouse,
@@ -5549,6 +5687,614 @@ async fn run_ch_command(
                     )?;
                 }
                 Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn start_watch_h264_pump(
+    dev: &papz_mobile_adb::AndroidDevice,
+    handle: &WatchHandle,
+    display_id: Option<u32>,
+    max_width: u32,
+    max_fps: u32,
+) -> Result<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
+    let stream_cfg = VideoStreamConfig {
+        display_id,
+        max_width,
+        max_fps,
+        bit_rate_bps: 4_000_000,
+    };
+    dev.start_video_stream(&stream_cfg)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to start hardware H.264 stream: {e}"))?;
+    let mut vid_stream = match dev.connect_video_stream().await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = dev.stop_video_stream().await;
+            bail!("failed to connect hardware H.264 stream: {e}");
+        }
+    };
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let pump_handle = handle.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                pkt = Pmv1Packet::read_async(&mut vid_stream) => {
+                    match pkt {
+                        Ok(p) => {
+                            pump_handle.push_video_packet(p).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+    Ok((stop_tx, task))
+}
+
+async fn stop_watch_h264_pump(
+    dev: &papz_mobile_adb::AndroidDevice,
+    video_started: bool,
+    pump_stop_tx: Option<watch::Sender<bool>>,
+    pump_task: Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(tx) = pump_stop_tx {
+        let _ = tx.send(true);
+    }
+    if video_started {
+        let _ = dev.stop_video_stream().await;
+    }
+    if let Some(task) = pump_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), task).await;
+    }
+}
+
+async fn run_parallel_tab_suites(
+    base_sess: &MobileSession,
+    suite_files: &[PathBuf],
+    package_fallback: Option<&str>,
+    ch_opts: &broker::CliBrokerOptions,
+    continue_on_error: bool,
+    trace_out: Option<&std::path::Path>,
+    mode: OutputMode,
+) -> Result<()> {
+    // 1. Load every TOML suite upfront and verify each has a target package for VD isolation.
+    let mut loaded_entries: Vec<(usize, PathBuf, suite::TestSuiteFile, String)> =
+        Vec::with_capacity(suite_files.len());
+    for (idx, path) in suite_files.iter().enumerate() {
+        let loaded = suite::load_toml_suite(path)?;
+        let pkg = loaded
+            .suite
+            .package
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| package_fallback.map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                ch_opts
+                    .ch_package
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "parallel-tabs suite {} requires `package` in [suite] or `--package`",
+                    path.display()
+                )
+            })?
+            .to_string();
+        loaded_entries.push((idx, path.clone(), loaded, pkg));
+    }
+
+    // 2. Resolve target online device serial once upfront outside any task.
+    let target_serial = resolve_broker_target_serial(base_sess, base_sess.active_serial())
+        .await
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no online Android device found for `test --parallel-tabs` (pass --serial)"
+            )
+        })?;
+
+    // 3. Fan out suites concurrently via tokio::task::JoinSet on isolated virtual displays.
+    let mut join_set: tokio::task::JoinSet<(usize, PathBuf, Result<suite::SuiteReport>)> =
+        tokio::task::JoinSet::new();
+    let ch_cfg = base_sess.config.clearinghouse.clone();
+    let base_opts = ch_opts.clone();
+    let read_only = base_sess.policy.read_only;
+
+    for (idx, path, loaded, pkg) in loaded_entries {
+        let mut tab_sess = base_sess.fork_for_tab(None)?;
+        tab_sess.set_preferred_serial(target_serial.clone());
+        let serial_owned = target_serial.clone();
+        let ch_cfg_owned = ch_cfg.clone();
+        let mut opts_owned = base_opts.clone();
+        opts_owned.tab_name = None;
+        opts_owned.lease_id = None;
+        opts_owned.exclusive = false;
+        let suite_trace = trace_out.map(|base_trace| {
+            if suite_files.len() == 1 {
+                base_trace.to_path_buf()
+            } else {
+                let stem = base_trace
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("trace");
+                let ext = base_trace
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("papztrace");
+                base_trace.with_file_name(format!("{stem}-tab{}.{ext}", idx + 1))
+            }
+        });
+
+        join_set.spawn(async move {
+            let res: Result<suite::SuiteReport> = async {
+                let mut lease = broker::CliBrokerLease::acquire(
+                    &ch_cfg_owned,
+                    &opts_owned,
+                    &serial_owned,
+                    "test",
+                    Some(&pkg),
+                    None,
+                )
+                .await?;
+                let mut created_vd: Option<u32> = None;
+                let run_res = async {
+                    if !read_only {
+                        let spec = broker::default_auto_virtual_display_spec(&ch_cfg_owned, &pkg);
+                        let did = tab_sess
+                            .create_virtual_display(Some(&serial_owned), &spec, true)
+                            .await?;
+                        created_vd = Some(did);
+                        if let Some(l) = lease.as_mut() {
+                            let _ = l.attach_display(did).await;
+                        }
+                    }
+                    suite::run_test_suite_with_base_dir(
+                        &mut tab_sess,
+                        &loaded,
+                        path.parent(),
+                        Some(&path),
+                        continue_on_error,
+                        suite_trace.as_deref(),
+                    )
+                    .await
+                }
+                .await;
+
+                // Always destroy virtual display BEFORE releasing the Clearing House lease.
+                if let Some(did) = created_vd {
+                    let _ = tab_sess
+                        .destroy_virtual_display(Some(&serial_owned), did)
+                        .await;
+                }
+                if let Some(l) = lease {
+                    let _ = l.release().await;
+                }
+                run_res
+            }
+            .await;
+            (idx, path, res)
+        });
+    }
+
+    let mut outcomes: Vec<(usize, PathBuf, Result<suite::SuiteReport>)> =
+        Vec::with_capacity(suite_files.len());
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(item) => outcomes.push(item),
+            Err(join_err) => bail!("parallel-tabs suite task panicked: {join_err}"),
+        }
+    }
+    outcomes.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut reports = Vec::with_capacity(outcomes.len());
+    let mut errors = Vec::new();
+    for (_, path, res) in outcomes {
+        match res {
+            Ok(r) => reports.push(r),
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+
+    match mode {
+        OutputMode::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "parallel_tabs": true,
+                    "device_serial": target_serial,
+                    "ok": errors.is_empty() && reports.iter().all(|r| r.ok),
+                    "suites": reports,
+                    "errors": errors,
+                }))?
+            );
+        }
+        OutputMode::Ai | OutputMode::Human => {
+            for r in &reports {
+                print_suite_report(mode, "test", r)?;
+            }
+            for e in &errors {
+                eprintln!("[papz-mobile test --parallel-tabs] error: {e}");
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!(
+            "parallel-tabs run had {} suite execution error(s): {}",
+            errors.len(),
+            errors.join("; ")
+        );
+    }
+    let failed_suites: Vec<&str> = reports
+        .iter()
+        .filter(|r| !r.ok)
+        .map(|r| r.name.as_str())
+        .collect();
+    if !failed_suites.is_empty() {
+        bail!(
+            "parallel-tabs failed in {} suite(s): {}",
+            failed_suites.len(),
+            failed_suites.join(", ")
+        );
+    }
+    Ok(())
+}
+
+async fn run_ch_tab_command(
+    cfg: &MobileConfig,
+    global_serial: Option<&str>,
+    ch_opts: &broker::CliBrokerOptions,
+    action: ClearingHouseTabCmd,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        ClearingHouseTabCmd::Open {
+            name,
+            package,
+            device,
+            size,
+            dpi,
+            ttl,
+            wait,
+            launch,
+            label,
+        } => {
+            let tab_name = validate_tab_name(&name).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if tab_name == session::DEFAULT_TAB_NAME {
+                bail!(
+                    "tab name '{}' is reserved for physical Display 0",
+                    session::DEFAULT_TAB_NAME
+                );
+            }
+            let pkg = package.trim();
+            if pkg.is_empty() {
+                bail!("`ch tab open` requires a non-empty --package");
+            }
+            let size_override = match size.as_deref() {
+                Some(raw) => Some(broker::parse_vd_size_wxh(raw)?),
+                None => None,
+            };
+            let spec = broker::build_tab_virtual_display_spec(
+                &cfg.clearinghouse,
+                &tab_name,
+                size_override,
+                dpi,
+            )?;
+
+            let serial = match device.as_deref().or(global_serial) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    let adb = AdbClient::from_config(&cfg.adb);
+                    let devices = adb.list_devices().await?;
+                    let online: Vec<_> = devices
+                        .into_iter()
+                        .filter(|d| d.state == DeviceState::Online)
+                        .collect();
+                    match online.len() {
+                        0 => bail!("no online Android devices found; pass --device <serial>"),
+                        1 => online[0].serial.clone(),
+                        n => {
+                            let list = online
+                                .iter()
+                                .map(|d| d.serial.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            bail!("{n} online devices connected ({list}); specify --device <serial>")
+                        }
+                    }
+                }
+            };
+
+            let client = broker::connect_broker(
+                &cfg.clearinghouse,
+                ch_opts.broker.as_deref(),
+                ch_opts.broker_token.as_deref(),
+                ch_opts.broker_pin.as_deref(),
+                true,
+            )
+            .await?;
+
+            // Warm tabs set `keep_alive: true` and `pid: None` so the lease persists after CLI exit
+            // until explicitly closed (`ch tab close`) or TTL expiry.
+            let slot_mode = SlotMode::VirtualDisplay {
+                package: pkg.to_string(),
+            };
+            let mode_label = slot_mode.short_label();
+            let req = ClaimRequest {
+                device_serial: serial.clone(),
+                mode: slot_mode,
+                priority: ch_opts.priority,
+                agent_id: broker::resolve_default_agent_id(ch_opts.agent_id.as_deref()),
+                label: label.unwrap_or_else(|| format!("tab:{tab_name}")),
+                pid: None,
+                host: broker::resolve_client_host(client.endpoint()),
+                ttl_secs: Some(ttl.unwrap_or(cfg.clearinghouse.default_ttl_secs)),
+                display_id: None,
+                tab_name: Some(tab_name.clone()),
+                keep_alive: true,
+            };
+
+            let wait_secs = wait.unwrap_or(cfg.clearinghouse.wait_timeout_secs);
+            let mut last_pos: Option<usize> = None;
+            let mut guard = ClearingHouseLeaseGuard::acquire(
+                client,
+                req,
+                std::time::Duration::from_secs(wait_secs),
+                |pos, _blockers| {
+                    if last_pos != Some(pos) {
+                        last_pos = Some(pos);
+                        eprintln!(
+                            "[papz-mobile ch] queued #{pos} on {serial} ({mode_label}) for tab '{tab_name}' — waiting..."
+                        );
+                    }
+                },
+            )
+            .await?;
+
+            let mut sess = MobileSession::new(cfg.clone(), Some(serial.clone()))?;
+            sess.set_broker_managed(true);
+            let display_id = match sess.create_virtual_display(Some(&serial), &spec, true).await {
+                Ok(did) => did,
+                Err(err) => {
+                    let _ = guard.release().await;
+                    return Err(err);
+                }
+            };
+
+            if let Err(err) = guard.attach_display(display_id).await {
+                let _ = sess.destroy_virtual_display(Some(&serial), display_id).await;
+                let _ = guard.release().await;
+                return Err(anyhow::anyhow!(
+                    "failed to attach display {display_id} to warm tab '{tab_name}': {err}"
+                ));
+            }
+
+            let mut launch_output: Option<String> = None;
+            let mut launch_error: Option<String> = None;
+            if launch {
+                match sess.launch(Some(&serial), Some(pkg), None, None).await {
+                    Ok(out) => launch_output = Some(out),
+                    Err(err) => {
+                        eprintln!(
+                            "[papz-mobile ch] warning: launch of {pkg} on tab '{tab_name}' (vd:{display_id}) failed: {err}"
+                        );
+                        launch_error = Some(err.to_string());
+                    }
+                }
+            }
+
+            // Detach guard so Drop does NOT release the warm tab lease on CLI exit.
+            let lease = guard.detach();
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "tab_name": tab_name,
+                        "device_serial": lease.device_serial,
+                        "package": pkg,
+                        "display_id": display_id,
+                        "width": spec.width,
+                        "height": spec.height,
+                        "dpi": spec.density_dpi,
+                        "launch_output": launch_output,
+                        "launch_error": launch_error,
+                        "lease": lease,
+                    }))?
+                ),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=ch-tab-open tab={} dev={} vd={} pkg={} lease={} size={}x{}@{} ttl={}s keep_alive=true",
+                    sanitize_field(&tab_name),
+                    sanitize_field(&lease.device_serial),
+                    display_id,
+                    sanitize_field(pkg),
+                    sanitize_field(&lease.lease_id),
+                    spec.width,
+                    spec.height,
+                    spec.density_dpi,
+                    lease.ttl_secs,
+                ),
+                OutputMode::Human => {
+                    println!(
+                        "Opened warm tab '{}' on {} (vd:{}, {}x{}@{}dpi)",
+                        tab_name,
+                        lease.device_serial,
+                        display_id,
+                        spec.width,
+                        spec.height,
+                        spec.density_dpi
+                    );
+                    println!("  package: {}", pkg);
+                    println!(
+                        "  lease:   {} (ttl={}s, keep_alive=true)",
+                        lease.lease_id, lease.ttl_secs
+                    );
+                    println!("  use:     papz-mobile --tab {} snap", tab_name);
+                }
+            }
+        }
+        ClearingHouseTabCmd::List { device } => {
+            let filter = device.as_deref().or(global_serial);
+            let endpoint = broker::resolve_broker_endpoint(
+                &cfg.clearinghouse,
+                ch_opts.broker.as_deref(),
+                ch_opts.broker_token.as_deref(),
+                ch_opts.broker_pin.as_deref(),
+            )?;
+            let is_unix = matches!(endpoint, BrokerEndpoint::Unix(_));
+            let client = ClearingHouseClient::new(endpoint);
+            let tabs = match client.list_tabs(filter).await {
+                Ok(t) => t,
+                Err(ref err) if is_unix && broker::is_local_broker_not_running(err) => Vec::new(),
+                Err(err) => return Err(err.into()),
+            };
+
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "count": tabs.len(),
+                        "tabs": tabs,
+                    }))?
+                ),
+                OutputMode::Ai => {
+                    println!("@papz-mobile cmd=ch-tab-list count={}", tabs.len());
+                    println!(
+                        "#tabs[{}/{}]\ttab\tdev\tvd\tmode\tlease\tttl_s\tkeep_alive",
+                        tabs.len(),
+                        tabs.len()
+                    );
+                    for t in &tabs {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                            sanitize_field(t.tab_name.as_deref().unwrap_or("-")),
+                            sanitize_field(&t.device_serial),
+                            t.display_id
+                                .map(|d| d.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            sanitize_field(&t.mode.short_label()),
+                            sanitize_field(&t.lease_id),
+                            t.ttl_secs,
+                            t.keep_alive,
+                        );
+                    }
+                }
+                OutputMode::Human => {
+                    if tabs.is_empty() {
+                        println!("No active named VirtualDisplay tabs.");
+                    } else {
+                        println!("Active Clearing House tabs ({}):", tabs.len());
+                        for t in &tabs {
+                            println!(
+                                "  {:<16} dev={} vd={} mode={} lease={} ttl={}s keep_alive={}",
+                                t.tab_name.as_deref().unwrap_or("-"),
+                                t.device_serial,
+                                t.display_id
+                                    .map(|d| d.to_string())
+                                    .unwrap_or_else(|| "-".to_string()),
+                                t.mode.short_label(),
+                                t.lease_id,
+                                t.ttl_secs,
+                                t.keep_alive,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        ClearingHouseTabCmd::Close { name, device } => {
+            let tab_name = validate_tab_name(&name).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let filter = device.as_deref().or(global_serial);
+            let client = broker::connect_broker(
+                &cfg.clearinghouse,
+                ch_opts.broker.as_deref(),
+                ch_opts.broker_token.as_deref(),
+                ch_opts.broker_pin.as_deref(),
+                false,
+            )
+            .await?;
+            let lease = client.lookup_tab(&tab_name, filter).await?;
+
+            // Always destroy the attached virtual display BEFORE releasing the Clearing House lease.
+            let mut display_destroyed = false;
+            let mut destroy_error: Option<String> = None;
+            if let Some(did) = lease.display_id {
+                let dev = AdbClient::from_config(&cfg.adb).device(&lease.device_serial);
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    dev.destroy_virtual_display(did),
+                )
+                .await
+                {
+                    Ok(Ok(())) => display_destroyed = true,
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[papz-mobile ch] warning: failed to destroy virtual display {did} on {} for tab '{tab_name}': {e}",
+                            lease.device_serial
+                        );
+                        destroy_error = Some(e.to_string());
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "[papz-mobile ch] warning: timed out destroying virtual display {did} on {} for tab '{tab_name}'",
+                            lease.device_serial
+                        );
+                        destroy_error = Some("timed out destroying virtual display".to_string());
+                    }
+                }
+            }
+
+            let (released, promoted_count) = client.release(&lease.lease_id).await?;
+            match mode {
+                OutputMode::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "tab_name": tab_name,
+                        "display_id": lease.display_id,
+                        "display_destroyed": display_destroyed,
+                        "destroy_error": destroy_error,
+                        "released": released,
+                        "promoted_count": promoted_count,
+                    }))?
+                ),
+                OutputMode::Ai => println!(
+                    "@papz-mobile cmd=ch-tab-close tab={} dev={} vd={} destroyed={} lease={} held_ms={} promoted={}",
+                    sanitize_field(&tab_name),
+                    sanitize_field(&released.device_serial),
+                    lease
+                        .display_id
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    display_destroyed,
+                    sanitize_field(&released.lease_id),
+                    released.held_ms,
+                    promoted_count,
+                ),
+                OutputMode::Human => {
+                    println!(
+                        "Closed tab '{}' on {} (vd={}, destroyed={}, lease={}, promoted={} queued)",
+                        tab_name,
+                        released.device_serial,
+                        lease
+                            .display_id
+                            .map(|d| d.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        display_destroyed,
+                        released.lease_id,
+                        promoted_count,
+                    );
+                }
             }
         }
     }
@@ -7819,6 +8565,103 @@ mod tests {
                         .is_ok()
                 );
                 assert!(Cli::try_parse_from(["papz-mobile", "ch", "stop"]).is_ok());
+
+                // 3b. Warm named tab CLI subcommands (`ch tab open|list|close`), `--tab`, and `test --parallel-tabs`.
+                let tab_open = Cli::try_parse_from([
+                    "papz-mobile",
+                    "ch",
+                    "tab",
+                    "open",
+                    "--name",
+                    "work-1",
+                    "--package",
+                    "com.example.work",
+                    "--size",
+                    "720x1600",
+                    "--dpi",
+                    "320",
+                    "--ttl",
+                    "600",
+                    "--launch",
+                ])
+                .expect("parse ch tab open");
+                assert!(classify_cli_command(&tab_open.command).is_none());
+                match tab_open.command {
+                    Commands::Ch {
+                        action:
+                            ClearingHouseCmd::Tab {
+                                action:
+                                    ClearingHouseTabCmd::Open {
+                                        name,
+                                        package,
+                                        size,
+                                        dpi,
+                                        ttl,
+                                        launch,
+                                        ..
+                                    },
+                            },
+                    } => {
+                        assert_eq!(name, "work-1");
+                        assert_eq!(package, "com.example.work");
+                        assert_eq!(size.as_deref(), Some("720x1600"));
+                        assert_eq!(dpi, Some(320));
+                        assert_eq!(ttl, Some(600));
+                        assert!(launch);
+                    }
+                    other => panic!("unexpected ch tab open parse: {other:?}"),
+                }
+
+                assert!(Cli::try_parse_from(["papz-mobile", "ch", "tab", "list", "--ai"]).is_ok());
+                assert!(
+                    Cli::try_parse_from(["papz-mobile", "ch", "tab", "close", "work-1", "--json"])
+                        .is_ok()
+                );
+
+                let with_tab = Cli::try_parse_from(["papz-mobile", "--tab", "work-1", "snap"])
+                    .expect("parse global --tab");
+                assert_eq!(with_tab.tab.as_deref(), Some("work-1"));
+
+                let watch_with_tab =
+                    Cli::try_parse_from(["papz-mobile", "--tab", "work-1", "watch"])
+                        .expect("parse --tab with watch");
+                assert_eq!(watch_with_tab.tab.as_deref(), Some("work-1"));
+                assert!(matches!(watch_with_tab.command, Commands::Watch { .. }));
+
+                // `--tab` conflicts with `--lease`.
+                assert!(Cli::try_parse_from([
+                    "papz-mobile",
+                    "--tab",
+                    "work-1",
+                    "--lease",
+                    "lease_1",
+                    "snap"
+                ])
+                .is_err());
+
+                // Multi-suite `test --parallel-tabs` parses cleanly and bypasses top-level ExclusiveDevice check-in.
+                let parallel_test = Cli::try_parse_from([
+                    "papz-mobile",
+                    "test",
+                    "suite_a.toml",
+                    "suite_b.toml",
+                    "--parallel-tabs",
+                ])
+                .expect("parse test --parallel-tabs");
+                assert!(classify_cli_command(&parallel_test.command).is_none());
+                match parallel_test.command {
+                    Commands::Test {
+                        file,
+                        extra_files,
+                        parallel_tabs,
+                        ..
+                    } => {
+                        assert_eq!(file, PathBuf::from("suite_a.toml"));
+                        assert_eq!(extra_files, vec![PathBuf::from("suite_b.toml")]);
+                        assert!(parallel_tabs);
+                    }
+                    other => panic!("unexpected parallel test parse: {other:?}"),
+                }
 
                 // 4. Offline/meta commands and `watch` bypass broker check-in.
                 for argv in [

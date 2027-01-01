@@ -4,14 +4,16 @@
 //! Supports modular `--caps` profiles (`core` = 20 tools by default, plus opt-in `device`,
 //! `flutter`, `webview`, `media`, `perf`, or `all` = 47 tools) and `--mode code` (2-tool batch profile).
 
+use crate::broker::build_tab_virtual_display_spec;
 use crate::session::{
     inspect_ios_ddi_status, inspect_ios_device_info, parse_ios_runner_client, run_fleet_suites,
     AudioCaptureRequest, AudioRouteKind, DeviceSimulateAction, FleetRunMode, FleetRunOptions,
-    MobileSession, VoiceSpeakRequest,
+    MobileSession, TabState, VoiceSpeakRequest, DEFAULT_TAB_NAME,
 };
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use papz_mobile_adb::{AdbClient, AudioUsage};
+use papz_mobile_core::clearinghouse::validate_tab_name;
 use papz_mobile_core::{
     classify_operation, default_broker_socket_path, default_fleet_lock_dir,
     default_lease_store_path, format_broker_status_ai, format_lease_ai, list_active_locks,
@@ -30,12 +32,14 @@ use papz_mobile_proto::{
 use papz_mobile_ui::{format_snapshot, CompactDelta, UiSelector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 pub const SERVER_NAME: &str = "papz-mobile";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -188,6 +192,15 @@ impl JsonRpcResponse {
     }
 }
 
+/// Bound named VirtualDisplay workspace owned by this MCP server session.
+#[derive(Debug)]
+struct McpTabBinding {
+    lease: ClearingHouseLeaseGuard,
+    display_id: Option<u32>,
+    package: Option<String>,
+    device_serial: String,
+}
+
 /// Per-server Clearing House broker state held alongside `MobileSession`.
 ///
 /// Protected by its own `Mutex` so we NEVER hold the `MobileSession` mutex while waiting
@@ -196,10 +209,18 @@ impl JsonRpcResponse {
 struct McpBrokerState {
     /// Optional sticky session lease acquired via `mobile_clearinghouse(action="claim")`.
     sticky_lease: Option<ClearingHouseLeaseGuard>,
+    /// Named VirtualDisplay tab workspaces bound via `mobile_clearinghouse(action="tab_open")`.
+    tabs: HashMap<String, McpTabBinding>,
     /// Last explicitly selected or targeted device serial in this MCP session.
     last_serial: Option<String>,
     /// Optional broker endpoint override (used by unit tests to target a temporary broker).
     endpoint_override: Option<BrokerEndpoint>,
+}
+
+impl McpBrokerState {
+    fn has_active_lease(&self) -> bool {
+        self.sticky_lease.is_some() || !self.tabs.is_empty()
+    }
 }
 
 async fn release_sticky_lease(broker_state: &Arc<Mutex<McpBrokerState>>) {
@@ -210,6 +231,39 @@ async fn release_sticky_lease(broker_state: &Arc<Mutex<McpBrokerState>>) {
     if let Some(g) = guard {
         let _ = g.release().await;
     }
+}
+
+/// Destroys all open MCP tab virtual displays BEFORE releasing their leases, then releases any
+/// sticky session lease. Called on MCP server shutdown (EOF, SIGINT/SIGTERM, or error).
+async fn cleanup_broker_state(
+    session: &Arc<Mutex<MobileSession>>,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
+) {
+    let adb_cfg = { session.lock().await.config.adb.clone() };
+    let (tabs, sticky) = {
+        let mut st = broker_state.lock().await;
+        let drained: Vec<(String, McpTabBinding)> = st.tabs.drain().collect();
+        (drained, st.sticky_lease.take())
+    };
+
+    let adb = AdbClient::from_config(&adb_cfg);
+    for (tab_name, binding) in tabs {
+        if let Some(did) = binding.display_id {
+            let dev = adb.device(&binding.device_serial);
+            let _ = Box::pin(tokio::time::timeout(
+                Duration::from_secs(5),
+                dev.destroy_virtual_display(did),
+            ))
+            .await;
+        }
+        let _ = Box::pin(binding.lease.release()).await;
+        session.lock().await.remove_tab(&tab_name);
+    }
+
+    if let Some(g) = sticky {
+        let _ = Box::pin(g.release()).await;
+    }
+    session.lock().await.set_broker_managed(false);
 }
 
 /// Runs the stdio JSON-RPC 2.0 MCP server loop until EOF or SIGINT/SIGTERM.
@@ -259,9 +313,8 @@ pub async fn run_stdio_server(
     }
     .await;
 
-    // Always release any held sticky session lease cleanly on EOF, SIGINT/SIGTERM, or I/O error.
-    release_sticky_lease(&broker_state).await;
-    session.lock().await.set_broker_managed(false);
+    // Always destroy open tab virtual displays BEFORE releasing leases on EOF/SIGINT/SIGTERM.
+    cleanup_broker_state(&session, &broker_state).await;
     loop_res
 }
 
@@ -303,12 +356,29 @@ async fn handle_raw_frame(
     caps: McpCapabilities,
 ) -> Option<JsonRpcResponse> {
     let broker_state = Arc::new(Mutex::new(McpBrokerState::default()));
-    let res = handle_raw_frame_with_broker(raw, session, &broker_state, mode, caps).await;
-    release_sticky_lease(&broker_state).await;
+    let res =
+        Box::pin(handle_raw_frame_with_broker(raw, session, &broker_state, mode, caps)).await;
+    Box::pin(cleanup_broker_state(session, &broker_state)).await;
     res
 }
 
-async fn handle_raw_frame_with_broker(
+fn handle_raw_frame_with_broker<'a>(
+    raw: &'a str,
+    session: &'a Arc<Mutex<MobileSession>>,
+    broker_state: &'a Arc<Mutex<McpBrokerState>>,
+    mode: McpMode,
+    caps: McpCapabilities,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<JsonRpcResponse>> + Send + 'a>> {
+    Box::pin(handle_raw_frame_with_broker_inner(
+        raw,
+        session,
+        broker_state,
+        mode,
+        caps,
+    ))
+}
+
+async fn handle_raw_frame_with_broker_inner(
     raw: &str,
     session: &Arc<Mutex<MobileSession>>,
     broker_state: &Arc<Mutex<McpBrokerState>>,
@@ -402,11 +472,16 @@ fn list_tools(mode: McpMode, caps: McpCapabilities) -> Vec<Value> {
             }),
             json!({
                 "name": "mobile_run_batch",
-                "description": "Execute a sequence of papz-mobile tool steps in one round-trip (supports every tool across all capability groups).",
+                "description": "Execute a sequence of papz-mobile tool steps in one round-trip (supports every tool across all capability groups and optional parallel execution across distinct named tabs).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["steps"],
                     "properties": {
+                        "parallel": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Run steps targeting distinct named tabs (or read-only steps) concurrently via isolated per-tab sessions while serializing steps on the same tab or Display 0"
+                        },
                         "steps": {
                             "type": "array",
                             "items": {
@@ -414,6 +489,7 @@ fn list_tools(mode: McpMode, caps: McpCapabilities) -> Vec<Value> {
                                 "required": ["tool"],
                                 "properties": {
                                     "tool": { "type": "string" },
+                                    "tab": { "type": "string", "description": "Optional named VirtualDisplay tab (overrides or sets args.tab)" },
                                     "args": { "type": "object" }
                                 }
                             }
@@ -958,29 +1034,35 @@ fn device_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_clearinghouse",
-            "Coordinate multi-agent device leases via the Papz Clearing House broker: inspect status, claim sticky virtual-display/exclusive/read-only leases, heartbeat, release, or force_release.",
+            "Coordinate multi-agent device leases and named VirtualDisplay workspace tabs via the Papz Clearing House broker: status, claim, heartbeat, release, force_release, tab_open, tab_list, or tab_close.",
             json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "claim", "heartbeat", "release", "force_release"]
+                        "enum": ["status", "claim", "heartbeat", "release", "force_release", "tab_open", "tab_list", "tab_close"]
                     },
-                    "device_serial": { "type": "string", "description": "Target device serial (optional filter for status; auto-resolved if omitted on claim)" },
-                    "package": { "type": "string", "description": "App package for isolated VirtualDisplay slot (action=claim)" },
+                    "device_serial": { "type": "string", "description": "Target device serial (optional filter for status/tab_list; auto-resolved if omitted on claim/tab_open)" },
+                    "tab_name": { "type": "string", "description": "Named VirtualDisplay workspace tab identifier (required for tab_open/tab_close; optional on claim)" },
+                    "package": { "type": "string", "description": "App package for isolated VirtualDisplay slot (action=claim or tab_open)" },
+                    "width": { "type": "integer", "minimum": 128, "maximum": 4096, "description": "Virtual display width in pixels (action=tab_open; defaults to clearinghouse.default_vd_width)" },
+                    "height": { "type": "integer", "minimum": 128, "maximum": 4096, "description": "Virtual display height in pixels (action=tab_open; defaults to clearinghouse.default_vd_height)" },
+                    "dpi": { "type": "integer", "minimum": 72, "maximum": 640, "description": "Virtual display density DPI (action=tab_open; defaults to clearinghouse.default_vd_dpi)" },
+                    "launch": { "type": "boolean", "default": true, "description": "Launch 'package' on the newly created virtual display (action=tab_open)" },
+                    "display_id": { "type": "integer", "minimum": 1, "description": "Optional pre-existing virtual display ID to bind on tab_open instead of creating a new one" },
                     "exclusive": { "type": "boolean", "description": "Force ExclusiveDevice slot (action=claim)" },
                     "read_only": { "type": "boolean", "description": "Acquire ReadOnlyShared telemetry slot (action=claim)" },
-                    "ttl_secs": { "type": "integer", "minimum": 1, "description": "Lease TTL in seconds (action=claim or heartbeat)" },
-                    "wait_secs": { "type": "integer", "minimum": 0, "description": "Max queue wait timeout in seconds (action=claim)" },
+                    "ttl_secs": { "type": "integer", "minimum": 1, "description": "Lease TTL in seconds (action=claim, tab_open, or heartbeat)" },
+                    "wait_secs": { "type": "integer", "minimum": 0, "description": "Max queue wait timeout in seconds (action=claim or tab_open)" },
                     "priority": {
                         "type": "string",
                         "enum": ["high", "normal", "low"],
                         "default": "normal",
-                        "description": "Queue priority tier (action=claim)"
+                        "description": "Queue priority tier (action=claim or tab_open)"
                     },
                     "lease_id": { "type": "string", "description": "Explicit lease ID (optional for heartbeat/release when sticky lease is held; required for force_release)" },
-                    "label": { "type": "string", "description": "Human-readable session/task label recorded on the lease (action=claim)" }
+                    "label": { "type": "string", "description": "Human-readable session/task label recorded on the lease (action=claim or tab_open)" }
                 }
             }),
         ),
@@ -1636,7 +1718,15 @@ fn extract_selected_serial(tool_name: &str, blocks: &[Value]) -> Option<String> 
         .map(ToString::to_string)
 }
 
-async fn dispatch_clearinghouse(
+fn dispatch_clearinghouse<'a>(
+    args: &'a Value,
+    session: &'a Arc<Mutex<MobileSession>>,
+    broker_state: &'a Arc<Mutex<McpBrokerState>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Value>>> + Send + 'a>> {
+    Box::pin(dispatch_clearinghouse_inner(args, session, broker_state))
+}
+
+async fn dispatch_clearinghouse_inner(
     args: &Value,
     session: &Arc<Mutex<MobileSession>>,
     broker_state: &Arc<Mutex<McpBrokerState>>,
@@ -1744,7 +1834,24 @@ async fn dispatch_clearinghouse(
 
             // Release any existing sticky lease first to avoid self-deadlock on the same device.
             release_sticky_lease(broker_state).await;
-            session.lock().await.set_broker_managed(false);
+            {
+                let has_lease = broker_state.lock().await.has_active_lease();
+                session.lock().await.set_broker_managed(has_lease);
+            }
+
+            let tab_name = match args
+                .get("tab_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(validate_tab_name(raw).map_err(|e| anyhow!("{e}"))?),
+                None => None,
+            };
+            let keep_alive = args
+                .get("keep_alive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             let req = ClaimRequest {
                 device_serial: device_serial.clone(),
@@ -1756,6 +1863,8 @@ async fn dispatch_clearinghouse(
                 host: resolve_host_for_endpoint(client.endpoint()),
                 ttl_secs,
                 display_id: active_display_id,
+                tab_name,
+                keep_alive,
             };
 
             let guard = if wait_secs == 0 {
@@ -1879,8 +1988,8 @@ async fn dispatch_clearinghouse(
                 client.release(&id).await?
             };
             {
-                let has_sticky = broker_state.lock().await.sticky_lease.is_some();
-                session.lock().await.set_broker_managed(has_sticky);
+                let has_lease = broker_state.lock().await.has_active_lease();
+                session.lock().await.set_broker_managed(has_lease);
             }
 
             let ai_text = format!(
@@ -1924,8 +2033,8 @@ async fn dispatch_clearinghouse(
             let (released, promoted_count) = client.force_release(id).await?;
             drop(matching_sticky);
             {
-                let has_sticky = broker_state.lock().await.sticky_lease.is_some();
-                session.lock().await.set_broker_managed(has_sticky);
+                let has_lease = broker_state.lock().await.has_active_lease();
+                session.lock().await.set_broker_managed(has_lease);
             }
 
             let ai_text = format!(
@@ -1946,13 +2055,529 @@ async fn dispatch_clearinghouse(
                 }))?),
             ])
         }
+        "tab_open" => {
+            // 1. Validate tab_name and package.
+            let raw_tab = args
+                .get("tab_name")
+                .or_else(|| args.get("tab"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("mobile_clearinghouse tab_open requires 'tab_name'"))?;
+            let tab_name = validate_tab_name(raw_tab).map_err(|e| anyhow!("{e}"))?;
+            if tab_name == DEFAULT_TAB_NAME {
+                bail!("tab_name '{DEFAULT_TAB_NAME}' is reserved for physical Display 0");
+            }
+            let package = args
+                .get("package")
+                .or_else(|| args.get("app_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("mobile_clearinghouse tab_open requires 'package'"))?
+                .to_string();
+
+            if broker_state.lock().await.tabs.contains_key(&tab_name) {
+                bail!(
+                    "tab '{tab_name}' is already open in this MCP session (close it first with action=tab_close)"
+                );
+            }
+
+            let device_serial = resolve_target_serial_for_broker(args, session, broker_state)
+                .await
+                .ok_or_else(|| {
+                    anyhow!(
+                        "mobile_clearinghouse tab_open requires 'device_serial' (no online device auto-discovered)"
+                    )
+                })?;
+
+            let width_arg = args
+                .get("width")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let height_arg = args
+                .get("height")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let size_override = match (width_arg, height_arg) {
+                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), None) => Some((w, ch_cfg.default_vd_height)),
+                (None, Some(h)) => Some((ch_cfg.default_vd_width, h)),
+                (None, None) => None,
+            };
+            let dpi_override = args
+                .get("dpi")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let spec = build_tab_virtual_display_spec(&ch_cfg, &tab_name, size_override, dpi_override)?;
+
+            let priority = match args
+                .get("priority")
+                .and_then(Value::as_str)
+                .unwrap_or("normal")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "high" => QueuePriority::High,
+                "normal" => QueuePriority::Normal,
+                "low" => QueuePriority::Low,
+                other => bail!("invalid priority '{other}' (expected high, normal, or low)"),
+            };
+            let ttl_secs = args
+                .get("ttl_secs")
+                .and_then(Value::as_u64)
+                .or(Some(ch_cfg.default_ttl_secs));
+            let wait_secs = args
+                .get("wait_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(ch_cfg.wait_timeout_secs);
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("mcp-tab:{tab_name}"));
+            let should_launch = args.get("launch").and_then(Value::as_bool).unwrap_or(true);
+            let precreated_display_id = args
+                .get("display_id")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&id| id > 0);
+
+            // 2. Claim named VirtualDisplay lease without holding MobileSession mutex.
+            let req = ClaimRequest {
+                device_serial: device_serial.clone(),
+                mode: SlotMode::VirtualDisplay {
+                    package: package.clone(),
+                },
+                priority,
+                agent_id: resolve_agent_id(),
+                label,
+                pid: Some(std::process::id()),
+                host: resolve_host_for_endpoint(client.endpoint()),
+                ttl_secs,
+                display_id: precreated_display_id,
+                tab_name: Some(tab_name.clone()),
+                keep_alive: false,
+            };
+
+            let mut guard = if wait_secs == 0 {
+                match client.claim(req).await? {
+                    ClaimOutcome::Granted(lease) => ClearingHouseLeaseGuard::new(client, lease),
+                    ClaimOutcome::Queued {
+                        ticket_id,
+                        position,
+                        blocking_leases,
+                    } => {
+                        let _ = client.cancel_ticket(&ticket_id).await;
+                        let blockers: Vec<String> = blocking_leases
+                            .iter()
+                            .map(|l| format!("{}({})", l.lease_id, l.mode.short_label()))
+                            .collect();
+                        bail!(
+                            "device '{device_serial}' slot busy for tab '{tab_name}' (queue pos={position}, blockers=[{}], wait_secs=0)",
+                            blockers.join(", ")
+                        );
+                    }
+                }
+            } else {
+                ClearingHouseLeaseGuard::acquire(
+                    client,
+                    req,
+                    Duration::from_secs(wait_secs),
+                    |_, _| {},
+                )
+                .await?
+            };
+
+            // 3. Provision virtual display via forked session (zero shared session lock held across ADB I/O).
+            let mut forked = { session.lock().await.fork_for_tab(None)? };
+            let (display_id, created_vd) = if let Some(existing_did) = precreated_display_id {
+                forked.set_active_display(Some(existing_did));
+                (existing_did, false)
+            } else {
+                match forked
+                    .create_virtual_display(Some(&device_serial), &spec, true)
+                    .await
+                {
+                    Ok(did) => (did, true),
+                    Err(err) => {
+                        let _ = guard.release().await;
+                        return Err(err);
+                    }
+                }
+            };
+
+            if let Err(err) = guard.attach_display(display_id).await {
+                if created_vd {
+                    let _ = forked
+                        .destroy_virtual_display(Some(&device_serial), display_id)
+                        .await;
+                }
+                let _ = guard.release().await;
+                return Err(anyhow!(
+                    "failed to attach virtual display {display_id} to tab '{tab_name}': {err}"
+                ));
+            }
+
+            // 4. Optionally launch package on the newly attached virtual display.
+            let mut launch_output: Option<String> = None;
+            let mut launch_error: Option<String> = None;
+            if should_launch && created_vd {
+                match forked
+                    .launch(Some(&device_serial), Some(&package), None, None)
+                    .await
+                {
+                    Ok(out) => launch_output = Some(out),
+                    Err(err) => launch_error = Some(err.to_string()),
+                }
+            }
+
+            let lease = guard.lease().clone();
+            {
+                let mut st = broker_state.lock().await;
+                st.tabs.insert(
+                    tab_name.clone(),
+                    McpTabBinding {
+                        lease: guard,
+                        display_id: Some(display_id),
+                        package: Some(package.clone()),
+                        device_serial: device_serial.clone(),
+                    },
+                );
+                st.last_serial = Some(device_serial.clone());
+            }
+            {
+                let mut sess = session.lock().await;
+                sess.merge_tab_state(
+                    &tab_name,
+                    TabState {
+                        active_display_id: Some(display_id),
+                        ..TabState::default()
+                    },
+                );
+                sess.set_broker_managed(true);
+            }
+
+            let ai_text = format!(
+                "tab_open tab={tab_name} dev={device_serial} vd={display_id} pkg={package} lease={} {}x{}@{}",
+                lease.lease_id, spec.width, spec.height, spec.density_dpi
+            );
+            Ok(vec![
+                text_block(ai_text),
+                text_block(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "tab_open",
+                    "tab_name": tab_name,
+                    "device_serial": device_serial,
+                    "package": package,
+                    "display_id": display_id,
+                    "width": spec.width,
+                    "height": spec.height,
+                    "dpi": spec.density_dpi,
+                    "launch_output": launch_output,
+                    "launch_error": launch_error,
+                    "lease": lease
+                }))?),
+            ])
+        }
+        "tab_list" => {
+            let device_serial = args
+                .get("device_serial")
+                .or_else(|| args.get("serial"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tabs = client.list_tabs(device_serial).await?;
+            let local_tabs: HashMap<String, Option<String>> = {
+                let st = broker_state.lock().await;
+                st.tabs
+                    .iter()
+                    .map(|(k, b)| (k.clone(), b.package.clone()))
+                    .collect()
+            };
+
+            let mut ai_lines = vec![format!("@papz-mobile tabs count={}", tabs.len())];
+            let mut entries = Vec::with_capacity(tabs.len());
+            for lease in &tabs {
+                let tname = lease.tab_name.as_deref().unwrap_or("");
+                let local_pkg = local_tabs.get(tname);
+                let bound = local_pkg.is_some();
+                let pkg_display = local_pkg.and_then(|p| p.as_deref());
+                ai_lines.push(format!(
+                    "{}\tdev={}\tvd={}\tmode={}\tlease={}\tkeep_alive={}\tmcp_bound={}",
+                    tname,
+                    lease.device_serial,
+                    lease
+                        .display_id
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    lease.mode.short_label(),
+                    lease.lease_id,
+                    lease.keep_alive,
+                    bound
+                ));
+                entries.push(json!({
+                    "tab_name": lease.tab_name,
+                    "device_serial": lease.device_serial,
+                    "display_id": lease.display_id,
+                    "package": pkg_display,
+                    "mode": lease.mode,
+                    "lease_id": lease.lease_id,
+                    "keep_alive": lease.keep_alive,
+                    "ttl_secs": lease.ttl_secs,
+                    "bound_in_mcp": bound,
+                }));
+            }
+
+            Ok(vec![
+                text_block(ai_lines.join("\n")),
+                text_block(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "tab_list",
+                    "count": tabs.len(),
+                    "tabs": entries
+                }))?),
+            ])
+        }
+        "tab_close" => {
+            let raw_tab = args
+                .get("tab_name")
+                .or_else(|| args.get("tab"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("mobile_clearinghouse tab_close requires 'tab_name'"))?;
+            let tab_name = validate_tab_name(raw_tab).map_err(|e| anyhow!("{e}"))?;
+            let device_serial_filter = args
+                .get("device_serial")
+                .or_else(|| args.get("serial"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let adb_cfg = { session.lock().await.config.adb.clone() };
+            let local_binding = { broker_state.lock().await.tabs.remove(&tab_name) };
+
+            let (display_id, display_destroyed, destroy_error, released, promoted_count) =
+                if let Some(binding) = local_binding {
+                    // Always destroy the virtual display BEFORE releasing the Clearing House lease.
+                    let mut destroyed = false;
+                    let mut destroy_err: Option<String> = None;
+                    if let Some(did) = binding.display_id {
+                        let dev = AdbClient::from_config(&adb_cfg).device(&binding.device_serial);
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            dev.destroy_virtual_display(did),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => destroyed = true,
+                            Ok(Err(e)) => destroy_err = Some(e.to_string()),
+                            Err(_) => destroy_err = Some("timed out destroying virtual display".to_string()),
+                        }
+                    }
+                    let (rel, promoted) = binding.lease.release().await?;
+                    (binding.display_id, destroyed, destroy_err, rel, promoted)
+                } else {
+                    let remote_lease = client.lookup_tab(&tab_name, device_serial_filter).await?;
+                    let mut destroyed = false;
+                    let mut destroy_err: Option<String> = None;
+                    if let Some(did) = remote_lease.display_id {
+                        let dev = AdbClient::from_config(&adb_cfg).device(&remote_lease.device_serial);
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            dev.destroy_virtual_display(did),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => destroyed = true,
+                            Ok(Err(e)) => destroy_err = Some(e.to_string()),
+                            Err(_) => destroy_err = Some("timed out destroying virtual display".to_string()),
+                        }
+                    }
+                    let (rel, promoted) = client.release(&remote_lease.lease_id).await?;
+                    (remote_lease.display_id, destroyed, destroy_err, rel, promoted)
+                };
+
+            {
+                let has_lease = broker_state.lock().await.has_active_lease();
+                let mut sess = session.lock().await;
+                sess.remove_tab(&tab_name);
+                sess.set_broker_managed(has_lease);
+            }
+
+            let ai_text = format!(
+                "tab_close tab={tab_name} dev={} vd={} destroyed={} lease={} promoted={}",
+                released.device_serial,
+                display_id
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                display_destroyed,
+                released.lease_id,
+                promoted_count
+            );
+            Ok(vec![
+                text_block(ai_text),
+                text_block(serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "action": "tab_close",
+                    "tab_name": tab_name,
+                    "display_id": display_id,
+                    "display_destroyed": display_destroyed,
+                    "destroy_error": destroy_error,
+                    "lease": released,
+                    "promoted_count": promoted_count
+                }))?),
+            ])
+        }
         other => Err(anyhow!(
-            "unknown mobile_clearinghouse action '{other}' (expected status, claim, heartbeat, release, or force_release)"
+            "unknown mobile_clearinghouse action '{other}' (expected status, claim, heartbeat, release, force_release, tab_open, tab_list, or tab_close)"
         )),
     }
 }
 
-async fn dispatch_tool(
+fn extract_tab_arg(args: &Value) -> Option<String> {
+    args.get("tab")
+        .or_else(|| args.get("tab_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BatchLane {
+    Tab(String),
+    ReadOnly(usize),
+}
+
+/// Returns the parallel execution lane for a `mobile_run_batch` step, or `None` when the step
+/// must execute as a sequential barrier (Display 0 mutation, exclusive global op, or broker op).
+fn classify_parallel_batch_lane(idx: usize, tool: &str, args: &Value) -> Option<BatchLane> {
+    if matches!(
+        tool,
+        "mobile_clearinghouse" | "mobile_virtual_display" | "mobile_api_search" | "mobile_run_batch"
+    ) {
+        return None;
+    }
+
+    if let Some(tab) = extract_tab_arg(args) {
+        if tab != DEFAULT_TAB_NAME {
+            // Ensure global ExclusiveDevice ops (e.g. install, orientation, network) still act as barriers.
+            let mut probe_args = args.clone();
+            if let Some(obj) = probe_args.as_object_mut() {
+                obj.entry("package".to_string())
+                    .or_insert_with(|| json!("__tab__"));
+            }
+            if matches!(
+                classify_mcp_tool_slot(tool, &probe_args),
+                Some(SlotMode::ExclusiveDevice)
+            ) {
+                return None;
+            }
+            return Some(BatchLane::Tab(tab));
+        }
+    }
+
+    // Unbound (no named tab) steps may run concurrently only when offline or ReadOnlyShared.
+    match classify_mcp_tool_slot(tool, args) {
+        None | Some(SlotMode::ReadOnlyShared) => Some(BatchLane::ReadOnly(idx)),
+        Some(SlotMode::VirtualDisplay { .. } | SlotMode::ExclusiveDevice) => None,
+    }
+}
+
+type BatchStepInput = (usize, String, Value);
+type BatchStepOutput = (usize, String, Vec<Value>);
+
+async fn run_parallel_batch_wave(
+    lanes: BTreeMap<BatchLane, Vec<BatchStepInput>>,
+    session: &Arc<Mutex<MobileSession>>,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
+) -> Result<Vec<BatchStepOutput>> {
+    if lanes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if lanes.len() == 1 {
+        let mut results = Vec::new();
+        for (_, lane_steps) in lanes {
+            for (idx, tool, step_args) in lane_steps {
+                let res =
+                    Box::pin(dispatch_single_tool(&tool, &step_args, session, broker_state))
+                        .await?;
+                results.push((idx, tool, res));
+            }
+        }
+        return Ok(results);
+    }
+
+    let mut join_set: JoinSet<Result<Vec<BatchStepOutput>>> = JoinSet::new();
+    for (lane, lane_steps) in lanes {
+        let sess_arc = Arc::clone(session);
+        let broker_arc = Arc::clone(broker_state);
+        join_set.spawn(async move {
+            // ReadOnly lanes use a forked session so they never contend on the parent session mutex.
+            let lane_session = match lane {
+                BatchLane::ReadOnly(_) => {
+                    let forked = {
+                        let s = sess_arc.lock().await;
+                        s.fork_for_tab(s.active_display_id())?
+                    };
+                    Arc::new(Mutex::new(forked))
+                }
+                BatchLane::Tab(_) => sess_arc,
+            };
+            let mut out = Vec::with_capacity(lane_steps.len());
+            for (idx, tool, step_args) in lane_steps {
+                let res = Box::pin(dispatch_single_tool(
+                    &tool,
+                    &step_args,
+                    &lane_session,
+                    &broker_arc,
+                ))
+                .await?;
+                out.push((idx, tool, res));
+            }
+            Ok(out)
+        });
+    }
+
+    let mut collected = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(mut items)) => collected.append(&mut items),
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(join_err) => {
+                if first_err.is_none() {
+                    first_err = Some(anyhow!("parallel batch task failed: {join_err}"));
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    collected.sort_by_key(|(idx, _, _)| *idx);
+    Ok(collected)
+}
+
+fn dispatch_tool<'a>(
+    name: &'a str,
+    args: &'a Value,
+    session: &'a Arc<Mutex<MobileSession>>,
+    broker_state: &'a Arc<Mutex<McpBrokerState>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Value>>> + Send + 'a>> {
+    Box::pin(dispatch_tool_inner(name, args, session, broker_state))
+}
+
+async fn dispatch_tool_inner(
     name: &str,
     args: &Value,
     session: &Arc<Mutex<MobileSession>>,
@@ -1976,7 +2601,13 @@ async fn dispatch_tool(
             .get("steps")
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow!("steps must be an array"))?;
-        let mut combined = Vec::new();
+        let parallel = args
+            .get("parallel")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        // Normalize steps and reject nested mobile_run_batch upfront.
+        let mut normalized: Vec<(usize, String, Value)> = Vec::with_capacity(steps.len());
         for (idx, step) in steps.iter().enumerate() {
             let tool = step
                 .get("tool")
@@ -1985,16 +2616,187 @@ async fn dispatch_tool(
             if tool == "mobile_run_batch" {
                 return Err(anyhow!("nested mobile_run_batch is not allowed"));
             }
-            let step_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-            let res = Box::pin(dispatch_tool(tool, &step_args, session, broker_state)).await?;
-            combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
-            combined.extend(res);
+            let mut step_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+            if let Some(step_tab) = extract_tab_arg(step) {
+                if let Some(obj) = step_args.as_object_mut() {
+                    if obj.get("tab").is_none() && obj.get("tab_id").is_none() {
+                        obj.insert("tab".to_string(), Value::String(step_tab));
+                    }
+                }
+            }
+            normalized.push((idx, tool.to_string(), step_args));
+        }
+
+        let mut combined = Vec::new();
+        if !parallel {
+            for (idx, tool, step_args) in normalized {
+                let res =
+                    Box::pin(dispatch_single_tool(&tool, &step_args, session, broker_state))
+                        .await?;
+                combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
+                combined.extend(res);
+            }
+            return Ok(combined);
+        }
+
+        // Parallel wave scheduling: fan out distinct named-tab and read-only lanes via JoinSet,
+        // flushing cleanly around sequential barriers (Display 0 mutations / exclusive / broker ops).
+        let mut wave: BTreeMap<BatchLane, Vec<(usize, String, Value)>> = BTreeMap::new();
+        for (idx, tool, step_args) in normalized {
+            if let Some(lane) = classify_parallel_batch_lane(idx, &tool, &step_args) {
+                wave.entry(lane).or_default().push((idx, tool, step_args));
+            } else {
+                if !wave.is_empty() {
+                    let pending = std::mem::take(&mut wave);
+                    for (done_idx, done_tool, blocks) in
+                        Box::pin(run_parallel_batch_wave(pending, session, broker_state)).await?
+                    {
+                        combined.push(text_block(format!(
+                            "--- step {} ({done_tool}) ---",
+                            done_idx + 1
+                        )));
+                        combined.extend(blocks);
+                    }
+                }
+                let res =
+                    Box::pin(dispatch_single_tool(&tool, &step_args, session, broker_state))
+                        .await?;
+                combined.push(text_block(format!("--- step {} ({tool}) ---", idx + 1)));
+                combined.extend(res);
+            }
+        }
+        if !wave.is_empty() {
+            for (done_idx, done_tool, blocks) in
+                Box::pin(run_parallel_batch_wave(wave, session, broker_state)).await?
+            {
+                combined.push(text_block(format!(
+                    "--- step {} ({done_tool}) ---",
+                    done_idx + 1
+                )));
+                combined.extend(blocks);
+            }
         }
         return Ok(combined);
     }
 
+    Box::pin(dispatch_single_tool(name, args, session, broker_state)).await
+}
+
+async fn dispatch_named_tab_tool(
+    name: &str,
+    args: &Value,
+    tab_name: &str,
+    session: &Arc<Mutex<MobileSession>>,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
+) -> Result<Vec<Value>> {
+    let local_tab = {
+        let st = broker_state.lock().await;
+        st.tabs
+            .get(tab_name)
+            .map(|b| (b.device_serial.clone(), b.display_id))
+    };
+
+    let (tab_serial, tab_display_id) = if let Some(found) = local_tab {
+        found
+    } else {
+        // Fallback: look up a warm named tab on the broker (e.g. opened via `papz-mobile ch tab open`).
+        let ch_cfg = { session.lock().await.config.clearinghouse.clone() };
+        if is_broker_bypassed(&ch_cfg) {
+            bail!(
+                "unknown tab '{tab_name}' (open one via mobile_clearinghouse action=tab_open)"
+            );
+        }
+        let client = connect_broker_client(&ch_cfg, broker_state).await?;
+        let serial_hint = args
+            .get("serial")
+            .or_else(|| args.get("device_serial"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let found = client.lookup_tab(tab_name, serial_hint).await.map_err(|e| {
+            anyhow!(
+                "unknown tab '{tab_name}' ({e}); open it with mobile_clearinghouse(action=\"tab_open\") or `papz-mobile ch tab open`"
+            )
+        })?;
+        let refreshed = client.heartbeat(&found.lease_id, None).await.map_err(|e| {
+            anyhow!("Clearing House heartbeat failed for warm tab '{tab_name}': {e}")
+        })?;
+        (refreshed.device_serial, refreshed.display_id)
+    };
+
+    // Fork a lightweight per-tab session (holding parent session mutex ONLY for the clone).
+    let forked_sess = {
+        let sess = session.lock().await;
+        sess.fork_named_tab(tab_name, tab_display_id)?
+    };
+    let tab_session = Arc::new(Mutex::new(forked_sess));
+
+    let mut effective_args = args.clone();
+    if let Some(obj) = effective_args.as_object_mut() {
+        let has_serial = obj
+            .get("serial")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_serial {
+            obj.insert("serial".to_string(), Value::String(tab_serial));
+        }
+    }
+
+    let res = Box::pin(dispatch_device_tool(name, &effective_args, &tab_session)).await;
+    let updated_state = { tab_session.lock().await.active_tab_state().clone() };
+    session
+        .lock()
+        .await
+        .merge_tab_state(tab_name, updated_state);
+    res
+}
+
+fn dispatch_single_tool<'a>(
+    name: &'a str,
+    args: &'a Value,
+    session: &'a Arc<Mutex<MobileSession>>,
+    broker_state: &'a Arc<Mutex<McpBrokerState>>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Value>>> + Send + 'a>> {
+    Box::pin(dispatch_single_tool_inner(name, args, session, broker_state))
+}
+
+async fn dispatch_single_tool_inner(
+    name: &str,
+    args: &Value,
+    session: &Arc<Mutex<MobileSession>>,
+    broker_state: &Arc<Mutex<McpBrokerState>>,
+) -> Result<Vec<Value>> {
+    if name == "mobile_api_search" {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let matched: Vec<Value> = tool_defs_for_caps(McpCapabilities::all())
+            .into_iter()
+            .filter(|t| query.is_empty() || t.to_string().to_ascii_lowercase().contains(&query))
+            .collect();
+        return Ok(vec![text_block(serde_json::to_string_pretty(&matched)?)]);
+    }
+
     if name == "mobile_clearinghouse" {
         return Box::pin(dispatch_clearinghouse(args, session, broker_state)).await;
+    }
+
+    // Named tab routing (`tab` / `tab_id` != "main"): run on an isolated forked MobileSession
+    // bound to the tab's VirtualDisplay without blocking other tabs or holding the shared session mutex.
+    if let Some(tab_name) = extract_tab_arg(args) {
+        if tab_name != DEFAULT_TAB_NAME {
+            return Box::pin(dispatch_named_tab_tool(
+                name,
+                args,
+                &tab_name,
+                session,
+                broker_state,
+            ))
+            .await;
+        }
     }
 
     // Transparent Clearing House auto-check-in for device MCP tools.
@@ -2052,6 +2854,8 @@ async fn dispatch_tool(
                         host: resolve_host_for_endpoint(client.endpoint()),
                         ttl_secs: Some(ch_cfg.default_ttl_secs),
                         display_id: initial_display_id,
+                        tab_name: None,
+                        keep_alive: false,
                     };
                     let guard = ClearingHouseLeaseGuard::acquire(
                         client,
@@ -2121,8 +2925,8 @@ async fn dispatch_tool(
         let _ = guard.release().await;
     }
     {
-        let has_sticky = broker_state.lock().await.sticky_lease.is_some();
-        session.lock().await.set_broker_managed(has_sticky);
+        let has_lease = broker_state.lock().await.has_active_lease();
+        session.lock().await.set_broker_managed(has_lease);
     }
 
     tool_res
@@ -4386,11 +5190,26 @@ mod tests {
         assert_eq!(schema["required"], json!(["action"]));
         assert_eq!(
             schema["properties"]["action"]["enum"],
-            json!(["status", "claim", "heartbeat", "release", "force_release"])
+            json!([
+                "status",
+                "claim",
+                "heartbeat",
+                "release",
+                "force_release",
+                "tab_open",
+                "tab_list",
+                "tab_close"
+            ])
         );
         for field in [
             "device_serial",
+            "tab_name",
             "package",
+            "width",
+            "height",
+            "dpi",
+            "launch",
+            "display_id",
             "exclusive",
             "read_only",
             "ttl_secs",
@@ -4587,6 +5406,7 @@ mod tests {
         ));
         let broker_state = Arc::new(Mutex::new(McpBrokerState {
             sticky_lease: None,
+            tabs: HashMap::new(),
             last_serial: None,
             endpoint_override: Some(BrokerEndpoint::Unix(sock.clone())),
         }));
@@ -4870,6 +5690,7 @@ mod tests {
         let sess = Arc::new(Mutex::new(MobileSession::new(cfg, None).expect("session")));
         let broker_state = Arc::new(Mutex::new(McpBrokerState {
             sticky_lease: None,
+            tabs: HashMap::new(),
             last_serial: None,
             endpoint_override: Some(BrokerEndpoint::Unix(sock.clone())),
         }));
@@ -4983,6 +5804,285 @@ mod tests {
         assert_eq!(snap_sticky.total_active_leases, 1);
 
         release_sticky_lease(&broker_state).await;
+        handle.shutdown().await.expect("shutdown temp broker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_batch_lane_classifier_preserves_safety_invariants() {
+        // Distinct named tabs get distinct Tab lanes.
+        assert_eq!(
+            classify_parallel_batch_lane(0, "mobile_snapshot", &json!({ "tab": "alpha" })),
+            Some(BatchLane::Tab("alpha".to_string()))
+        );
+        assert_eq!(
+            classify_parallel_batch_lane(1, "mobile_tap", &json!({ "tab_id": "beta", "x": 10, "y": 20 })),
+            Some(BatchLane::Tab("beta".to_string()))
+        );
+        // Same tab shares the exact same Tab lane (serialized in order).
+        assert_eq!(
+            classify_parallel_batch_lane(2, "mobile_type", &json!({ "tab": "alpha", "text": "hi" })),
+            Some(BatchLane::Tab("alpha".to_string()))
+        );
+        // Exclusive global device mutations remain barriers even if `tab` is specified.
+        assert_eq!(
+            classify_parallel_batch_lane(3, "mobile_install", &json!({ "tab": "alpha", "apk_path": "a.apk" })),
+            None
+        );
+        assert_eq!(
+            classify_parallel_batch_lane(4, "mobile_clearinghouse", &json!({ "action": "status" })),
+            None
+        );
+        // Unbound Display 0 mutations are barriers; unbound ReadOnlyShared/offline ops are parallelizable.
+        assert_eq!(
+            classify_parallel_batch_lane(5, "mobile_tap", &json!({ "x": 10, "y": 20 })),
+            None
+        );
+        assert_eq!(
+            classify_parallel_batch_lane(6, "mobile_tap", &json!({ "tab": "main", "x": 10, "y": 20 })),
+            None
+        );
+        assert_eq!(
+            classify_parallel_batch_lane(7, "mobile_logs", &json!({})),
+            Some(BatchLane::ReadOnly(7))
+        );
+        assert_eq!(
+            classify_parallel_batch_lane(8, "mobile_devices", &json!({})),
+            Some(BatchLane::ReadOnly(8))
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_multi_tab_lifecycle_and_parallel_batch_execution() {
+        use papz_mobile_core::{random_bytes_32, sha256_hex};
+        use papz_mobile_proto::{start_broker_server, BrokerServerOptions};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "papz-mcp-tabs-{}-{}",
+            std::process::id(),
+            &sha256_hex(&random_bytes_32())[..8]
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let sock = dir.join("broker.sock");
+
+        let handle = start_broker_server(BrokerServerOptions {
+            socket_path: sock.clone(),
+            reap_interval_ms: 200,
+            ..Default::default()
+        })
+        .await
+        .expect("start temp unix broker");
+
+        // Minimal loopback mock ADB server that handles `host:devices-l` with a short delay
+        // so concurrent JoinSet execution across tabs can be observed cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock adb");
+        let adb_addr = listener.local_addr().expect("adb local addr");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+        let mock_adb = tokio::spawn(async move {
+            let body = "emu-tabs-1         device usb:1-1 model:Pixel_9\n";
+            let resp = format!("OKAY{:04x}{body}", body.len());
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let in_f = Arc::clone(&in_flight_srv);
+                let max_f = Arc::clone(&max_in_flight_srv);
+                let resp_owned = resp.clone();
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if sock.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let req_len = usize::from_str_radix(
+                        std::str::from_utf8(&len_buf).unwrap_or("0"),
+                        16,
+                    )
+                    .unwrap_or(0);
+                    let mut payload = vec![0u8; req_len];
+                    if sock.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    let cur = in_f.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_f.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let _ = sock.write_all(resp_owned.as_bytes()).await;
+                    in_f.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let mut cfg = MobileConfig::default();
+        cfg.adb.host = adb_addr.ip().to_string();
+        cfg.adb.port = adb_addr.port();
+        cfg.adb.connect_timeout_ms = 500;
+        cfg.clearinghouse.wait_timeout_secs = 5;
+
+        let sess = Arc::new(Mutex::new(MobileSession::new(cfg, None).expect("session")));
+        let broker_state = Arc::new(Mutex::new(McpBrokerState {
+            sticky_lease: None,
+            tabs: HashMap::new(),
+            last_serial: None,
+            endpoint_override: Some(BrokerEndpoint::Unix(sock.clone())),
+        }));
+        let caps = McpCapabilities::parse("core,device").unwrap();
+
+        // 1. Open two concurrent named VirtualDisplay tabs on the SAME device ("alpha" & "beta").
+        for (req_id, tab, pkg, did) in [
+            (301, "alpha", "com.example.alpha", 11u32),
+            (302, "beta", "com.example.beta", 12u32),
+        ] {
+            let open_req = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "mobile_clearinghouse",
+                    "arguments": {
+                        "action": "tab_open",
+                        "tab_name": tab,
+                        "device_serial": "emu-tabs-1",
+                        "package": pkg,
+                        "display_id": did,
+                        "launch": false
+                    }
+                }
+            });
+            let open_res = handle_raw_frame_with_broker(
+                &open_req.to_string(),
+                &sess,
+                &broker_state,
+                McpMode::Standard,
+                caps,
+            )
+            .await
+            .expect("tab_open reply")
+            .result
+            .expect("tab_open result");
+            assert_eq!(open_res["isError"], false, "tab_open {tab} failed: {open_res}");
+            let body: Value =
+                serde_json::from_str(open_res["content"][1]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(body["tab_name"], tab);
+            assert_eq!(body["display_id"], did);
+            assert_eq!(body["width"], 720);
+            assert_eq!(body["height"], 1600);
+            assert_eq!(body["dpi"], 320);
+        }
+        assert_eq!(broker_state.lock().await.tabs.len(), 2);
+
+        // 2. tab_list reports both tabs with bound_in_mcp = true.
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": { "action": "tab_list", "device_serial": "emu-tabs-1" }
+            }
+        });
+        let list_res = handle_raw_frame_with_broker(
+            &list_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("tab_list reply")
+        .result
+        .expect("tab_list result");
+        assert_eq!(list_res["isError"], false);
+        let list_json: Value =
+            serde_json::from_str(list_res["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_json["count"], 2);
+        let tabs_arr = list_json["tabs"].as_array().unwrap();
+        assert!(tabs_arr.iter().all(|t| t["bound_in_mcp"] == true));
+
+        // 3. mobile_run_batch(parallel: true) fans out steps across distinct tabs concurrently
+        //    and returns outputs in exact original step order.
+        let batch_req = json!({
+            "jsonrpc": "2.0",
+            "id": 304,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_run_batch",
+                "arguments": {
+                    "parallel": true,
+                    "steps": [
+                        { "tool": "mobile_devices", "tab": "alpha", "args": {} },
+                        { "tool": "mobile_devices", "tab": "beta", "args": {} }
+                    ]
+                }
+            }
+        });
+        let batch_res = handle_raw_frame_with_broker(
+            &batch_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Code,
+            caps,
+        )
+        .await
+        .expect("parallel batch reply")
+        .result
+        .expect("parallel batch result");
+        assert_eq!(batch_res["isError"], false, "parallel batch failed: {batch_res}");
+        let content = batch_res["content"].as_array().unwrap();
+        let headers: Vec<&str> = content
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .filter(|t| t.starts_with("--- step "))
+            .collect();
+        assert_eq!(
+            headers,
+            vec![
+                "--- step 1 (mobile_devices) ---",
+                "--- step 2 (mobile_devices) ---"
+            ]
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "parallel batch across distinct tabs must execute concurrently via JoinSet (observed max_in_flight={})",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+
+        // 4. Close tab "alpha" explicitly; verify "beta" remains active on broker.
+        let close_req = json!({
+            "jsonrpc": "2.0",
+            "id": 305,
+            "method": "tools/call",
+            "params": {
+                "name": "mobile_clearinghouse",
+                "arguments": { "action": "tab_close", "tab_name": "alpha" }
+            }
+        });
+        let close_res = handle_raw_frame_with_broker(
+            &close_req.to_string(),
+            &sess,
+            &broker_state,
+            McpMode::Standard,
+            caps,
+        )
+        .await
+        .expect("tab_close reply")
+        .result
+        .expect("tab_close result");
+        assert_eq!(close_res["isError"], false);
+        assert_eq!(broker_state.lock().await.tabs.len(), 1);
+        let client = ClearingHouseClient::new(BrokerEndpoint::Unix(sock.clone()));
+        assert_eq!(client.list_tabs(None).await.expect("list_tabs").len(), 1);
+
+        // 5. Server shutdown cleanup destroys/releases remaining open tab "beta".
+        cleanup_broker_state(&sess, &broker_state).await;
+        assert!(broker_state.lock().await.tabs.is_empty());
+        assert_eq!(client.list_tabs(None).await.expect("list_tabs after cleanup").len(), 0);
+        assert_eq!(client.status(None).await.expect("status").total_active_leases, 0);
+
+        mock_adb.abort();
         handle.shutdown().await.expect("shutdown temp broker");
         let _ = std::fs::remove_dir_all(&dir);
     }

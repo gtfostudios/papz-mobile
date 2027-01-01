@@ -14,11 +14,12 @@ use crate::video::{
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use papz_mobile_adb::AndroidDevice;
-use papz_mobile_core::clearinghouse::BrokerStatusSnapshot;
+use papz_mobile_adb::{AndroidDevice, SmartFrame};
+use papz_mobile_core::clearinghouse::{ActiveLease, BrokerStatusSnapshot, SlotMode};
 use papz_mobile_core::{atomic_write_file, ct_eq_str, now_unix_secs, random_token_b64url, MobileKey};
-use papz_mobile_ui::{dhash_distance, encode_for_agent, wrap_preencoded_webp};
+use papz_mobile_ui::{dhash_distance, encode_for_agent, html_escape, wrap_preencoded_webp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -191,8 +192,53 @@ pub type ClearingHouseStatusProvider = Arc<
     dyn Fn() -> Pin<Box<dyn Future<Output = Option<BrokerStatusSnapshot>> + Send>> + Send + Sync,
 >;
 
+/// Captured WebP frame returned by a custom [`DisplayFrameProvider`].
+#[derive(Debug, Clone)]
+pub struct WatchDisplayFrame {
+    /// Encoded WebP image width in pixels.
+    pub width: u32,
+    /// Encoded WebP image height in pixels.
+    pub height: u32,
+    /// Logical coordinate space width of the target display (for pointer mapping).
+    pub device_width: u32,
+    /// Logical coordinate space height of the target display (for pointer mapping).
+    pub device_height: u32,
+    /// Raw WebP bytes.
+    pub webp_bytes: Vec<u8>,
+}
+
+/// Optional async callback supplying display-targeted WebP frames for `papz-mobile watch`.
+///
+/// Receives `(display_id, max_dimension, quality)` where `None` targets Display 0 (Main).
+pub type DisplayFrameProvider = Arc<
+    dyn Fn(
+            Option<u32>,
+            u32,
+            u8,
+        ) -> Pin<Box<dyn Future<Output = Option<WatchDisplayFrame>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Optional async callback invoked whenever the active watched display changes
+/// (via `POST /api/display` or [`WatchHandle::set_active_display`]).
+pub type DisplayChangeCallback =
+    Arc<dyn Fn(Option<u32>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Maximum request body size accepted by watch JSON API endpoints (`POST /api/display`).
+const MAX_API_BODY_BYTES: usize = 4_096;
+
+/// Normalizes Display 0 (`Some(0)`) to `None` so Main display has a single canonical value.
+#[must_use]
+const fn normalize_display_id(display_id: Option<u32>) -> Option<u32> {
+    match display_id {
+        Some(0) | None => None,
+        Some(id) => Some(id),
+    }
+}
+
 /// Extended watch server configuration supporting H.264 WebCodecs streaming, live GOP replay,
-/// and optional Clearing House status visibility.
+/// optional Clearing House status visibility, and multi-tab virtual display switching.
 #[derive(Clone)]
 pub struct WatchServerConfig {
     pub options: WatchOptions,
@@ -201,6 +247,9 @@ pub struct WatchServerConfig {
     pub gop_max_duration_secs: u64,
     pub gop_max_bytes: usize,
     pub clearinghouse_status: Option<ClearingHouseStatusProvider>,
+    pub initial_display_id: Option<u32>,
+    pub frame_provider: Option<DisplayFrameProvider>,
+    pub on_display_change: Option<DisplayChangeCallback>,
 }
 
 impl fmt::Debug for WatchServerConfig {
@@ -215,6 +264,15 @@ impl fmt::Debug for WatchServerConfig {
                 "clearinghouse_status",
                 &self.clearinghouse_status.as_ref().map(|_| "<provider>"),
             )
+            .field("initial_display_id", &self.initial_display_id)
+            .field(
+                "frame_provider",
+                &self.frame_provider.as_ref().map(|_| "<provider>"),
+            )
+            .field(
+                "on_display_change",
+                &self.on_display_change.as_ref().map(|_| "<callback>"),
+            )
             .finish()
     }
 }
@@ -224,6 +282,27 @@ impl WatchServerConfig {
     #[must_use]
     pub fn with_clearinghouse_status(mut self, provider: ClearingHouseStatusProvider) -> Self {
         self.clearinghouse_status = Some(provider);
+        self
+    }
+
+    /// Sets the initial display watched by the server (`None` or `Some(0)` targets Main Display 0).
+    #[must_use]
+    pub const fn with_initial_display(mut self, display_id: Option<u32>) -> Self {
+        self.initial_display_id = normalize_display_id(display_id);
+        self
+    }
+
+    /// Attaches a custom display-aware WebP frame provider invoked on every capture tick.
+    #[must_use]
+    pub fn with_frame_provider(mut self, provider: DisplayFrameProvider) -> Self {
+        self.frame_provider = Some(provider);
+        self
+    }
+
+    /// Attaches a callback invoked whenever the active watched display changes.
+    #[must_use]
+    pub fn with_on_display_change(mut self, callback: DisplayChangeCallback) -> Self {
+        self.on_display_change = Some(callback);
         self
     }
 }
@@ -237,6 +316,9 @@ impl Default for WatchServerConfig {
             gop_max_duration_secs: DEFAULT_GOP_MAX_DURATION_SECS,
             gop_max_bytes: DEFAULT_GOP_MAX_BYTES,
             clearinghouse_status: None,
+            initial_display_id: None,
+            frame_provider: None,
+            on_display_change: None,
         }
     }
 }
@@ -250,6 +332,9 @@ impl From<WatchOptions> for WatchServerConfig {
             gop_max_duration_secs: DEFAULT_GOP_MAX_DURATION_SECS,
             gop_max_bytes: DEFAULT_GOP_MAX_BYTES,
             clearinghouse_status: None,
+            initial_display_id: None,
+            frame_provider: None,
+            on_display_change: None,
         }
     }
 }
@@ -326,6 +411,32 @@ impl WatchHandle {
         }
     }
 
+    /// Returns the currently watched display ID (`None` = Main Display 0).
+    #[must_use]
+    pub fn active_display(&self) -> Option<u32> {
+        self.state.current_display()
+    }
+
+    /// Subscribes to live display-switch notifications (`None` = Main Display 0, `Some(id)` = VD).
+    ///
+    /// Host H.264 stream pumps can watch this receiver to restart `start_video_stream` whenever
+    /// an operator switches tabs in the Watch UI.
+    #[must_use]
+    pub fn subscribe_display(&self) -> watch::Receiver<Option<u32>> {
+        self.state.active_display_tx.subscribe()
+    }
+
+    /// Programmatically switches the watched display (`None` or `Some(0)` targets Main Display 0),
+    /// clearing stale frame caches and notifying connected viewers and callbacks.
+    pub async fn set_active_display(&self, display_id: Option<u32>) {
+        self.state.switch_display(display_id).await;
+    }
+
+    /// Clears cached H.264 init headers and the live GOP ring buffer (e.g. when restarting a video stream).
+    pub async fn reset_video_stream_state(&self) {
+        self.state.reset_video_caches().await;
+    }
+
     /// Signals the watch server to shut down gracefully.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -360,10 +471,46 @@ struct BroadcastFrame {
     height: u32,
     device_width: u32,
     device_height: u32,
+    display_id: Option<u32>,
     mime: &'static str,
     b64: String,
     paused: bool,
     read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DisplayChangedEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    display_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DisplayTabEntry {
+    display_id: Option<u32>,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DisplayApiResponse {
+    display_id: Option<u32>,
+    label: String,
+    available_displays: Vec<DisplayTabEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SetDisplayApiResponse {
+    ok: bool,
+    display_id: Option<u32>,
+    label: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,6 +566,322 @@ struct WatchState {
     read_only: bool,
     h264_enabled: bool,
     clearinghouse_status: Option<ClearingHouseStatusProvider>,
+    initial_display_id: Option<u32>,
+    active_display_tx: watch::Sender<Option<u32>>,
+    frame_provider: Option<DisplayFrameProvider>,
+    on_display_change: Option<DisplayChangeCallback>,
+}
+
+impl WatchState {
+    #[must_use]
+    fn current_display(&self) -> Option<u32> {
+        *self.active_display_tx.borrow()
+    }
+
+    async fn reset_video_caches(&self) {
+        *self.h264_init.lock().await = H264InitCache::default();
+        self.gop_ring.lock().await.clear();
+        self.last_h264_unix.store(0, Ordering::Relaxed);
+    }
+
+    async fn switch_display(&self, display_id: Option<u32>) {
+        let target = normalize_display_id(display_id);
+        let prev = self.current_display();
+        if prev == target {
+            return;
+        }
+        // 1. Publish new display target so capture loop & host H.264 pump switch immediately.
+        let _ = self.active_display_tx.send(target);
+
+        // 2. Purge cached frames/GOP from previous display so tabs never flash stale pixels.
+        *self.latest_webp.lock().await = None;
+        self.reset_video_caches().await;
+
+        // 3. Notify all connected WebSocket clients so they reset WebCodecs & active highlight.
+        let evt = DisplayChangedEvent {
+            kind: "display_changed",
+            display_id: target,
+        };
+        if let Ok(json) = serde_json::to_string(&evt) {
+            let _ = self.webp_tx.send(Arc::new(json));
+        }
+
+        // 4. Trigger optional host callback (e.g. `main.rs` display-switch hook).
+        if let Some(cb) = &self.on_display_change {
+            (cb)(target).await;
+        }
+    }
+}
+
+/// Extracts an optional non-empty `tab_name` from an [`ActiveLease`].
+fn lease_tab_name(lease: &ActiveLease) -> Option<String> {
+    lease
+        .tab_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Extracts the short trailing package segment (`com.example.shop` -> `shop`).
+fn short_package_name(pkg: &str) -> &str {
+    pkg.trim()
+        .rsplit('.')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or_else(|| pkg.trim())
+}
+
+/// Builds a human-readable display label (`Main (Display 0)`, `tab_name`, or `<pkg> · vd:<id>`).
+fn format_display_label(
+    display_id: Option<u32>,
+    tab_name: Option<&str>,
+    package: Option<&str>,
+) -> String {
+    let Some(id) = normalize_display_id(display_id) else {
+        return "Main (Display 0)".to_string();
+    };
+    if let Some(tab) = tab_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return tab.to_string();
+    }
+    if let Some(pkg) = package.map(short_package_name).filter(|s| !s.is_empty()) {
+        return format!("{pkg} · vd:{id}");
+    }
+    format!("vd:{id}")
+}
+
+/// Lists available display tabs for this watched device (`Main (Display 0)` + active VD leases).
+async fn collect_available_displays(state: &WatchState) -> Vec<DisplayTabEntry> {
+    let mut entries = vec![DisplayTabEntry {
+        display_id: None,
+        label: "Main (Display 0)".to_string(),
+        tab_name: None,
+        package: None,
+        agent_id: None,
+        lease_id: None,
+    }];
+
+    let mut vd_map: BTreeMap<u32, DisplayTabEntry> = BTreeMap::new();
+    let watched_serial = state.device.serial();
+
+    if let Some(provider) = &state.clearinghouse_status {
+        if let Some(snap) = (provider)().await {
+            for dev in &snap.devices {
+                for lease in &dev.active_leases {
+                    let lease_serial = if lease.device_serial.is_empty() {
+                        dev.device_serial.as_str()
+                    } else {
+                        lease.device_serial.as_str()
+                    };
+                    if lease_serial != watched_serial {
+                        continue;
+                    }
+                    let SlotMode::VirtualDisplay { package } = &lease.mode else {
+                        continue;
+                    };
+                    let Some(id) = lease.display_id.filter(|&id| id > 0) else {
+                        continue;
+                    };
+                    let tab_name = lease_tab_name(lease);
+                    let label =
+                        format_display_label(Some(id), tab_name.as_deref(), Some(package.as_str()));
+                    vd_map.entry(id).or_insert_with(|| DisplayTabEntry {
+                        display_id: Some(id),
+                        label,
+                        tab_name,
+                        package: Some(package.clone()),
+                        agent_id: (!lease.agent_id.is_empty()).then(|| lease.agent_id.clone()),
+                        lease_id: Some(lease.lease_id.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(init_id) = state.initial_display_id {
+        vd_map.entry(init_id).or_insert_with(|| DisplayTabEntry {
+            display_id: Some(init_id),
+            label: format_display_label(Some(init_id), None, None),
+            tab_name: None,
+            package: None,
+            agent_id: None,
+            lease_id: None,
+        });
+    }
+
+    entries.extend(vd_map.into_values());
+    entries
+}
+
+/// Fail-closed validation of a requested display target before switching the active watch stream.
+async fn validate_display_target(
+    state: &WatchState,
+    display_id: Option<u32>,
+) -> Result<(), String> {
+    let Some(id) = normalize_display_id(display_id) else {
+        return Ok(());
+    };
+    let watched_serial = state.device.serial();
+
+    if let Some(provider) = &state.clearinghouse_status {
+        if let Some(snap) = (provider)().await {
+            let active_on_device = snap.devices.iter().any(|dev| {
+                dev.active_leases.iter().any(|lease| {
+                    let lease_serial = if lease.device_serial.is_empty() {
+                        dev.device_serial.as_str()
+                    } else {
+                        lease.device_serial.as_str()
+                    };
+                    lease_serial == watched_serial
+                        && matches!(lease.mode, SlotMode::VirtualDisplay { .. })
+                        && lease.display_id == Some(id)
+                })
+            });
+            if active_on_device {
+                return Ok(());
+            }
+            return Err(format!(
+                "display_id {id} is not an active virtual display on device '{watched_serial}'"
+            ));
+        }
+    }
+
+    if state.initial_display_id == Some(id) {
+        return Ok(());
+    }
+
+    if let Ok(vds) = state.device.list_virtual_displays().await {
+        if vds.iter().any(|d| d.display_id == id) {
+            return Ok(());
+        }
+    }
+
+    Err(format!(
+        "display_id {id} is not an active virtual display on device '{watched_serial}'"
+    ))
+}
+
+/// Strictly parses `POST /api/display` JSON (`{"display_id": null | <u32>}`), rejecting missing
+/// keys, negative numbers, floats, strings, or out-of-range integers.
+fn parse_set_display_request(body: &[u8]) -> Result<Option<u32>, &'static str> {
+    let val: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "invalid JSON body for /api/display")?;
+    let obj = val
+        .as_object()
+        .ok_or("expected JSON object {\"display_id\": null | <u32>}")?;
+    let field = obj
+        .get("display_id")
+        .ok_or("missing required 'display_id' field")?;
+    match field {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => {
+            let raw = n
+                .as_u64()
+                .ok_or("invalid display_id: expected null or non-negative integer")?;
+            let id = u32::try_from(raw)
+                .map_err(|_| "invalid display_id: exceeds 32-bit unsigned range")?;
+            Ok(normalize_display_id(Some(id)))
+        }
+        _ => Err("invalid display_id: expected null or non-negative 32-bit integer"),
+    }
+}
+
+/// Parses `(width, height)` from a RIFF/WEBP header (`VP8X`, `VP8 `, or `VP8L`).
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" if bytes.len() >= 30 => {
+            let w = 1 + (u32::from(bytes[24])
+                | (u32::from(bytes[25]) << 8)
+                | (u32::from(bytes[26]) << 16));
+            let h = 1 + (u32::from(bytes[27])
+                | (u32::from(bytes[28]) << 8)
+                | (u32::from(bytes[29]) << 16));
+            Some((w, h))
+        }
+        b"VP8 " if bytes.len() >= 30 && bytes[23..26] == [0x9d, 0x01, 0x2a] => {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff);
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2f => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3fff) + 1;
+            let h = ((bits >> 14) & 0x3fff) + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+/// Reads an HTTP/1.1 request body bounded by `max_bytes`, parsing `Content-Length` fail-closed.
+async fn read_http_body(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, (&'static str, &'static str)> {
+    let mut buf = initial.to_vec();
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() >= 8192 {
+            return Err(("400 Bad Request", "HTTP header exceeds maximum length"));
+        }
+        let mut chunk = [0u8; 1024];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await;
+        match read_res {
+            Ok(Ok(0)) => return Err(("400 Bad Request", "incomplete HTTP request")),
+            Ok(Ok(r)) => buf.extend_from_slice(&chunk[..r]),
+            _ => return Err(("400 Bad Request", "timed out reading HTTP request")),
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut content_length: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(("400 Bad Request", "Transfer-Encoding is not supported"));
+            }
+            if k.eq_ignore_ascii_case("content-length") {
+                let parsed = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| ("400 Bad Request", "invalid Content-Length header"))?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(("400 Bad Request", "conflicting Content-Length headers"));
+                    }
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
+
+    let expected_len = content_length.unwrap_or(0);
+    if expected_len > max_bytes {
+        return Err(("413 Payload Too Large", "request body exceeds 4096 bytes"));
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    if body.len() > expected_len {
+        body.truncate(expected_len);
+    }
+    while body.len() < expected_len {
+        let remaining = expected_len - body.len();
+        let mut extra = vec![0u8; remaining];
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut extra)).await;
+        match read_res {
+            Ok(Ok(0)) => return Err(("400 Bad Request", "truncated HTTP request body")),
+            Ok(Ok(r)) => body.extend_from_slice(&extra[..r]),
+            _ => return Err(("400 Bad Request", "timed out reading HTTP request body")),
+        }
+    }
+
+    Ok(body)
 }
 
 /// Starts the live watch HTTP + WebSocket server in the background and returns a [`WatchHandle`]
@@ -454,6 +917,8 @@ pub async fn start_watch_server(
     let (webp_tx, _) = broadcast::channel::<Arc<String>>(8);
     let (video_tx, _) = broadcast::channel::<Bytes>(64);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let initial_display_id = normalize_display_id(config.initial_display_id);
+    let (active_display_tx, _) = watch::channel(initial_display_id);
 
     let h264_enabled = config.prefer_h264 && config.video_mode != WatchVideoMode::WebPOnly;
 
@@ -475,17 +940,23 @@ pub async fn start_watch_server(
         read_only: opts.read_only,
         h264_enabled,
         clearinghouse_status: config.clearinghouse_status.clone(),
+        initial_display_id,
+        active_display_tx,
+        frame_provider: config.frame_provider.clone(),
+        on_display_change: config.on_display_change.clone(),
     });
 
     eprintln!(
-        "papz-mobile live watch listening on http://{local_addr}/?token={token} (device={}, read_only={}, h264={})",
+        "papz-mobile live watch listening on http://{local_addr}/?token={token} (device={}, display={}, read_only={}, h264={})",
         device.serial(),
+        initial_display_id.map_or_else(|| "0".to_string(), |id| id.to_string()),
         opts.read_only,
         h264_enabled
     );
 
     // 1. Background WebP capture loop: active always in WebP-only mode, or as automatic fallback
     //    when no live H.264 stream is flowing or when any browser client falls back from WebCodecs.
+    //    Dynamically follows `active_display_tx` so switching tabs streams the selected display.
     let cap_state = Arc::clone(&state);
     let interval_ms = (1000.0 / opts.fps.clamp(0.5, 15.0)) as u64;
     let max_dim = opts.max_dimension;
@@ -493,9 +964,24 @@ pub async fn start_watch_server(
 
     let capture_task = tokio::spawn(async move {
         let mut last_dhash = String::new();
+        let mut last_vd_seq: u64 = 0;
+        let mut cached_vd_dims: Option<(u32, u32)> = None;
+        let mut display_rx = cap_state.active_display_tx.subscribe();
+        let mut current_display = *display_rx.borrow();
         let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => {}
+                changed = display_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    current_display = *display_rx.borrow();
+                    last_dhash.clear();
+                    last_vd_seq = 0;
+                    cached_vd_dims = None;
+                }
+            }
             if cap_state.paused.load(Ordering::Relaxed) {
                 continue;
             }
@@ -507,20 +993,92 @@ pub async fn start_watch_server(
                     continue;
                 }
             }
-            // Fast path: on-device scaled WebP (~25 KB over Wi-Fi vs ~2 MB raw PNG).
-            let encoded = if let Ok((w, h, webp)) =
-                cap_state.device.helper_screencap_webp(max_dim, quality).await
+
+            let (encoded, frame_dev_w, frame_dev_h) = if let Some(provider) =
+                &cap_state.frame_provider
             {
-                wrap_preencoded_webp(w, h, webp)
+                let Some(frame) = (provider)(current_display, max_dim, quality).await else {
+                    continue;
+                };
+                let enc = wrap_preencoded_webp(frame.width, frame.height, frame.webp_bytes);
+                (enc, frame.device_width, frame.device_height)
+            } else if let Some(vd_id) = current_display {
+                // VirtualDisplay path: resolve VD dimensions once per switch & capture via smart WebP.
+                let (vd_w, vd_h) = match cached_vd_dims {
+                    Some(dims) => dims,
+                    None => {
+                        let resolved = cap_state
+                            .device
+                            .list_virtual_displays()
+                            .await
+                            .ok()
+                            .and_then(|list| {
+                                list.into_iter()
+                                    .find(|d| d.display_id == vd_id)
+                                    .map(|d| (d.width.max(1), d.height.max(1)))
+                            });
+                        if let Some(dims) = resolved {
+                            cached_vd_dims = Some(dims);
+                            dims
+                        } else {
+                            (device_w, device_h)
+                        }
+                    }
+                };
+
+                let enc = match cap_state
+                    .device
+                    .screencap_webp_if_newer(Some(vd_id), quality, max_dim, last_vd_seq)
+                    .await
+                {
+                    Ok(SmartFrame { unchanged: true, .. }) => continue,
+                    Ok(SmartFrame {
+                        seq,
+                        unchanged: false,
+                        webp: Some(webp_bytes),
+                    }) => {
+                        last_vd_seq = seq;
+                        let (w, h) = parse_webp_dimensions(&webp_bytes).unwrap_or((vd_w, vd_h));
+                        wrap_preencoded_webp(w, h, webp_bytes)
+                    }
+                    _ => {
+                        let Ok(raw_png) = cap_state
+                            .device
+                            .helper_screencap_png_for_display(Some(vd_id))
+                            .await
+                        else {
+                            continue;
+                        };
+                        let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dim) else {
+                            continue;
+                        };
+                        enc
+                    }
+                };
+                (enc, vd_w, vd_h)
             } else {
-                let Ok(raw_png) = cap_state.device.screencap_png().await else {
-                    continue;
+                // Fast path (Display 0): on-device scaled WebP (~25 KB over Wi-Fi vs ~2 MB raw PNG).
+                let enc = if let Ok((w, h, webp)) =
+                    cap_state.device.helper_screencap_webp(max_dim, quality).await
+                {
+                    wrap_preencoded_webp(w, h, webp)
+                } else {
+                    let Ok(raw_png) = cap_state.device.screencap_png().await else {
+                        continue;
+                    };
+                    let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dim) else {
+                        continue;
+                    };
+                    enc
                 };
-                let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dim) else {
-                    continue;
-                };
-                enc
+                (enc, device_w, device_h)
             };
+
+            // Drop stale frame if operator switched displays while capture was in flight.
+            if cap_state.current_display() != current_display {
+                continue;
+            }
+
             if !last_dhash.is_empty() && dhash_distance(&last_dhash, &encoded.dhash) == 0 {
                 continue;
             }
@@ -535,8 +1093,9 @@ pub async fn start_watch_server(
             let payload = BroadcastFrame {
                 width: encoded.width,
                 height: encoded.height,
-                device_width: device_w,
-                device_height: device_h,
+                device_width: frame_dev_w,
+                device_height: frame_dev_h,
+                display_id: current_display,
                 mime: encoded.mime_type,
                 b64: base64::engine::general_purpose::STANDARD.encode(&encoded.bytes),
                 paused: false,
@@ -671,7 +1230,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Res
             .map_err(|e| WatchError::Io(std::io::Error::other(e.to_string())))?;
         let (mut ws_sink, mut ws_stream) = ws.split();
 
-        // Prime newly joined viewers with latest WebP frame and any cached H.264 init headers.
+        // Prime newly joined viewers with current active display, latest WebP frame, and H.264 init headers.
+        let init_display_evt = DisplayChangedEvent {
+            kind: "display_changed",
+            display_id: state.current_display(),
+        };
+        if let Ok(json) = serde_json::to_string(&init_display_evt) {
+            let _ = ws_sink.send(Message::Text(json)).await;
+        }
         if let Some(frame) = state.latest_webp.lock().await.clone() {
             let _ = ws_sink.send(Message::Text((*frame).clone())).await;
         }
@@ -755,8 +1321,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Res
     }
 
     // Consume peeked HTTP request bytes for non-WebSocket routes.
-    let mut discard = vec![0u8; n];
-    let _ = stream.read(&mut discard).await;
+    let mut initial_req = vec![0u8; n];
+    stream.read_exact(&mut initial_req).await?;
 
     // Cross-process human takeover status and resolution API.
     if route_path == "/api/takeover" && method.eq_ignore_ascii_case("GET") {
@@ -801,8 +1367,93 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<WatchState>) -> Res
         return Ok(());
     }
 
+    // Live display switcher API (`GET` current display + tabs, `POST` switch active display).
+    if route_path == "/api/display" {
+        if method.eq_ignore_ascii_case("GET") {
+            let current = state.current_display();
+            let available = collect_available_displays(&state).await;
+            let label = available
+                .iter()
+                .find(|d| d.display_id == current)
+                .map(|d| d.label.clone())
+                .unwrap_or_else(|| format_display_label(current, None, None));
+            let payload = DisplayApiResponse {
+                display_id: current,
+                label,
+                available_displays: available,
+            };
+            let body = serde_json::to_string(&payload).unwrap_or_else(|_| {
+                r#"{"display_id":null,"label":"Main (Display 0)","available_displays":[]}"#
+                    .to_string()
+            });
+            write_json_response(&mut stream, "200 OK", &body).await?;
+            return Ok(());
+        }
+        if method.eq_ignore_ascii_case("POST") {
+            let req_body = match read_http_body(&mut stream, &initial_req, MAX_API_BODY_BYTES).await
+            {
+                Ok(bytes) => bytes,
+                Err((status, msg)) => {
+                    let body = serde_json::to_string(&serde_json::json!({
+                        "ok": false,
+                        "error": msg
+                    }))
+                    .unwrap_or_else(|_| r#"{"ok":false,"error":"invalid request"}"#.to_string());
+                    write_json_response(&mut stream, status, &body).await?;
+                    return Ok(());
+                }
+            };
+            let requested = match parse_set_display_request(&req_body) {
+                Ok(id) => id,
+                Err(msg) => {
+                    let body = serde_json::to_string(&serde_json::json!({
+                        "ok": false,
+                        "error": msg
+                    }))
+                    .unwrap_or_else(|_| r#"{"ok":false,"error":"invalid display_id"}"#.to_string());
+                    write_json_response(&mut stream, "400 Bad Request", &body).await?;
+                    return Ok(());
+                }
+            };
+            if let Err(msg) = validate_display_target(&state, requested).await {
+                let body = serde_json::to_string(&serde_json::json!({
+                    "ok": false,
+                    "error": msg
+                }))
+                .unwrap_or_else(|_| {
+                    r#"{"ok":false,"error":"invalid virtual display"}"#.to_string()
+                });
+                write_json_response(&mut stream, "400 Bad Request", &body).await?;
+                return Ok(());
+            }
+
+            state.switch_display(requested).await;
+            let current = state.current_display();
+            let available = collect_available_displays(&state).await;
+            let label = available
+                .iter()
+                .find(|d| d.display_id == current)
+                .map(|d| d.label.clone())
+                .unwrap_or_else(|| format_display_label(current, None, None));
+            let payload = SetDisplayApiResponse {
+                ok: true,
+                display_id: current,
+                label,
+            };
+            let body = serde_json::to_string(&payload)
+                .unwrap_or_else(|_| r#"{"ok":true,"display_id":null,"label":"Main (Display 0)"}"#.to_string());
+            write_json_response(&mut stream, "200 OK", &body).await?;
+            return Ok(());
+        }
+
+        let body = r#"{"ok":false,"error":"method not allowed"}"#;
+        write_json_response(&mut stream, "405 Method Not Allowed", body).await?;
+        return Ok(());
+    }
+
     // Plain HTTP GET / -> serve embedded live watch HTML page.
-    let body = WATCH_HTML.replace("__SERIAL__", state.device.serial());
+    let safe_serial = html_escape(state.device.serial());
+    let body = WATCH_HTML.replace("__SERIAL__", &safe_serial);
     let resp = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -827,12 +1478,20 @@ async fn write_json_response(
 }
 
 async fn handle_viewer_cmd(cmd: ViewerCommand, state: &WatchState) {
+    let target_display = state.current_display();
     match cmd {
         ViewerCommand::SetPaused { paused: p } => {
             state.paused.store(p, Ordering::Relaxed);
         }
         ViewerCommand::Tap { x, y } if !state.read_only => {
-            let _ = state.device.tap(x, y).await;
+            match target_display {
+                Some(id) => {
+                    let _ = state.device.tap_on_display(x, y, id).await;
+                }
+                None => {
+                    let _ = state.device.tap(x, y).await;
+                }
+            }
             if let Some(rec) = &state.recorder {
                 let _ = rec.lock().await.record_tap(x, y);
             }
@@ -844,14 +1503,26 @@ async fn handle_viewer_cmd(cmd: ViewerCommand, state: &WatchState) {
             y2,
             duration_ms,
         } if !state.read_only => {
-            let _ = state
-                .device
-                .swipe(x1, y1, x2, y2, duration_ms.unwrap_or(280))
-                .await;
+            let dur = duration_ms.unwrap_or(280);
+            match target_display {
+                Some(id) => {
+                    let _ = state.device.swipe_on_display(x1, y1, x2, y2, dur, id).await;
+                }
+                None => {
+                    let _ = state.device.swipe(x1, y1, x2, y2, dur).await;
+                }
+            }
         }
         ViewerCommand::Key { key } if !state.read_only => {
             if let Some(k) = MobileKey::parse(&key) {
-                let _ = state.device.key_event(k).await;
+                match target_display {
+                    Some(id) => {
+                        let _ = state.device.key_on_display(k, id).await;
+                    }
+                    None => {
+                        let _ = state.device.key_event(k).await;
+                    }
+                }
                 if let Some(rec) = &state.recorder {
                     let _ = rec.lock().await.record_key(k.to_android_keycode());
                 }
@@ -900,6 +1571,14 @@ const WATCH_HTML: &str = r#"<!doctype html>
   .controls { display:flex; gap:8px; flex-wrap:wrap; }
   button { background:#18181b; color:#fafafa; border:1px solid #3f3f46; border-radius:8px; padding:6px 12px; cursor:pointer; }
   button:hover { background:#27272a; }
+  .display-tabs { width:100%; max-width:900px; padding:8px 16px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; border-bottom:1px solid #27272a; box-sizing:border-box; }
+  .display-tab-list { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .display-tab { display:inline-flex; align-items:center; gap:6px; background:#18181b; color:#d4d4d8; border:1px solid #3f3f46; border-radius:999px; padding:4px 11px; font-size:12px; line-height:1.3; cursor:pointer; }
+  .display-tab:hover { background:#27272a; color:#fafafa; }
+  .display-tab.active { background:rgba(99,102,241,0.22); border-color:#6366f1; color:#eef2ff; font-weight:600; }
+  .display-tab-vd { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:10px; color:#a1a1aa; background:#09090b; border:1px solid #27272a; border-radius:999px; padding:1px 6px; }
+  .display-tab.active .display-tab-vd { color:#c7d2fe; border-color:rgba(99,102,241,0.55); background:rgba(99,102,241,0.18); }
+  .display-tab-error { font-size:11px; color:#fda4af; }
   #takeoverBanner { display:none; width:100%; max-width:900px; margin:12px 16px 0; padding:12px 16px; background:#18181b; border:1px solid #f59e0b; border-left:4px solid #f59e0b; border-radius:10px; box-sizing:border-box; align-items:center; justify-content:space-between; gap:12px; }
   #takeoverBanner.visible { display:flex; }
   .takeover-copy { display:flex; flex-direction:column; gap:2px; }
@@ -938,6 +1617,7 @@ const WATCH_HTML: &str = r#"<!doctype html>
   .ch-badge-excl { background:rgba(245,158,11,0.16); border-color:#f59e0b; color:#fcd34d; }
   .ch-badge-ro { background:rgba(16,185,129,0.16); border-color:#10b981; color:#6ee7b7; }
   .ch-badge-disp { background:#18181b; border-color:#3f3f46; color:#d4d4d8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .ch-badge-tab { background:rgba(168,85,247,0.16); border-color:#a855f7; color:#d8b4fe; }
   .ch-prio-high { background:rgba(244,63,94,0.16); border-color:#f43f5e; color:#fda4af; }
   .ch-prio-normal { background:#18181b; border-color:#3f3f46; color:#d4d4d8; }
   .ch-prio-low { background:#18181b; border-color:#27272a; color:#a1a1aa; }
@@ -949,7 +1629,7 @@ const WATCH_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <header>
-  <div><strong>papz-mobile</strong> <span class="pill">__SERIAL__</span> <span id="status" class="pill">connecting...</span></div>
+  <div><strong>papz-mobile</strong> <span id="deviceSerial" class="pill">__SERIAL__</span> <span id="status" class="pill">connecting...</span></div>
   <div class="controls">
     <button id="pauseBtn">Pause</button>
     <button onclick="sendKey('back')">Back</button>
@@ -957,6 +1637,10 @@ const WATCH_HTML: &str = r#"<!doctype html>
     <button onclick="sendKey('recents')">Recents</button>
   </div>
 </header>
+<nav id="displayTabs" class="display-tabs" aria-label="Watched display tabs">
+  <div id="displayTabList" class="display-tab-list"></div>
+  <span id="displayTabError" class="display-tab-error" role="status" aria-live="polite"></span>
+</nav>
 <section id="takeoverBanner" role="alert" aria-live="assertive">
   <div class="takeover-copy">
     <span class="takeover-title">Human Takeover Requested</span>
@@ -1008,6 +1692,10 @@ const canvas = document.getElementById('videoCanvas');
 const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
 const pauseBtn = document.getElementById('pauseBtn');
+const deviceSerialEl = document.getElementById('deviceSerial');
+const watchedSerial = deviceSerialEl ? deviceSerialEl.textContent.trim() : '';
+const displayTabList = document.getElementById('displayTabList');
+const displayTabError = document.getElementById('displayTabError');
 const takeoverBanner = document.getElementById('takeoverBanner');
 const takeoverReason = document.getElementById('takeoverReason');
 const resumeAgentBtn = document.getElementById('resumeAgentBtn');
@@ -1025,6 +1713,9 @@ const chQueueList = document.getElementById('chQueueList');
 
 let lastChSnapshot = null;
 let lastChReceivedAtMs = 0;
+let activeDisplayId = null;
+let knownVirtualDisplays = [];
+let switchingDisplay = false;
 
 let devW = 1080, devH = 2400, paused = false, downPt = null, frames = 0;
 const supportsWebCodecs = ('VideoDecoder' in window) && (typeof EncodedVideoChunk !== 'undefined');
@@ -1097,7 +1788,8 @@ function configureDecoderFromSps(sps) {
             canvas.style.display = 'block';
           }
           frames++;
-          statusEl.textContent = `live (H.264 · #${frames})`;
+          const dispPrefix = activeDisplayId === null ? '' : `vd:${activeDisplayId} · `;
+          statusEl.textContent = `live (H.264 · ${dispPrefix}#${frames})`;
         } finally {
           frame.close();
         }
@@ -1242,8 +1934,154 @@ function estimatedSnapshotNowMs() {
   return base + elapsed;
 }
 
+function shortPackageName(pkg) {
+  if (!pkg || typeof pkg !== 'string') return '';
+  const parts = pkg.trim().split('.').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : pkg.trim();
+}
+
+function normalizeDisplayId(val) {
+  return (typeof val === 'number' && Number.isInteger(val) && val > 0) ? val : null;
+}
+
+function resetDecoderForDisplaySwitch() {
+  usingH264 = false;
+  awaitingKeyframe = true;
+  latestCodecConfig = null;
+  if (decoder) {
+    try { decoder.close(); } catch (_) {}
+    decoder = null;
+    decoderCodec = null;
+  }
+  canvas.style.display = 'none';
+  img.style.display = 'block';
+}
+
+function renderDisplayTabs() {
+  const nodes = [];
+
+  const mainBtn = makeEl('button', activeDisplayId === null ? 'display-tab active' : 'display-tab');
+  mainBtn.type = 'button';
+  mainBtn.setAttribute('aria-pressed', activeDisplayId === null ? 'true' : 'false');
+  mainBtn.appendChild(makeEl('span', '', 'Main (Display 0)'));
+  mainBtn.addEventListener('click', () => selectDisplay(null));
+  nodes.push(mainBtn);
+
+  for (const vd of knownVirtualDisplays) {
+    const isActive = activeDisplayId === vd.display_id;
+    const btn = makeEl('button', isActive ? 'display-tab active' : 'display-tab');
+    btn.type = 'button';
+    btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+
+    const tabName = (typeof vd.tab_name === 'string' && vd.tab_name.trim()) ? vd.tab_name.trim() : '';
+    const shortPkg = shortPackageName(vd.package);
+    if (tabName) {
+      btn.appendChild(makeEl('span', '', tabName));
+      btn.appendChild(makeEl('span', 'display-tab-vd', `vd:${vd.display_id}`));
+    } else {
+      const label = shortPkg ? `${shortPkg} · vd:${vd.display_id}` : `vd:${vd.display_id}`;
+      btn.appendChild(makeEl('span', '', label));
+    }
+
+    const tipParts = [];
+    if (tabName) tipParts.push(`tab:${tabName}`);
+    if (vd.package) tipParts.push(vd.package);
+    tipParts.push(`vd:${vd.display_id}`);
+    if (vd.agent_id) tipParts.push(vd.agent_id);
+    btn.title = tipParts.join(' · ');
+
+    btn.addEventListener('click', () => selectDisplay(vd.display_id));
+    nodes.push(btn);
+  }
+
+  displayTabList.replaceChildren(...nodes);
+}
+
+async function selectDisplay(targetDisplayId) {
+  const normalized = normalizeDisplayId(targetDisplayId);
+  if (switchingDisplay) return;
+  switchingDisplay = true;
+  displayTabError.textContent = '';
+  try {
+    const res = await fetch(`/api/display?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ display_id: normalized }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      displayTabError.textContent = (data && data.error) ? String(data.error) : 'Display switch rejected';
+      return;
+    }
+    const nextId = normalizeDisplayId(data.display_id);
+    if (nextId !== activeDisplayId) {
+      activeDisplayId = nextId;
+      resetDecoderForDisplaySwitch();
+      statusEl.textContent = nextId === null ? 'switching to Display 0...' : `switching to vd:${nextId}...`;
+    }
+    renderDisplayTabs();
+  } catch (_) {
+    displayTabError.textContent = 'Failed to reach /api/display';
+  } finally {
+    switchingDisplay = false;
+  }
+}
+
+async function fetchActiveDisplay() {
+  try {
+    const res = await fetch(`/api/display?token=${encodeURIComponent(token)}`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    activeDisplayId = normalizeDisplayId(data && data.display_id);
+    if (Array.isArray(data && data.available_displays)) {
+      knownVirtualDisplays = data.available_displays
+        .filter((d) => d && normalizeDisplayId(d.display_id) !== null)
+        .map((d) => ({
+          display_id: d.display_id,
+          tab_name: d.tab_name || null,
+          package: d.package || null,
+          agent_id: d.agent_id || null,
+        }))
+        .sort((a, b) => a.display_id - b.display_id);
+    }
+    renderDisplayTabs();
+  } catch (_) {
+    renderDisplayTabs();
+  }
+}
+
+function updateVirtualDisplaysFromSnapshot(snap) {
+  const byId = new Map();
+  const devices = Array.isArray(snap && snap.devices) ? snap.devices : [];
+  for (const dev of devices) {
+    const devSerial = dev && dev.device_serial ? String(dev.device_serial) : '';
+    const leases = Array.isArray(dev && dev.active_leases) ? dev.active_leases : [];
+    for (const lease of leases) {
+      const serial = lease.device_serial || devSerial;
+      if (watchedSerial && serial && serial !== watchedSerial) continue;
+      if (!lease.mode || lease.mode.kind !== 'virtual_display') continue;
+      const id = normalizeDisplayId(lease.display_id);
+      if (id === null || byId.has(id)) continue;
+      byId.set(id, {
+        display_id: id,
+        tab_name: (typeof lease.tab_name === 'string' && lease.tab_name.trim()) ? lease.tab_name.trim() : null,
+        package: (typeof lease.mode.package === 'string' && lease.mode.package) ? lease.mode.package : null,
+        agent_id: lease.agent_id || null,
+      });
+    }
+  }
+  knownVirtualDisplays = Array.from(byId.values()).sort((a, b) => a.display_id - b.display_id);
+  if (activeDisplayId !== null && !byId.has(activeDisplayId) && !switchingDisplay) {
+    selectDisplay(null);
+  }
+  renderDisplayTabs();
+}
+
 function renderClearingHouseInactive() {
   lastChSnapshot = null;
+  knownVirtualDisplays = [];
+  renderDisplayTabs();
   chDot.classList.remove('online');
   chStatusText.textContent = 'Offline';
   chModeBadge.textContent = 'standalone';
@@ -1257,6 +2095,7 @@ function renderClearingHouseInactive() {
 }
 
 function renderClearingHouseSnapshot(snap) {
+  updateVirtualDisplaysFromSnapshot(snap);
   const nowMs = estimatedSnapshotNowMs();
   chDot.classList.add('online');
   chStatusText.textContent = 'Online';
@@ -1282,6 +2121,9 @@ function renderClearingHouseSnapshot(snap) {
       left.appendChild(makeEl('span', 'ch-mono', serial));
       const modeDesc = describeSlotMode(lease.mode);
       left.appendChild(makeEl('span', modeDesc.cls, modeDesc.text));
+      if (typeof lease.tab_name === 'string' && lease.tab_name.trim()) {
+        left.appendChild(makeEl('span', 'ch-badge ch-badge-tab', `tab:${lease.tab_name.trim()}`));
+      }
       if (typeof lease.display_id === 'number') {
         left.appendChild(makeEl('span', 'ch-badge ch-badge-disp', `display #${lease.display_id}`));
       }
@@ -1397,6 +2239,8 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) pollClearingHouse();
 });
 
+renderDisplayTabs();
+fetchActiveDisplay();
 pollClearingHouse();
 setInterval(pollClearingHouse, 2500);
 setInterval(refreshClearingHouseTimers, 1000);
@@ -1412,11 +2256,26 @@ ws.onmessage = (ev) => {
     return;
   }
   const f = JSON.parse(ev.data);
+  if (f && f.type === 'display_changed') {
+    const nextId = normalizeDisplayId(f.display_id);
+    if (nextId !== activeDisplayId) {
+      activeDisplayId = nextId;
+      resetDecoderForDisplaySwitch();
+      statusEl.textContent = nextId === null ? 'switching to Display 0...' : `switching to vd:${nextId}...`;
+    }
+    renderDisplayTabs();
+    return;
+  }
+  const frameDisplayId = normalizeDisplayId(f.display_id);
+  if (frameDisplayId !== activeDisplayId) return;
   devW = f.device_width; devH = f.device_height;
   if (!usingH264) {
     img.src = `data:${f.mime};base64,${f.b64}`;
     frames++;
-    statusEl.textContent = f.read_only ? `live (read-only · #${frames})` : `live (interactive · #${frames})`;
+    const dispPrefix = activeDisplayId === null ? '' : `vd:${activeDisplayId} · `;
+    statusEl.textContent = f.read_only
+      ? `live (${dispPrefix}read-only · #${frames})`
+      : `live (${dispPrefix}interactive · #${frames})`;
   }
 };
 
@@ -1599,6 +2458,8 @@ mod tests {
                         pid: Some(1234),
                         host: "localhost".to_string(),
                         display_id: Some(2),
+                        tab_name: Some("shop-tab".to_string()),
+                        keep_alive: true,
                         acquired_at_ms: 1_699_999_990_000,
                         expires_at_ms: 1_700_000_110_000,
                         last_heartbeat_ms: 1_700_000_000_000,
@@ -1613,6 +2474,8 @@ mod tests {
                         pid: Some(1235),
                         host: "localhost".to_string(),
                         display_id: None,
+                        tab_name: None,
+                        keep_alive: false,
                         acquired_at_ms: 1_699_999_995_000,
                         expires_at_ms: 1_700_000_055_000,
                         last_heartbeat_ms: 1_700_000_000_000,
@@ -1629,6 +2492,8 @@ mod tests {
                     pid: Some(2345),
                     host: "localhost".to_string(),
                     ttl_secs: 180,
+                    tab_name: None,
+                    keep_alive: false,
                     enqueued_at_ms: 1_699_999_985_000,
                 }],
             }],
@@ -1638,6 +2503,16 @@ mod tests {
     fn make_test_watch_state(
         token: &str,
         provider: Option<ClearingHouseStatusProvider>,
+    ) -> Arc<WatchState> {
+        make_test_watch_state_with_hooks(token, provider, None, None, None)
+    }
+
+    fn make_test_watch_state_with_hooks(
+        token: &str,
+        provider: Option<ClearingHouseStatusProvider>,
+        initial_display_id: Option<u32>,
+        frame_provider: Option<DisplayFrameProvider>,
+        on_display_change: Option<DisplayChangeCallback>,
     ) -> Arc<WatchState> {
         use papz_mobile_adb::{AdbClient, AdbWire};
 
@@ -1649,8 +2524,10 @@ mod tests {
             false,
         );
         let device = AdbClient::with_wire(wire).device("emulator-5554");
-        let (webp_tx, _) = broadcast::channel::<Arc<String>>(4);
-        let (video_tx, _) = broadcast::channel::<Bytes>(4);
+        let (webp_tx, _) = broadcast::channel::<Arc<String>>(8);
+        let (video_tx, _) = broadcast::channel::<Bytes>(8);
+        let normalized_init = normalize_display_id(initial_display_id);
+        let (active_display_tx, _) = watch::channel(normalized_init);
         Arc::new(WatchState {
             expected_token: token.to_string(),
             device,
@@ -1669,6 +2546,10 @@ mod tests {
             read_only: false,
             h264_enabled: false,
             clearinghouse_status: provider,
+            initial_display_id: normalized_init,
+            active_display_tx,
+            frame_provider,
+            on_display_change,
         })
     }
 
@@ -1768,5 +2649,324 @@ mod tests {
         let roundtrip: BrokerStatusSnapshot =
             serde_json::from_value(parsed["snapshot"].clone()).expect("snapshot roundtrip");
         assert_eq!(roundtrip, expected);
+    }
+
+    #[test]
+    fn watch_html_includes_display_switcher_and_zero_unsafe_dom() {
+        assert!(WATCH_HTML.contains("/api/display"));
+        assert!(WATCH_HTML.contains("displayTabs"));
+        assert!(WATCH_HTML.contains("displayTabList"));
+        assert!(WATCH_HTML.contains("Main (Display 0)"));
+        assert!(WATCH_HTML.contains("tab_name"));
+        assert!(WATCH_HTML.contains("shortPackageName"));
+        assert!(WATCH_HTML.contains("display_changed"));
+        assert!(WATCH_HTML.contains("vd:"));
+        assert!(WATCH_HTML.contains("document.createElement"));
+        assert!(WATCH_HTML.contains(".textContent"));
+        assert!(!WATCH_HTML.contains("innerHTML"));
+        assert!(!WATCH_HTML.contains("outerHTML"));
+        assert!(!WATCH_HTML.contains("insertAdjacentHTML"));
+        assert!(!WATCH_HTML.contains("document.write"));
+        assert!(!WATCH_HTML.contains("eval("));
+    }
+
+    #[test]
+    fn parse_webp_dimensions_handles_vp8_vp8l_and_vp8x() {
+        // VP8X (720 x 1600)
+        let mut vp8x = vec![0u8; 30];
+        vp8x[0..4].copy_from_slice(b"RIFF");
+        vp8x[8..12].copy_from_slice(b"WEBP");
+        vp8x[12..16].copy_from_slice(b"VP8X");
+        let w_m1: u32 = 720 - 1;
+        let h_m1: u32 = 1600 - 1;
+        vp8x[24..27].copy_from_slice(&w_m1.to_le_bytes()[0..3]);
+        vp8x[27..30].copy_from_slice(&h_m1.to_le_bytes()[0..3]);
+        assert_eq!(parse_webp_dimensions(&vp8x), Some((720, 1600)));
+
+        // VP8 lossy (360 x 800)
+        let mut vp8 = vec![0u8; 30];
+        vp8[0..4].copy_from_slice(b"RIFF");
+        vp8[8..12].copy_from_slice(b"WEBP");
+        vp8[12..16].copy_from_slice(b"VP8 ");
+        vp8[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        vp8[26..28].copy_from_slice(&360u16.to_le_bytes());
+        vp8[28..30].copy_from_slice(&800u16.to_le_bytes());
+        assert_eq!(parse_webp_dimensions(&vp8), Some((360, 800)));
+
+        // VP8L lossless (540 x 960)
+        let mut vp8l = vec![0u8; 25];
+        vp8l[0..4].copy_from_slice(b"RIFF");
+        vp8l[8..12].copy_from_slice(b"WEBP");
+        vp8l[12..16].copy_from_slice(b"VP8L");
+        vp8l[20] = 0x2f;
+        let packed: u32 = (540 - 1) | ((960 - 1) << 14);
+        vp8l[21..25].copy_from_slice(&packed.to_le_bytes());
+        assert_eq!(parse_webp_dimensions(&vp8l), Some((540, 960)));
+
+        assert_eq!(parse_webp_dimensions(b"not-a-webp"), None);
+    }
+
+    #[tokio::test]
+    async fn display_endpoint_rejects_unauthenticated_get_and_post() {
+        let state = make_test_watch_state("tok-secret-42", None);
+        let get_no_auth = send_http_request(
+            Arc::clone(&state),
+            "GET /api/display HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(get_no_auth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+
+        let post_bad_auth = send_http_request(
+            state,
+            "POST /api/display?token=wrong HTTP/1.1\r\nHost: localhost\r\nContent-Length: 19\r\n\r\n{\"display_id\":null}",
+        )
+        .await;
+        assert!(post_bad_auth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    }
+
+    #[tokio::test]
+    async fn display_endpoint_switches_between_main_and_active_virtual_display() {
+        let snap = mock_broker_snapshot();
+        let provider: ClearingHouseStatusProvider = Arc::new(move || {
+            let s = snap.clone();
+            Box::pin(async move { Some(s) })
+        });
+        let switched_log: Arc<Mutex<Vec<Option<u32>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_clone = Arc::clone(&switched_log);
+        let cb: DisplayChangeCallback = Arc::new(move |disp| {
+            let l = Arc::clone(&log_clone);
+            Box::pin(async move {
+                l.lock().await.push(disp);
+            })
+        });
+        let state = make_test_watch_state_with_hooks(
+            "tok-secret-42",
+            Some(provider),
+            None,
+            None,
+            Some(cb),
+        );
+        let mut ws_rx = state.webp_tx.subscribe();
+        let mut disp_rx = state.active_display_tx.subscribe();
+
+        // 1. GET /api/display reports Main (Display 0) + active VirtualDisplay #2.
+        let get_resp = send_http_request(
+            Arc::clone(&state),
+            "GET /api/display?token=tok-secret-42 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(get_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(get_resp.contains("Cache-Control: no-store\r\n"));
+        let (_, get_body) = get_resp.split_once("\r\n\r\n").expect("get body");
+        let get_json: serde_json::Value = serde_json::from_str(get_body).expect("get json");
+        assert!(get_json["display_id"].is_null());
+        assert_eq!(get_json["label"], serde_json::json!("Main (Display 0)"));
+        let avail = get_json["available_displays"].as_array().expect("available array");
+        assert_eq!(avail.len(), 2);
+        assert!(avail[0]["display_id"].is_null());
+        assert_eq!(avail[1]["display_id"], serde_json::json!(2));
+        assert_eq!(avail[1]["label"], serde_json::json!("shop-tab"));
+        assert_eq!(avail[1]["tab_name"], serde_json::json!("shop-tab"));
+        assert_eq!(avail[1]["package"], serde_json::json!("com.example.shop"));
+        assert_eq!(
+            format_display_label(Some(3), None, Some("com.example.chat")),
+            "chat · vd:3"
+        );
+
+        // 2. POST /api/display -> switch to VirtualDisplay #2 via Bearer auth.
+        let post_body = r#"{"display_id":2}"#;
+        let post_req = format!(
+            "POST /api/display HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-secret-42\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            post_body.len(),
+            post_body
+        );
+        let post_resp = send_http_request(Arc::clone(&state), &post_req).await;
+        assert!(post_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(post_resp.contains("Cache-Control: no-store\r\n"));
+        let (_, body) = post_resp.split_once("\r\n\r\n").expect("post body");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("post json");
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(parsed["display_id"], serde_json::json!(2));
+        assert_eq!(state.current_display(), Some(2));
+        assert!(disp_rx.has_changed().expect("watch changed"));
+        assert_eq!(*disp_rx.borrow_and_update(), Some(2));
+
+        let ws_evt = ws_rx.try_recv().expect("display_changed ws broadcast");
+        let evt_json: serde_json::Value = serde_json::from_str(&ws_evt).expect("ws evt json");
+        assert_eq!(evt_json["type"], serde_json::json!("display_changed"));
+        assert_eq!(evt_json["display_id"], serde_json::json!(2));
+
+        // 3. POST /api/display with `null` switches back to Display 0 (`None`).
+        let back_body = r#"{"display_id":null}"#;
+        let back_req = format!(
+            "POST /api/display?token=tok-secret-42 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            back_body.len(),
+            back_body
+        );
+        let back_resp = send_http_request(Arc::clone(&state), &back_req).await;
+        assert!(back_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, body) = back_resp.split_once("\r\n\r\n").expect("back body");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("back json");
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert!(parsed["display_id"].is_null());
+        assert_eq!(state.current_display(), None);
+
+        // 4. Explicit `0` normalizes cleanly to `None` (Main Display 0).
+        let zero_body = r#"{"display_id":0}"#;
+        let zero_req = format!(
+            "POST /api/display?token=tok-secret-42 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            zero_body.len(),
+            zero_body
+        );
+        let zero_resp = send_http_request(Arc::clone(&state), &zero_req).await;
+        assert!(zero_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(state.current_display(), None);
+
+        // Callback observed `None -> Some(2) -> None` (idempotent `0` did not re-fire).
+        assert_eq!(*switched_log.lock().await, vec![Some(2), None]);
+    }
+
+    #[tokio::test]
+    async fn display_endpoint_rejects_invalid_and_inactive_display_ids() {
+        let snap = mock_broker_snapshot();
+        let provider: ClearingHouseStatusProvider = Arc::new(move || {
+            let s = snap.clone();
+            Box::pin(async move { Some(s) })
+        });
+        let state = make_test_watch_state("tok-secret-42", Some(provider));
+
+        for invalid_body in [
+            r#"{"display_id":99}"#,
+            r#"{"display_id":-1}"#,
+            r#"{"display_id":"2"}"#,
+            r#"{"display_id":2.5}"#,
+            r#"{"display_id":4294967296}"#,
+            r#"{}"#,
+            r#"not-json"#,
+        ] {
+            let req = format!(
+                "POST /api/display?token=tok-secret-42 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                invalid_body.len(),
+                invalid_body
+            );
+            let resp = send_http_request(Arc::clone(&state), &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "expected 400 for body {invalid_body}, got: {resp}"
+            );
+            assert!(resp.contains("Cache-Control: no-store\r\n"));
+            assert_eq!(state.current_display(), None);
+        }
+
+        // Unsupported HTTP method -> 405 Method Not Allowed.
+        let del_resp = send_http_request(
+            Arc::clone(&state),
+            "DELETE /api/display?token=tok-secret-42 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(del_resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        // Oversized body -> 413 Payload Too Large.
+        let huge_req = format!(
+            "POST /api/display?token=tok-secret-42 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            MAX_API_BODY_BYTES + 1
+        );
+        let huge_resp = send_http_request(Arc::clone(&state), &huge_req).await;
+        assert!(huge_resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+
+        // Standalone watch (no Clearing House, unreachable ADB) fails closed on unknown VD.
+        let standalone = make_test_watch_state("tok-secret-42", None);
+        let vd_body = r#"{"display_id":2}"#;
+        let vd_req = format!(
+            "POST /api/display?token=tok-secret-42 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            vd_body.len(),
+            vd_body
+        );
+        let standalone_resp = send_http_request(standalone, &vd_req).await;
+        assert!(standalone_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    }
+
+    #[tokio::test]
+    async fn display_frame_provider_receives_switched_display_target() {
+        use papz_mobile_adb::{AdbClient, AdbWire};
+
+        let wire = AdbWire::new(
+            "127.0.0.1".to_string(),
+            1,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            false,
+        );
+        let device = AdbClient::with_wire(wire).device("emulator-5554");
+
+        let seen_displays: Arc<Mutex<Vec<Option<u32>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_displays);
+        let frame_provider: DisplayFrameProvider = Arc::new(move |display_id, _max_dim, _q| {
+            let seen = Arc::clone(&seen_clone);
+            Box::pin(async move {
+                seen.lock().await.push(display_id);
+                let (dw, dh) = if display_id.is_some() {
+                    (720, 1600)
+                } else {
+                    (1080, 2400)
+                };
+                Some(WatchDisplayFrame {
+                    width: dw,
+                    height: dh,
+                    device_width: dw,
+                    device_height: dh,
+                    webp_bytes: vec![0x52, 0x49, 0x46, 0x46],
+                })
+            })
+        });
+
+        let opts = WatchOptions {
+            bind_addr: "127.0.0.1:0".to_string(),
+            fps: 15.0,
+            token: Some("tok-frame-test".to_string()),
+            ..WatchOptions::default()
+        };
+        let cfg = WatchServerConfig::from(opts).with_frame_provider(frame_provider);
+        let debug_str = format!("{cfg:?}");
+        assert!(debug_str.contains("frame_provider: Some(\"<provider>\")"));
+
+        let (handle, server_task) = start_watch_server(device, cfg).await.expect("start server");
+        let mut frame_rx = handle.state.webp_tx.subscribe();
+
+        // Wait for initial Display 0 capture.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if seen_displays.lock().await.contains(&None) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen_displays.lock().await.contains(&None));
+
+        // Switch active display to VD #2 and confirm frame_provider receives Some(2) & broadcasts it.
+        handle.set_active_display(Some(2)).await;
+        assert_eq!(handle.active_display(), Some(2));
+
+        let mut saw_vd2_frame = false;
+        let vd_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < vd_deadline {
+            if let Ok(Ok(msg)) =
+                tokio::time::timeout(Duration::from_millis(200), frame_rx.recv()).await
+            {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) {
+                    if val.get("b64").is_some() && val["display_id"] == serde_json::json!(2) {
+                        assert_eq!(val["device_width"], serde_json::json!(720));
+                        assert_eq!(val["device_height"], serde_json::json!(1600));
+                        saw_vd2_frame = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(seen_displays.lock().await.contains(&Some(2)));
+        assert!(saw_vd2_frame, "expected WebP frame broadcast for display_id=2");
+
+        handle.shutdown();
+        let _ = server_task.await;
     }
 }
