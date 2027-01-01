@@ -146,6 +146,10 @@ pub struct MobileSession {
     pub adb: AdbClient,
     active_serial: Option<String>,
     active_ios: Option<IosDevice>,
+    /// True once [`Self::select_device`] has resolved `active_serial` (and `active_ios` for iOS
+    /// targets), preventing broker-managed sessions from skipping initial resolution on an
+    /// explicit `-s <serial>` hint while still avoiding redundant re-selection afterward.
+    device_resolved: bool,
     ios_runner_override: Option<String>,
     ios_auto_start_runner: bool,
     ios_auto_start_attempted: HashSet<String>,
@@ -171,6 +175,7 @@ impl MobileSession {
             adb,
             active_serial: preferred_serial,
             active_ios: None,
+            device_resolved: false,
             ios_runner_override,
             ios_auto_start_runner: ios_auto_start_env_enabled(),
             ios_auto_start_attempted: HashSet::new(),
@@ -199,13 +204,15 @@ impl MobileSession {
     /// Configures an explicit `PapzIosRunner` endpoint (e.g., `127.0.0.1:8468`, `<desktop-ip>:8468`,
     /// or `usb:<device_id>[:<port>]`) so commands can target a forwarded or local iOS runner directly.
     pub fn set_ios_runner_override(&mut self, addr: Option<String>) {
-        self.ios_runner_override = addr.and_then(|s| {
+        let next = addr.and_then(|s| {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         });
-        if self.ios_runner_override.is_some() {
+        if next != self.ios_runner_override {
             self.active_ios = None;
+            self.device_resolved = false;
         }
+        self.ios_runner_override = next;
     }
 
     /// Returns the active explicit `PapzIosRunner` override, if any.
@@ -294,6 +301,10 @@ impl MobileSession {
 
     /// Sets the target device serial hint (used when binding a warm Clearing House tab).
     pub fn set_preferred_serial(&mut self, serial: String) {
+        if self.active_serial.as_deref() != Some(serial.as_str()) {
+            self.active_ios = None;
+            self.device_resolved = false;
+        }
         self.active_serial = Some(serial);
     }
 
@@ -315,6 +326,7 @@ impl MobileSession {
             adb: self.adb.clone(),
             active_serial: self.active_serial.clone(),
             active_ios: self.active_ios.clone(),
+            device_resolved: self.device_resolved,
             ios_runner_override: self.ios_runner_override.clone(),
             ios_auto_start_runner: self.ios_auto_start_runner,
             ios_auto_start_attempted: self.ios_auto_start_attempted.clone(),
@@ -347,6 +359,7 @@ impl MobileSession {
             adb: self.adb.clone(),
             active_serial: self.active_serial.clone(),
             active_ios: self.active_ios.clone(),
+            device_resolved: self.device_resolved,
             ios_runner_override: self.ios_runner_override.clone(),
             ios_auto_start_runner: self.ios_auto_start_runner,
             ios_auto_start_attempted: self.ios_auto_start_attempted.clone(),
@@ -580,21 +593,6 @@ impl MobileSession {
                 }
             }
         }
-    }
-
-    /// Resolves the target device platform (`Android` vs `Ios`) without acquiring advisory locks
-    /// or mutating session state. Returns `None` when no unique online target can be determined.
-    pub async fn resolve_target_platform(
-        &self,
-        serial_override: Option<&str>,
-    ) -> Option<Platform> {
-        if self.active_ios.is_some() {
-            return Some(Platform::Ios);
-        }
-        self.resolve_online_device(serial_override)
-            .await
-            .ok()
-            .map(|(info, _)| info.platform)
     }
 
     /// Resolves `(width, height)` in the driver's native input coordinate space (Android physical
@@ -1186,6 +1184,7 @@ impl MobileSession {
         }
         self.active_serial = Some(chosen.serial.clone());
         self.active_ios = ios_dev;
+        self.device_resolved = true;
         self.sync_active_session_lease(&chosen.serial);
         Ok(chosen)
     }
@@ -1420,6 +1419,7 @@ impl MobileSession {
         if let Some(s) = serial_override {
             Box::pin(self.select_device(Some(s))).await?;
         } else if self.active_serial.is_none()
+            || !self.device_resolved
             || (!self.broker_managed && self.active_lease.is_none())
         {
             Box::pin(self.select_device(None)).await?;
@@ -8149,6 +8149,167 @@ mod tests {
                 .expect("legacy dev flock must be released when set_broker_managed(true)");
 
         mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test]
+    async fn broker_managed_explicit_ios_serial_dispatches_to_ios_and_blocks_android_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. Mock ADB server advertising an online Android device to mirror multi-device hosts
+        //    (Android + iOS simultaneously attached, requiring `-s <ios-serial>`).
+        let adb_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock adb");
+        let adb_addr = adb_listener.local_addr().expect("adb local addr");
+        let adb_queries = Arc::new(AtomicUsize::new(0));
+        let adb_queries_srv = Arc::clone(&adb_queries);
+        let mock_adb = tokio::spawn(async move {
+            let body = "mock-android-1         device usb:1-2 model:Pixel_8a\n";
+            let resp = format!("OKAY{:04x}{body}", body.len());
+            while let Ok((mut sock, _)) = adb_listener.accept().await {
+                let mut len_buf = [0u8; 4];
+                if sock.read_exact(&mut len_buf).await.is_err() {
+                    continue;
+                }
+                let req_len = usize::from_str_radix(
+                    std::str::from_utf8(&len_buf).unwrap_or("0"),
+                    16,
+                )
+                .unwrap_or(0);
+                let mut payload = vec![0u8; req_len];
+                if sock.read_exact(&mut payload).await.is_err() {
+                    continue;
+                }
+                adb_queries_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 2. Minimal mock PapzIosRunner answering /health and /app/launch so we verify
+        //    an end-to-end broker-managed command (`launch`) hits iOS, not ADB.
+        let ios_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock ios");
+        let ios_addr = ios_listener.local_addr().expect("ios local addr");
+        let ios_hits = Arc::new(AtomicUsize::new(0));
+        let ios_hits_srv = Arc::clone(&ios_hits);
+        let mock_ios = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = ios_listener.accept().await {
+                let hits = Arc::clone(&ios_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = if first_line.starts_with("GET /health") {
+                        r#"{"ok":true,"service":"PapzIosRunner","version":"0.2.0","screen_width":768,"screen_height":1024,"scale_factor":2.0}"#
+                    } else {
+                        r#"{"ok":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let lock_dir = std::env::temp_dir().join(format!(
+            "papz-broker-ios-select-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&lock_dir).expect("mkdir lock_dir");
+        let ios_serial = format!("ios-runner:{ios_addr}");
+
+        // Hold an external legacy dev flock on the Android serial to prove broker-managed
+        // resolution never touches legacy flocks either.
+        let _external_android_lock =
+            DeviceLease::try_acquire_scoped(&lock_dir, "mock-android-1", "dev")
+                .expect("acquire external android dev lock");
+
+        // 3. Mirror `main.rs`: MobileSession::new(cfg, Some(ios_serial)) followed immediately
+        //    by `set_broker_managed(true)` WITHOUT an explicit prior `select_device` call.
+        let mut cfg = MobileConfig::default();
+        cfg.adb.host = adb_addr.ip().to_string();
+        cfg.adb.port = adb_addr.port();
+        cfg.policy.lock_dir = lock_dir.display().to_string();
+        cfg.ios.runner_addr = Some(ios_addr.to_string());
+
+        let mut sess = MobileSession::new(cfg, Some(ios_serial.clone())).expect("new session");
+        sess.set_broker_managed(true);
+        assert!(!sess.device_resolved);
+
+        // 4. First `active_driver(None)` MUST resolve `active_ios` and return `ActiveDriver::Ios`.
+        let driver = sess
+            .active_driver(None)
+            .await
+            .expect("broker-managed explicit iOS serial must resolve to iOS driver");
+        match driver {
+            ActiveDriver::Ios(ios) => assert_eq!(ios.serial(), ios_serial),
+            ActiveDriver::Android(dev) => panic!(
+                "explicit iOS serial mistakenly routed to Android ADB: {}",
+                dev.serial()
+            ),
+        }
+        assert!(sess.device_resolved);
+        assert!(sess.active_lease.is_none());
+
+        // End-to-end iOS command (`launch`) must hit the mock iOS runner, not ADB.
+        let launched = sess
+            .launch(None, Some("com.apple.Preferences"), None, None)
+            .await
+            .expect("broker-managed iOS launch");
+        assert!(launched.contains("com.apple.Preferences"));
+        assert!(ios_hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            adb_queries.load(Ordering::SeqCst),
+            0,
+            "DirectRunner iOS target must never query ADB"
+        );
+
+        // 5. Android-only `active_device(None)` must reject the iOS target cleanly instead of
+        //    falling through to `adb.device(ios_serial)`.
+        let android_err = sess
+            .active_device(None)
+            .await
+            .expect_err("active_device must fail cleanly on iOS target");
+        let msg = android_err.to_string();
+        assert!(
+            msg.contains("Android-only") && msg.contains("iOS"),
+            "unexpected active_device error for iOS target: {msg}"
+        );
+
+        // 6. Switching `set_preferred_serial` to an Android serial invalidates `active_ios` and
+        //    `device_resolved`, resolving once to `ActiveDriver::Android` without re-querying.
+        sess.set_preferred_serial("mock-android-1".to_string());
+        assert!(!sess.device_resolved);
+        assert!(sess.active_ios.is_none());
+
+        let android_driver = sess
+            .active_driver(None)
+            .await
+            .expect("switching preferred serial to Android resolves via ADB without legacy flock");
+        match android_driver {
+            ActiveDriver::Android(dev) => assert_eq!(dev.serial(), "mock-android-1"),
+            ActiveDriver::Ios(ios) => {
+                panic!("expected Android driver after switch, got iOS {}", ios.serial())
+            }
+        }
+        let queries_after_android = adb_queries.load(Ordering::SeqCst);
+        assert_eq!(queries_after_android, 1);
+
+        // Subsequent `active_device(None)` reuses the resolved Android driver with zero extra queries.
+        let reused = sess
+            .active_device(None)
+            .await
+            .expect("reused Android device");
+        assert_eq!(reused.serial(), "mock-android-1");
+        assert_eq!(adb_queries.load(Ordering::SeqCst), queries_after_android);
+
+        mock_adb.abort();
+        mock_ios.abort();
         let _ = std::fs::remove_dir_all(&lock_dir);
     }
 

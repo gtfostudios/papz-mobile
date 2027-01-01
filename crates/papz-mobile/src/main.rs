@@ -1898,9 +1898,15 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 if eligible && !sess.policy.read_only {
                     // Auto virtual displays are Android-only (`papz-helper.dex`); skip on iOS
                     // targets so `launch`/`snap`/`audit` do not emit a spurious warning.
+                    // Resolving via `select_device` (already broker-managed) populates `active_ios`
+                    // and marks `device_resolved = true`, avoiding a second discovery round-trip.
                     let target_platform = match ch_target_platform {
                         Some(p) => Some(p),
-                        None => sess.resolve_target_platform(serial_hint.as_deref()).await,
+                        None => sess
+                            .select_device(serial_hint.as_deref())
+                            .await
+                            .ok()
+                            .map(|info| info.platform),
                     };
                     if should_attempt_auto_virtual_display(target_platform) {
                         let spec = broker::default_auto_virtual_display_spec(
