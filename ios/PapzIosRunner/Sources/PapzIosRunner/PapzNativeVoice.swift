@@ -49,8 +49,9 @@ public enum PapzVoiceError: LocalizedError {
 ///   serialized on a dedicated queue so concurrent requests never race on the shared synthesizer,
 ///   capturing synthesized PCM buffers directly in memory into a 16-bit PCM RIFF/WAVE payload.
 /// - **Offline STT (zero microphone permission):** Uses `@available(iOS 26.0, *)` `SpeechAnalyzer`
-///   with `SpeechTranscriber` on iOS 26+, falling back cleanly to iOS 13–25
-///   `SFSpeechURLRecognitionRequest` with `requiresOnDeviceRecognition = true`.
+///   with `SpeechTranscriber` on Xcode 26+ / iOS 26+ (`#if compiler(>=6.2)`), falling back cleanly
+///   to iOS 13–25 (and pre-Xcode-26 SDK builds) `SFSpeechURLRecognitionRequest` with
+///   `requiresOnDeviceRecognition = true`.
 public final class PapzNativeVoice {
     private static let maxTtsCharacters = 4096
     private static let ttsTimeoutSeconds: TimeInterval = 30.0
@@ -185,6 +186,8 @@ public final class PapzNativeVoice {
         let locale = localeIdentifier.flatMap { $0.isEmpty ? nil : Locale(identifier: $0) } ?? Locale(identifier: "en-US")
 
         #if canImport(Speech)
+        // `SpeechAnalyzer` / `SpeechTranscriber` only ship in the iOS 26 / macOS 26 SDK (Xcode 26 / Swift 6.2+).
+        #if compiler(>=6.2)
         if #available(iOS 26.0, macOS 26.0, *) {
             Task {
                 defer { try? FileManager.default.removeItem(at: tempUrl) }
@@ -197,9 +200,10 @@ public final class PapzNativeVoice {
             }
             return
         }
+        #endif
 
-        // iOS 13–25 fallback: file-based on-device recognition (`requiresOnDeviceRecognition = true`)
-        // requires zero microphone permission.
+        // iOS 13–25 fallback (and pre-Xcode-26 SDK builds): file-based on-device recognition
+        // (`requiresOnDeviceRecognition = true`) requires zero microphone permission.
         Self.transcribeWithLegacyOnDeviceRecognizer(fileUrl: tempUrl, locale: locale) { result in
             try? FileManager.default.removeItem(at: tempUrl)
             completion(result)
@@ -213,6 +217,7 @@ public final class PapzNativeVoice {
     // MARK: - iOS 26+ SpeechAnalyzer / SpeechTranscriber
 
     #if canImport(Speech)
+    #if compiler(>=6.2)
     @available(iOS 26.0, macOS 26.0, *)
     private static func transcribeWithSpeechAnalyzer(
         fileUrl: URL,
@@ -240,6 +245,7 @@ public final class PapzNativeVoice {
             confidence: nil
         )
     }
+    #endif
 
     // MARK: - iOS 13–25 On-Device SFSpeechURLRecognitionRequest Fallback
 
