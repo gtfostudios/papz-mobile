@@ -10,33 +10,53 @@ use std::path::{Path, PathBuf};
 
 /// Expected image type string for Personalized Developer Disk Images (iOS 17+).
 pub const PERSONALIZED_IMAGE_TYPE: &str = "Personalized";
-/// RSD service whose advertisement confirms Developer Disk Image services are already active.
-pub const DTSERVICEHUB_RSD_SERVICE: &str = "com.apple.instruments.dtservicehub";
-
-/// Returns `true` when `rsd` already advertises `com.apple.instruments.dtservicehub`.
+/// RSD service whose advertisement confirms DVT / Instruments services are active.
 ///
-/// On iPadOS 17.7+, `dtservicehub` can already be live over RSD even when `LookupImage` returns
-/// empty; skipping the 19.5+ MiB Personalized DDI upload avoids both wasted transfer time and
-/// `usbip`/`usbmuxd 1.1.1` bulk mux desyncs over `jktcp`.
+/// Note: on live iPadOS 17.7.12, `dtservicehub` is already advertised BEFORE Personalized DDI is
+/// mounted, so it must NOT be used alone as a Personalized DDI / XCTest readiness check.
+pub const DTSERVICEHUB_RSD_SERVICE: &str = "com.apple.instruments.dtservicehub";
+/// Primary RSD service advertised ONLY AFTER Personalized DDI is mounted (required by XCTest).
+pub const TESTMANAGERD_RSD_SERVICE: &str = "com.apple.dt.testmanagerd.remote";
+/// Automation RSD companion service advertised alongside `testmanagerd.remote` after DDI mount.
+pub const TESTMANAGERD_AUTOMATION_RSD_SERVICE: &str = "com.apple.dt.testmanagerd.remote.automation";
+
+/// Returns `true` when `rsd` advertises `com.apple.instruments.dtservicehub` (for DVT-only callers).
+///
+/// Do NOT use this alone to decide whether Personalized DDI is mounted for XCTest: on live
+/// iPadOS 17.7.12, `dtservicehub` is advertised even before DDI mount, whereas
+/// [`rsd_has_testmanagerd`] accurately reflects Personalized DDI + XCTest readiness.
 #[must_use]
 pub fn rsd_has_dtservicehub(rsd: &RsdHandshake) -> bool {
     rsd.has_service(DTSERVICEHUB_RSD_SERVICE)
 }
 
-/// Pure predicate deciding whether a Personalized DDI is already mounted/active on the device.
+/// Returns `true` when `rsd` advertises `com.apple.dt.testmanagerd.remote` or
+/// `com.apple.dt.testmanagerd.remote.automation`.
+///
+/// On live iPadOS 17.7.12, `dtservicehub` is already present before Personalized DDI mount,
+/// whereas `testmanagerd.remote` (and `.automation`) only appear AFTER Personalized DDI is
+/// mounted and `XCUITestService` can connect.
+#[must_use]
+pub fn rsd_has_testmanagerd(rsd: &RsdHandshake) -> bool {
+    rsd.has_service(TESTMANAGERD_RSD_SERVICE)
+        || rsd.has_service(TESTMANAGERD_AUTOMATION_RSD_SERVICE)
+}
+
+/// Pure predicate deciding whether a Personalized DDI is already mounted and XCTest-ready.
 ///
 /// Combines:
 /// - `LookupImage("Personalized")` non-empty signature
 /// - `CopyDevices` non-empty list (iOS 27.0 quirk where `LookupImage` can return empty)
-/// - RSD `com.apple.instruments.dtservicehub` advertisement (iPadOS 17.7+ quirk where developer
-///   services are already active without needing a bulk Personalized DDI upload)
+/// - RSD `com.apple.dt.testmanagerd.remote` / `.automation` advertisement (confirms Personalized
+///   DDI is mounted and XCTest-ready without triggering a redundant ~19.5 MiB upload; `dtservicehub`
+///   alone is NOT sufficient because iPadOS 17.7.12 advertises it prior to DDI mount)
 #[must_use]
 pub const fn is_ddi_already_mounted(
     lookup_present: bool,
     devices_present: bool,
-    dtservicehub_advertised: bool,
+    testmanagerd_advertised: bool,
 ) -> bool {
-    lookup_present || devices_present || dtservicehub_advertised
+    lookup_present || devices_present || testmanagerd_advertised
 }
 
 /// Resolved on-disk Personalized DDI bundle (`Image.dmg`, `BuildManifest.plist`, `*.trustcache`).
@@ -255,10 +275,11 @@ pub async fn query_developer_mode_status_rsd(
 /// Mounts a Personalized Developer Disk Image (`Image.dmg` + `BuildManifest.plist` + `*.trustcache`)
 /// over an active RSD userspace tunnel using `mobile_image_mounter::mount_personalized_rsd` + TSS.
 ///
-/// Checks RSD `com.apple.instruments.dtservicehub` advertisement, `LookupImage("Personalized")`,
-/// and `CopyDevices` before uploading so already-mounted devices (including iPadOS 17.7+ where
-/// `dtservicehub` is already active and iOS 27.0 where `LookupImage` may return empty) are handled
-/// idempotently without uploading a ~19.5 MiB image.
+/// Checks RSD `com.apple.dt.testmanagerd.remote` (or `.automation`), `LookupImage("Personalized")`,
+/// and `CopyDevices` before uploading so already-mounted devices (including iOS 27.0 where
+/// `LookupImage` may return empty) are handled idempotently without uploading a ~19.5 MiB image.
+/// (`com.apple.instruments.dtservicehub` alone is intentionally NOT treated as DDI-mounted because
+/// iPadOS 17.7.12 advertises it before Personalized DDI mounting.)
 ///
 /// # `usbip` + `usbmuxd 1.1.1` bulk-transfer quirk
 /// Streaming a ~19.5 MiB Personalized DDI through the `jktcp` RSD tunnel (`mtu=16000`) over
@@ -282,9 +303,9 @@ pub async fn mount_personalized_ddi_rsd(
         )
     })?;
 
-    // 2. Fast-path: if dtservicehub is already advertised over RSD, developer services are live
-    // and we avoid opening ImageMounter or uploading ~19.5 MiB over jktcp.
-    if is_ddi_already_mounted(false, false, rsd_has_dtservicehub(session.rsd())) {
+    // 2. Fast-path: if testmanagerd.remote is already advertised over RSD, Personalized DDI is
+    // mounted and XCTest-ready; skip ImageMounter and avoid uploading ~19.5 MiB over jktcp.
+    if is_ddi_already_mounted(false, false, rsd_has_testmanagerd(session.rsd())) {
         return Ok(DdiMountReport {
             already_mounted: true,
             mounted_via_rsd: true,
@@ -487,8 +508,8 @@ pub async fn mount_personalized_ddi_usb(
 /// Convenience wrapper that opens a userspace tunnel and ensures a Personalized DDI is mounted
 /// from `ddi_dir` (defaulting to [`crate::rsd::ddi_cache_dir()`]).
 ///
-/// Returns immediately without uploading if `com.apple.instruments.dtservicehub` is already
-/// advertised over RSD. When a fresh upload is required, prefers plain USB Lockdown
+/// Returns immediately without uploading if `com.apple.dt.testmanagerd.remote` (or `.automation`)
+/// is already advertised over RSD. When a fresh upload is required, prefers plain USB Lockdown
 /// (`mount_personalized_ddi_usb` path) to avoid `usbip`/`usbmuxd 1.1.1` `jktcp` 49152-byte bulk
 /// mux desyncs, falling back to [`mount_personalized_ddi_rsd`] if plain USB Lockdown fails.
 ///
@@ -507,8 +528,8 @@ pub async fn ensure_personalized_ddi_mounted(
         let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
         let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
 
-        // Fast-path: dtservicehub is already live over RSD — skip bulk DDI upload completely.
-        if is_ddi_already_mounted(false, false, rsd_has_dtservicehub(session.rsd())) {
+        // Fast-path: testmanagerd.remote is already live over RSD — Personalized DDI is mounted.
+        if is_ddi_already_mounted(false, false, rsd_has_testmanagerd(session.rsd())) {
             let unique_chip_id = session.unique_chip_id().unwrap_or_default();
             return Ok(DdiMountReport {
                 already_mounted: true,
@@ -581,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn is_ddi_already_mounted_combines_lookup_devices_and_dtservicehub() {
+    fn is_ddi_already_mounted_combines_lookup_devices_and_testmanagerd() {
         assert!(!is_ddi_already_mounted(false, false, false));
         assert!(is_ddi_already_mounted(true, false, false));
         assert!(is_ddi_already_mounted(false, true, false));
@@ -590,47 +611,63 @@ mod tests {
     }
 
     #[test]
-    fn rsd_has_dtservicehub_detects_advertised_instruments_service() {
+    fn rsd_has_dtservicehub_and_testmanagerd_distinguish_pre_and_post_ddi_mount() {
         use crate::host::tunnel::{
             convert_discovery_to_rsd_handshake, RawRsdDiscovery, RawRsdServiceEntry,
         };
 
-        let with_dvt = convert_discovery_to_rsd_handshake(&RawRsdDiscovery {
-            udid: "366f289a64655dcecf87a71e64602831350095b1".to_string(),
-            product_version: "17.7.12".to_string(),
-            build_version: Some("21H472".to_string()),
-            product_type: Some("iPad7,6".to_string()),
-            unique_chip_id: Some(7_425_629_299_015_718),
-            protocol_version: 3,
-            peer_uuid: "peer".to_string(),
-            services: vec![RawRsdServiceEntry {
-                name: DTSERVICEHUB_RSD_SERVICE.to_string(),
-                entitlement: None,
-                port: 49216,
-                uses_remote_xpc: false,
-                features: vec![],
-                service_version: None,
-            }],
-        });
-        assert!(rsd_has_dtservicehub(&with_dvt));
+        let make_rsd = |service_names: &[&str]| {
+            convert_discovery_to_rsd_handshake(&RawRsdDiscovery {
+                udid: "366f289a64655dcecf87a71e64602831350095b1".to_string(),
+                product_version: "17.7.12".to_string(),
+                build_version: Some("21H472".to_string()),
+                product_type: Some("iPad7,6".to_string()),
+                unique_chip_id: Some(7_425_629_299_015_718),
+                protocol_version: 3,
+                peer_uuid: "peer".to_string(),
+                services: service_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| RawRsdServiceEntry {
+                        name: (*name).to_string(),
+                        entitlement: None,
+                        port: 49216 + i as u16,
+                        uses_remote_xpc: false,
+                        features: vec![],
+                        service_version: None,
+                    })
+                    .collect(),
+            })
+        };
 
-        let without_dvt = convert_discovery_to_rsd_handshake(&RawRsdDiscovery {
-            udid: "366f289a64655dcecf87a71e64602831350095b1".to_string(),
-            product_version: "17.7.12".to_string(),
-            build_version: Some("21H472".to_string()),
-            product_type: Some("iPad7,6".to_string()),
-            unique_chip_id: Some(7_425_629_299_015_718),
-            protocol_version: 3,
-            peer_uuid: "peer".to_string(),
-            services: vec![RawRsdServiceEntry {
-                name: "com.apple.coredevice.appservice".to_string(),
-                entitlement: None,
-                port: 51001,
-                uses_remote_xpc: true,
-                features: vec![],
-                service_version: None,
-            }],
-        });
-        assert!(!rsd_has_dtservicehub(&without_dvt));
+        // Pre-DDI iPadOS 17.7.12 state: dtservicehub is already live, testmanagerd is NOT.
+        let pre_ddi = make_rsd(&[DTSERVICEHUB_RSD_SERVICE]);
+        assert!(rsd_has_dtservicehub(&pre_ddi));
+        assert!(!rsd_has_testmanagerd(&pre_ddi));
+        assert!(!is_ddi_already_mounted(
+            false,
+            false,
+            rsd_has_testmanagerd(&pre_ddi)
+        ));
+
+        // Post-DDI state: testmanagerd.remote advertised.
+        let post_ddi = make_rsd(&[DTSERVICEHUB_RSD_SERVICE, TESTMANAGERD_RSD_SERVICE]);
+        assert!(rsd_has_dtservicehub(&post_ddi));
+        assert!(rsd_has_testmanagerd(&post_ddi));
+        assert!(is_ddi_already_mounted(
+            false,
+            false,
+            rsd_has_testmanagerd(&post_ddi)
+        ));
+
+        // Automation companion service alone also proves DDI mounted.
+        let automation_only = make_rsd(&[TESTMANAGERD_AUTOMATION_RSD_SERVICE]);
+        assert!(!rsd_has_dtservicehub(&automation_only));
+        assert!(rsd_has_testmanagerd(&automation_only));
+
+        // Neither service advertised.
+        let base_only = make_rsd(&["com.apple.coredevice.appservice"]);
+        assert!(!rsd_has_dtservicehub(&base_only));
+        assert!(!rsd_has_testmanagerd(&base_only));
     }
 }

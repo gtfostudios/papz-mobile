@@ -27,8 +27,20 @@ use papz_mobile_core::{
 };
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_ios::{
-    discover_ios_devices, simctl as ios_simctl, DdiTrain, IosTarget, IosVoiceSttRequest,
-    IosVoiceTtsRequest, PrivacyAction, SimAppearance,
+    ddi_cache_dir, discover_ios_devices,
+    host::{
+        ddi::{locate_personalized_ddi_assets, mount_personalized_ddi_usb, rsd_has_testmanagerd},
+        host_stack_enabled,
+        installer::{list_installed_apps, AppFilter, InstalledAppInfo},
+        list_usbmuxd_devices,
+        native_dvt::{capture_dvt_screenshot_usb, is_png_signature},
+        parse_usbmuxd_target,
+        tunnel::discover_rsd_over_usb,
+        xctest_host::{is_valid_bundle_id, launch_xctest_runner, XctestLaunchOptions},
+        HostConnectionKind, HostProviderConfig,
+    },
+    simctl as ios_simctl, DdiTrain, IosTarget, IosVoiceSttRequest, IosVoiceTtsRequest,
+    PapzIosRunnerClient, PrivacyAction, SimAppearance, DEFAULT_RUNNER_PORT,
 };
 use papz_mobile_media::{
     inspect_lmirec, run_watch_server_with_config, start_watch_server, Pmv1Packet, WatchHandle,
@@ -1387,6 +1399,42 @@ enum IosAction {
     Info {
         /// Target iOS device or simulator UDID
         udid: String,
+    },
+    /// Launch PapzIosRunner (or custom .xctrunner) over pure-Rust USB XCTest + port forward until Ctrl-C
+    Start {
+        /// Target physical iOS device UDID (auto-selects first USB device if omitted)
+        #[arg(long)]
+        udid: Option<String>,
+        /// Explicit .xctrunner bundle ID (auto-discovers installed *.xctrunner* app if omitted)
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// Local Personalized DDI directory (Image.dmg + BuildManifest.plist + *.trustcache)
+        #[arg(long)]
+        ddi_dir: Option<PathBuf>,
+        /// On-device HTTP port exposed by PapzIosRunner (default 8468)
+        #[arg(long, default_value_t = DEFAULT_RUNNER_PORT)]
+        port: u16,
+        /// Max seconds to wait for runner /health readiness after launch (default 45)
+        #[arg(long, default_value_t = 45)]
+        timeout_secs: u64,
+    },
+    /// List installed iOS applications on a USB-connected device via pure-Rust installation_proxy
+    Apps {
+        /// Target physical iOS device UDID (auto-selects first USB device if omitted)
+        #[arg(long)]
+        udid: Option<String>,
+        /// Application type filter: `user`, `system`, or `all` (default `user`)
+        #[arg(long = "type", default_value = "user")]
+        app_type: String,
+    },
+    /// Capture a zero-runner-RAM PNG screenshot directly via DVT ScreenshotClient over RSD
+    DvtShot {
+        /// Output PNG file path
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        /// Target physical iOS device UDID (auto-selects first USB device if omitted)
+        #[arg(long)]
+        udid: Option<String>,
     },
     /// Pass-through controls for macOS `xcrun simctl` iOS Simulators
     Simctl {
@@ -5141,7 +5189,7 @@ async fn run_cli_command(
             }
         }
         Commands::Ios { action } => {
-            run_ios_command(sess, action, mode).await?;
+            Box::pin(run_ios_command(sess, action, mode)).await?;
         }
         Commands::Fleet { action } => {
             run_fleet_command(sess, action, mode).await?;
@@ -6825,6 +6873,30 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
                 }
             }
         }
+        IosAction::Start {
+            udid,
+            bundle_id,
+            ddi_dir,
+            port,
+            timeout_secs,
+        } => {
+            Box::pin(run_ios_start(
+                sess,
+                udid,
+                bundle_id,
+                ddi_dir,
+                port,
+                timeout_secs,
+                mode,
+            ))
+            .await?;
+        }
+        IosAction::Apps { udid, app_type } => {
+            Box::pin(run_ios_apps(sess, udid, &app_type, mode)).await?;
+        }
+        IosAction::DvtShot { out, udid } => {
+            Box::pin(run_ios_dvt_shot(sess, out, udid, mode)).await?;
+        }
         IosAction::Simctl { action: sim_act } => {
             if sess.policy.read_only {
                 bail!("read-only mode blocks mutating `ios simctl` commands");
@@ -7096,6 +7168,400 @@ async fn run_ios_command(sess: &MobileSession, action: IosAction, mode: OutputMo
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Standard fallback Personalized DDI cache path checked by `papz-mobile ios start`.
+const FALLBACK_TMP_DDI_CACHE_DIR: &str = "/tmp/papz-ddi-cache";
+
+fn ensure_idevice_host_enabled(subcommand: &str) -> Result<()> {
+    if host_stack_enabled() {
+        return Ok(());
+    }
+    bail!(
+        "`papz-mobile {subcommand}` requires the opt-in `idevice-host` Cargo feature (not compiled into this binary).\n\
+         Rebuild with:\n  cargo build -p papz-mobile --features idevice-host"
+    );
+}
+
+fn resolve_ios_host_provider_config(sess: &MobileSession) -> Result<HostProviderConfig> {
+    if let Some(raw) = sess
+        .config
+        .ios
+        .usbmuxd_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let target = parse_usbmuxd_target(raw)?;
+        return Ok(HostProviderConfig::with_target(target));
+    }
+    Ok(HostProviderConfig::from_env()?)
+}
+
+fn parse_ios_app_filter(raw: &str) -> Result<AppFilter> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user" => Ok(AppFilter::User),
+        "system" => Ok(AppFilter::System),
+        "all" | "any" => Ok(AppFilter::All),
+        other => bail!("invalid iOS app filter '{other}' (expected 'user', 'system', or 'all')"),
+    }
+}
+
+/// Auto-discovers an installed `.xctrunner` bundle ID from `installation_proxy` results.
+///
+/// Prefers `PapzIosRunner` bundles (matching both `"papz"` and `"xctrunner"`), falling back to
+/// any installed `*.xctrunner*` app (such as sideloaded/rewritten team-scoped bundle IDs).
+fn select_xctrunner_bundle_id(apps: &[InstalledAppInfo]) -> Option<String> {
+    let mut papz_candidates: Vec<&str> = Vec::new();
+    let mut generic_candidates: Vec<&str> = Vec::new();
+
+    for app in apps {
+        let lower = app.bundle_id.to_ascii_lowercase();
+        if !lower.contains("xctrunner") {
+            continue;
+        }
+        if lower.contains("papz") {
+            papz_candidates.push(app.bundle_id.as_str());
+        } else {
+            generic_candidates.push(app.bundle_id.as_str());
+        }
+    }
+
+    papz_candidates.sort_unstable();
+    generic_candidates.sort_unstable();
+    papz_candidates
+        .first()
+        .or_else(|| generic_candidates.first())
+        .map(|s| (*s).to_string())
+}
+
+fn resolve_ddi_dir_for_start(explicit_dir: Option<&std::path::Path>) -> Result<PathBuf> {
+    if let Some(dir) = explicit_dir {
+        locate_personalized_ddi_assets(dir)?;
+        return Ok(dir.to_path_buf());
+    }
+
+    let primary_cache = ddi_cache_dir();
+    if locate_personalized_ddi_assets(&primary_cache).is_ok() {
+        return Ok(primary_cache);
+    }
+
+    let tmp_cache = PathBuf::from(FALLBACK_TMP_DDI_CACHE_DIR);
+    if locate_personalized_ddi_assets(&tmp_cache).is_ok() {
+        return Ok(tmp_cache);
+    }
+
+    bail!(
+        "Personalized DDI is not mounted (`com.apple.dt.testmanagerd.remote` missing from RSD) and no local DDI bundle was found.\n\
+         Pass `--ddi-dir <DIR>`, set `PAPZ_IOS_DDI_DIR`, or stage Image.dmg + BuildManifest.plist + *.trustcache in '{}' or '{}'.",
+        primary_cache.display(),
+        tmp_cache.display()
+    );
+}
+
+async fn run_ios_start(
+    sess: &MobileSession,
+    udid: Option<String>,
+    bundle_id: Option<String>,
+    ddi_dir: Option<PathBuf>,
+    port: u16,
+    timeout_secs: u64,
+    mode: OutputMode,
+) -> Result<()> {
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    ensure_idevice_host_enabled("ios start")?;
+    let host_cfg = resolve_ios_host_provider_config(sess)?;
+    let requested_udid = udid.as_deref().or(sess.active_serial());
+
+    // 1. Resolve target USB device from usbmuxd.
+    let usb_devices = list_usbmuxd_devices(&host_cfg).await?;
+    let target_dev = match requested_udid {
+        Some(want) => usb_devices
+            .iter()
+            .find(|d| d.udid == want && d.connection == HostConnectionKind::Usb)
+            .or_else(|| usb_devices.iter().find(|d| d.udid == want))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "iOS device '{want}' not found on usbmuxd ({})",
+                    host_cfg.usbmuxd
+                )
+            })?,
+        None => usb_devices
+            .into_iter()
+            .find(|d| d.connection == HostConnectionKind::Usb)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no USB-attached iOS device found on usbmuxd ({})",
+                    host_cfg.usbmuxd
+                )
+            })?,
+    };
+
+    // 2. Resolve runner bundle ID (explicit --bundle-id or auto-discovered *.xctrunner*).
+    let runner_bundle_id = match bundle_id {
+        Some(id) => {
+            if !is_valid_bundle_id(&id) {
+                bail!("invalid --bundle-id '{id}': expected reverse-DNS bundle identifier");
+            }
+            id
+        }
+        None => {
+            let user_apps =
+                list_installed_apps(Some(&target_dev.udid), AppFilter::User, &host_cfg).await?;
+            select_xctrunner_bundle_id(&user_apps).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no installed *.xctrunner* bundle found on device '{}' (checked {} user apps). \
+                     Install PapzIosRunner or pass `--bundle-id <ID>`.",
+                    target_dev.udid,
+                    user_apps.len()
+                )
+            })?
+        }
+    };
+
+    // 3. Check RSD for testmanagerd.remote; mount Personalized DDI over plain USB Lockdown if missing.
+    let rsd = discover_rsd_over_usb(Some(&target_dev.udid), &host_cfg).await?;
+    let mut ddi_mounted_now = false;
+    if !rsd_has_testmanagerd(&rsd) {
+        let resolved_ddi = resolve_ddi_dir_for_start(ddi_dir.as_deref())?;
+        let report =
+            mount_personalized_ddi_usb(Some(&target_dev.udid), &resolved_ddi, &host_cfg).await?;
+        ddi_mounted_now = !report.already_mounted;
+        if ddi_mounted_now {
+            // Allow remoted a brief moment to register com.apple.dt.testmanagerd.remote after mount.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    // 4. Launch PapzIosRunner via pure-Rust XCUITestService + localhost usbmux port forward.
+    let launch_opts = XctestLaunchOptions::new(runner_bundle_id.clone()).with_runner_port(port);
+    let handle =
+        launch_xctest_runner(Some(&target_dev.udid), launch_opts, true, &host_cfg).await?;
+    let local_port = handle.local_port().ok_or_else(|| {
+        anyhow::anyhow!("usbmux localhost port forward did not bind for port {port}")
+    })?;
+    let local_url = handle
+        .local_http_url()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{local_port}"));
+    let usb_target = format!("usb:{}:{port}", target_dev.device_id);
+
+    // 5. Wait until GET /health responds OK via the forwarded port (abort fast if runner exits).
+    let probe_client =
+        PapzIosRunnerClient::new_local(local_port).with_timeout(Duration::from_secs(2));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(5));
+    let health = loop {
+        if handle.is_finished() {
+            handle.wait().await?;
+            bail!("XCUITestService exited before PapzIosRunner became ready on {local_url}");
+        }
+        if let Ok(h) = probe_client.health().await {
+            if h.ok {
+                break h;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            handle.abort();
+            bail!(
+                "timed out after {timeout_secs}s waiting for PapzIosRunner /health at {local_url} ({usb_target}). \
+                 Ensure device is unlocked, Developer Mode + Settings -> Developer -> Enable UI Automation are ON, and '{runner_bundle_id}' is trusted."
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    };
+
+    // 6. Report ready status (Human / --ai / --json) and flush stdout before blocking until Ctrl-C.
+    match mode {
+        OutputMode::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "udid": target_dev.udid,
+                "device_id": target_dev.device_id,
+                "bundle_id": runner_bundle_id,
+                "ddi_mounted_now": ddi_mounted_now,
+                "device_port": port,
+                "local_port": local_port,
+                "local_url": local_url,
+                "usb_target": usb_target,
+                "health": health
+            }))?
+        ),
+        OutputMode::Ai => println!(
+            "@papz-mobile cmd=ios-start ok=true udid={} device_id={} bundle_id={} local_url={} usb_target={} ddi_mounted_now={} os={} model={} version={}",
+            sanitize_field(&target_dev.udid),
+            target_dev.device_id,
+            sanitize_field(&runner_bundle_id),
+            sanitize_field(&local_url),
+            sanitize_field(&usb_target),
+            ddi_mounted_now,
+            sanitize_field(health.os_version.as_deref().unwrap_or("-")),
+            sanitize_field(health.device_model.as_deref().unwrap_or("-")),
+            sanitize_field(&health.version)
+        ),
+        OutputMode::Human => {
+            println!("PapzIosRunner ready on {}", target_dev.udid);
+            println!("  Bundle ID:  {runner_bundle_id}");
+            println!("  Local URL:  {local_url}");
+            println!("  USB Target: {usb_target}");
+            println!(
+                "  Device:     {} (iOS {}, scale={:.1}x, runner v{})",
+                health.device_model.as_deref().unwrap_or("-"),
+                health.os_version.as_deref().unwrap_or("-"),
+                health.scale_factor.unwrap_or(2.0),
+                health.version
+            );
+            println!(
+                "  DDI:        {}",
+                if ddi_mounted_now {
+                    "mounted via plain USB Lockdown"
+                } else {
+                    "already mounted (testmanagerd.remote advertised)"
+                }
+            );
+            println!("Running (press Ctrl-C to stop)...");
+        }
+    }
+    let _ = std::io::stdout().flush();
+
+    // 7. Keep XCTest session + port forward alive until Ctrl-C or runner exit.
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            sig = &mut ctrl_c => {
+                if let Err(err) = sig {
+                    eprintln!("Ctrl-C handler error: {err}");
+                }
+                handle.abort();
+                if mode == OutputMode::Human {
+                    eprintln!("Stopped PapzIosRunner.");
+                }
+                return Ok(());
+            }
+            _ = tick.tick() => {
+                if handle.is_finished() {
+                    return handle.wait().await.map_err(anyhow::Error::from);
+                }
+            }
+        }
+    }
+}
+
+async fn run_ios_apps(
+    sess: &MobileSession,
+    udid: Option<String>,
+    app_type: &str,
+    mode: OutputMode,
+) -> Result<()> {
+    let filter = parse_ios_app_filter(app_type)?;
+    ensure_idevice_host_enabled("ios apps")?;
+    let host_cfg = resolve_ios_host_provider_config(sess)?;
+    let effective_udid = udid.as_deref().or(sess.active_serial());
+    let apps = list_installed_apps(effective_udid, filter, &host_cfg).await?;
+    let filter_label = match filter {
+        AppFilter::User => "user",
+        AppFilter::System => "system",
+        AppFilter::All => "all",
+    };
+
+    match mode {
+        OutputMode::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "type": filter_label,
+                "count": apps.len(),
+                "apps": apps
+            }))?
+        ),
+        OutputMode::Ai => {
+            println!(
+                "@papz-mobile cmd=ios-apps type={filter_label} count={}",
+                apps.len()
+            );
+            println!(
+                "#ios_apps[{}/{}]\tbundle_id\tname\tversion\tdev",
+                apps.len(),
+                apps.len()
+            );
+            for app in &apps {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    sanitize_field(&app.bundle_id),
+                    sanitize_field(&app.name),
+                    sanitize_field(app.version.as_deref().unwrap_or("-")),
+                    app.is_developer_app
+                        .map(|b| b.to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                );
+            }
+        }
+        OutputMode::Human => {
+            if apps.is_empty() {
+                println!("No {filter_label} iOS apps found.");
+            } else {
+                println!("Installed iOS apps ({filter_label}): {}", apps.len());
+                for app in &apps {
+                    let ver = app.version.as_deref().unwrap_or("-");
+                    let dev_tag = if app.is_developer_app == Some(true) {
+                        " [dev]"
+                    } else {
+                        ""
+                    };
+                    println!("  {} — {} (v{}){}", app.bundle_id, app.name, ver, dev_tag);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_ios_dvt_shot(
+    sess: &MobileSession,
+    out: PathBuf,
+    udid: Option<String>,
+    mode: OutputMode,
+) -> Result<()> {
+    ensure_idevice_host_enabled("ios dvt-shot")?;
+    let host_cfg = resolve_ios_host_provider_config(sess)?;
+    let effective_udid = udid.as_deref().or(sess.active_serial());
+    // Uses DVT ScreenshotClient over RSD userspace tunnel (with pre-iOS 17 Lockdown fallback).
+    let png = capture_dvt_screenshot_usb(effective_udid, &host_cfg).await?;
+    if !is_png_signature(&png) {
+        bail!(
+            "DVT screenshot returned {} bytes without a valid PNG signature",
+            png.len()
+        );
+    }
+    save_output_bytes(&out, &png)?;
+
+    match mode {
+        OutputMode::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "backend": "dvt_screenshot_rsd",
+                "udid": effective_udid,
+                "out": out,
+                "bytes": png.len()
+            }))?
+        ),
+        OutputMode::Ai => println!(
+            "@papz-mobile cmd=ios-dvt-shot ok=true backend=dvt_screenshot_rsd bytes={} out={}",
+            png.len(),
+            sanitize_field(&out.display().to_string())
+        ),
+        OutputMode::Human => println!(
+            "Saved zero-runner-RAM DVT PNG screenshot -> {} ({} bytes)",
+            out.display(),
+            png.len()
+        ),
     }
     Ok(())
 }
@@ -8500,6 +8966,105 @@ mod tests {
             }
             other => panic!("unexpected ios runner tts parse: {other:?}"),
         }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "start",
+            "--udid",
+            "UDID-123",
+            "--bundle-id",
+            "com.example.runner.xctrunner",
+            "--ddi-dir",
+            "/tmp/ddi",
+            "--port",
+            "8100",
+            "--timeout-secs",
+            "30",
+        ]) {
+            Commands::Ios {
+                action:
+                    IosAction::Start {
+                        udid,
+                        bundle_id,
+                        ddi_dir,
+                        port,
+                        timeout_secs,
+                    },
+            } => {
+                assert_eq!(udid.as_deref(), Some("UDID-123"));
+                assert_eq!(bundle_id.as_deref(), Some("com.example.runner.xctrunner"));
+                assert_eq!(ddi_dir, Some(PathBuf::from("/tmp/ddi")));
+                assert_eq!(port, 8100);
+                assert_eq!(timeout_secs, 30);
+            }
+            other => panic!("unexpected ios start parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&["papz-mobile", "ios", "apps", "--type", "all", "--ai"]) {
+            Commands::Ios {
+                action: IosAction::Apps { udid, app_type },
+            } => {
+                assert_eq!(udid, None);
+                assert_eq!(app_type, "all");
+            }
+            other => panic!("unexpected ios apps parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "ios",
+            "dvt-shot",
+            "--out",
+            "ipad.png",
+            "--udid",
+            "UDID-456",
+        ]) {
+            Commands::Ios {
+                action: IosAction::DvtShot { out, udid },
+            } => {
+                assert_eq!(out, PathBuf::from("ipad.png"));
+                assert_eq!(udid.as_deref(), Some("UDID-456"));
+            }
+            other => panic!("unexpected ios dvt-shot parse: {other:?}"),
+        }
+
+        // Verify pure iOS host helpers work identically with and without --features idevice-host.
+        assert_eq!(parse_ios_app_filter("user").unwrap(), AppFilter::User);
+        assert_eq!(parse_ios_app_filter("SYSTEM").unwrap(), AppFilter::System);
+        assert_eq!(parse_ios_app_filter("all").unwrap(), AppFilter::All);
+        assert!(parse_ios_app_filter("bogus").is_err());
+
+        let sample_apps = vec![
+            InstalledAppInfo {
+                bundle_id: "com.facebook.WebDriverAgentRunner.xctrunner".to_string(),
+                name: "WDA".to_string(),
+                version: None,
+                bundle_version: None,
+                path: None,
+                is_removable: None,
+                is_developer_app: Some(true),
+            },
+            InstalledAppInfo {
+                bundle_id: "com.gtfostudios.papzmobile.runneruitests.xctrunner.6B93U739Y4"
+                    .to_string(),
+                name: "PapzIosRunner".to_string(),
+                version: Some("0.2.1".to_string()),
+                bundle_version: None,
+                path: None,
+                is_removable: None,
+                is_developer_app: Some(true),
+            },
+        ];
+        assert_eq!(
+            select_xctrunner_bundle_id(&sample_apps).as_deref(),
+            Some("com.gtfostudios.papzmobile.runneruitests.xctrunner.6B93U739Y4")
+        );
+        assert_eq!(
+            select_xctrunner_bundle_id(&sample_apps[..1]).as_deref(),
+            Some("com.facebook.WebDriverAgentRunner.xctrunner")
+        );
+        assert_eq!(select_xctrunner_bundle_id(&[]), None);
 
         assert!(matches!(
             parse_cli_on_large_stack(&["papz-mobile", "fleet", "locks", "--reap", "--ai"]),

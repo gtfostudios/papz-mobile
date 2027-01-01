@@ -30,7 +30,7 @@ use papz_mobile_ios::{
     simctl as ios_simctl, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain, IosCapabilities,
     IosDevice, IosDeviceDetails, IosDisplayBackend, IosInputBackend, IosSimulator,
     IosVoiceSttBackend, LockdownClient, PapzIosRunnerClient, RunnerHealth, UsbmuxEndpoint,
-    DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT,
+    DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD, DEFAULT_RUNNER_PORT, LOCKDOWN_PORT,
     PAPZ_IOS_DDI_DIR_ENV, USBMUXD_ADDR_ENV,
 };
 use papz_mobile_media::watch::{
@@ -717,11 +717,27 @@ impl MobileSession {
                 if paired {
                     paired_usb_count += 1;
                 }
+                // Query lockdownd ProductType (e.g. "iPad7,6") so Layer 4 memory-constraint caps
+                // fire accurately even if an older runner returns generic "iPad" / "iPhone".
+                let product_type = match usbmux_client
+                    .connect_device_port(dev.device_id, LOCKDOWN_PORT)
+                    .await
+                {
+                    Ok(stream) => LockdownClient::from_stream(stream)
+                        .with_timeout(Duration::from_millis(600))
+                        .get_device_values()
+                        .await
+                        .ok()
+                        .map(|d| d.product_type.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    Err(_) => None,
+                };
                 physical_devices.push(IosDoctorUsbDevice {
                     device_id: dev.device_id,
                     udid: dev.serial.clone(),
                     connection_type: dev.connection_type.clone(),
                     paired,
+                    product_type,
                 });
             }
 
@@ -792,6 +808,11 @@ impl MobileSession {
                 };
 
             // 4. Layer 4: Live `PapzIosRunner` `/health` probe.
+            let lockdown_product_type = select_lockdown_product_type_for_target(
+                selected_target.as_deref(),
+                transport_kind,
+                &physical_devices,
+            );
             let layer4_runner_health = match runner_client_res {
                 None => IosRunnerHealthLayer {
                     probed: false,
@@ -850,13 +871,19 @@ impl MobileSession {
                     .await
                 {
                     Ok(health) => {
+                        let effective_product = resolve_ios_product_type(
+                            health.device_model.as_deref(),
+                            lockdown_product_type.as_deref(),
+                        )
+                        .map(ToString::to_string);
                         let (
                             memory_constrained,
                             memory_warning,
                             caps,
                             capability_summary,
-                        ) = summarize_ios_runner_health(
+                        ) = summarize_ios_runner_health_with_lockdown(
                             &health,
+                            lockdown_product_type.as_deref(),
                             self.config.ios.prefer_coredevice_native,
                         );
                         IosRunnerHealthLayer {
@@ -868,7 +895,7 @@ impl MobileSession {
                             version: (!health.version.is_empty()).then_some(health.version),
                             bundle_id: health.bundle_id,
                             os_version: health.os_version,
-                            product_type: health.device_model,
+                            product_type: effective_product,
                             scale_factor: Some(caps.scale_factor),
                             screen_width: health.screen_width,
                             screen_height: health.screen_height,
@@ -5668,6 +5695,8 @@ pub struct IosDoctorUsbDevice {
     pub udid: String,
     pub connection_type: String,
     pub paired: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_type: Option<String>,
 }
 
 /// macOS iOS Simulator entry reported in Layer 2 of `doctor`.
@@ -5755,6 +5784,57 @@ pub struct IosDoctorReport {
     pub next_steps: Vec<String>,
 }
 
+/// Returns `true` when `model` looks like a specific Apple hardware `ProductType`
+/// identifier (e.g. `"iPad7,6"`, `"iPhone15,2"`) rather than a generic marketing class
+/// (`"iPad"`, `"iPhone"`, `"iPod touch"`).
+#[must_use]
+pub fn is_specific_ios_product_type(model: &str) -> bool {
+    let trimmed = model.trim();
+    !trimmed.is_empty() && trimmed.contains(',')
+}
+
+/// Resolves the most specific hardware product identifier between a live `PapzIosRunner`
+/// `/health` `device_model` and a `lockdownd` `ProductType` discovered over USB in Layer 2.
+///
+/// When `runner_model` is generic (no comma, e.g. `"iPad"` / `"iPhone"`) or absent, prefers
+/// `lockdown_product_type` (e.g. `"iPad7,6"`) so memory-constraint caps fire accurately even
+/// against older runner builds.
+#[must_use]
+pub fn resolve_ios_product_type<'a>(
+    runner_model: Option<&'a str>,
+    lockdown_product_type: Option<&'a str>,
+) -> Option<&'a str> {
+    let runner_clean = runner_model.map(str::trim).filter(|s| !s.is_empty());
+    let lockdown_clean = lockdown_product_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match runner_clean {
+        Some(m) if is_specific_ios_product_type(m) => Some(m),
+        Some(m) => lockdown_clean.or(Some(m)),
+        None => lockdown_clean,
+    }
+}
+
+fn select_lockdown_product_type_for_target(
+    selected_target: Option<&str>,
+    transport_kind: &str,
+    physical_devices: &[IosDoctorUsbDevice],
+) -> Option<String> {
+    if let Some(target) = selected_target {
+        if let Some(rest) = target.trim().strip_prefix("usb:") {
+            let dev_id = rest.split(':').next()?.parse::<u32>().ok()?;
+            return physical_devices
+                .iter()
+                .find(|d| d.device_id == dev_id)
+                .and_then(|d| d.product_type.clone());
+        }
+    }
+    if transport_kind == "direct_tcp" && physical_devices.len() == 1 {
+        return physical_devices[0].product_type.clone();
+    }
+    None
+}
+
 /// Computes memory-constraint warning, negotiated [`IosCapabilities`], and concise summary
 /// from a live `PapzIosRunner` [`RunnerHealth`] response.
 #[must_use]
@@ -5762,12 +5842,23 @@ pub fn summarize_ios_runner_health(
     health: &RunnerHealth,
     prefer_coredevice_native: bool,
 ) -> (bool, Option<String>, IosCapabilities, String) {
+    summarize_ios_runner_health_with_lockdown(health, None, prefer_coredevice_native)
+}
+
+/// Same as [`summarize_ios_runner_health`], falling back to `lockdown_product_type` (e.g.
+/// `"iPad7,6"` from Layer 2 USB discovery) when `health.device_model` is generic (e.g. `"iPad"`).
+#[must_use]
+pub fn summarize_ios_runner_health_with_lockdown(
+    health: &RunnerHealth,
+    lockdown_product_type: Option<&str>,
+    prefer_coredevice_native: bool,
+) -> (bool, Option<String>, IosCapabilities, String) {
     let train = health
         .os_version
         .as_deref()
         .map(detect_ddi_train)
         .unwrap_or(DdiTrain::Unknown);
-    let product = health.device_model.as_deref();
+    let product = resolve_ios_product_type(health.device_model.as_deref(), lockdown_product_type);
     let effective_scale = health
         .scale_factor
         .filter(|s| s.is_finite() && *s > 0.0)
@@ -6655,6 +6746,52 @@ mod tests {
     }
 
     #[test]
+    fn generic_runner_model_falls_back_to_lockdown_product_type_for_memory_caps() {
+        assert_eq!(
+            resolve_ios_product_type(Some("iPad"), Some("iPad7,6")),
+            Some("iPad7,6")
+        );
+        assert_eq!(
+            resolve_ios_product_type(Some("iPhone"), Some("iPhone15,2")),
+            Some("iPhone15,2")
+        );
+        assert_eq!(
+            resolve_ios_product_type(Some("iPad13,4"), Some("iPad7,6")),
+            Some("iPad13,4")
+        );
+        assert_eq!(resolve_ios_product_type(Some("iPad"), None), Some("iPad"));
+        assert_eq!(
+            resolve_ios_product_type(None, Some("iPad7,6")),
+            Some("iPad7,6")
+        );
+
+        let health = RunnerHealth {
+            ok: true,
+            service: "papz-ios-runner".to_string(),
+            version: "0.2.1".to_string(),
+            os_version: Some("17.7.12".to_string()),
+            device_model: Some("iPad".to_string()),
+            scale_factor: Some(2.0),
+            screen_width: Some(768),
+            screen_height: Some(1024),
+            ..RunnerHealth::default()
+        };
+
+        let (mem_constrained, warning, caps, summary) =
+            summarize_ios_runner_health_with_lockdown(&health, Some("iPad7,6"), true);
+        assert!(mem_constrained);
+        assert_eq!(caps.recommended_max_depth, 24);
+        assert_eq!(caps.recommended_max_nodes, 350);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains("iPad7,6") && w.contains("24") && w.contains("350"))
+        );
+        assert!(summary.contains("max_depth=24"));
+        assert!(summary.contains("max_nodes=350"));
+    }
+
+    #[test]
     fn fleet_run_mode_parses_shard_and_broadcast() {
         assert_eq!(FleetRunMode::from_str("shard").unwrap(), FleetRunMode::Shard);
         assert_eq!(
@@ -6714,7 +6851,10 @@ mod tests {
                 .expect("acquire external dev lock");
 
         // 3. Unmanaged session (`broker_managed == false`) must still respect the legacy flock.
-        let mut sess = MobileSession::new(cfg, None).expect("new session");
+        // Pin preferred_serial so the test remains deterministic even when a real USB iOS device
+        // is attached to the host running `cargo test`.
+        let mut sess =
+            MobileSession::new(cfg, Some("mock-serial-42".to_string())).expect("new session");
         assert!(!sess.is_broker_managed());
         let blocked = sess.select_device(None).await;
         assert!(

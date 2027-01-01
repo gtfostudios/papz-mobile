@@ -10,6 +10,10 @@ description = "Fast #![forbid(unsafe_code)] Rust mobile automation MCP server an
 name = "papz-mobile"
 path = "src/main.rs"
 
+[features]
+default = []
+idevice-host = ["papz-mobile-ios/idevice-host"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
