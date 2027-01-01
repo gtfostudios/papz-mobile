@@ -7,15 +7,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use papz_mobile_adb::{
     AdbClient, AndroidDevice, AudioCapturePreset, AudioUsage, DeviceNotification, HelperEvent,
-    VirtualDisplayInfo,
+    NativeSttInfo, NativeTtsCatalog, VirtualDisplayInfo,
 };
 use papz_mobile_core::{
     atomic_write_file, default_lease_store_path, default_local_approver_key_path,
-    ensure_confined_output_path, now_unix_secs, CidrSet, CoordScaleHint, CrashEntry, CropRegion,
-    DeviceDetails, DeviceDriver, DeviceInfo, DeviceLease, DeviceState, GfxStats, LeaseScope,
-    LocalApproverKey, MemInfoMetrics, MobileConfig, MobileKey, PolicyGuard, RecordingState, Rect,
-    SessionLeaseStore, StartupMetrics, SwipeDirection, SystemHealth, TrustedApprover, UiNode,
-    UiSnapshot, VideoStreamConfig, VirtualDisplaySpec,
+    ensure_confined_output_path, now_unix_secs, redact_secrets, scrub_untrusted_text, CidrSet,
+    CoordScaleHint, CrashEntry, CropRegion, DeviceDetails, DeviceDriver, DeviceInfo, DeviceLease,
+    DeviceState, GfxStats, LeaseScope, LocalApproverKey, MemInfoMetrics, MobileConfig, MobileKey,
+    PolicyGuard, RecordingState, Rect, SessionLeaseStore, StartupMetrics, SwipeDirection,
+    SystemHealth, TrustedApprover, UiNode, UiSnapshot, VideoStreamConfig, VirtualDisplaySpec,
 };
 use papz_mobile_emu::{v4l2_camera_hint, EmulatorClient, EmulatorSensor};
 use papz_mobile_flutter::{
@@ -2601,9 +2601,181 @@ impl MobileSession {
         discover_voice_providers()
     }
 
+    /// Lists Tier-1 Android on-device TTS & STT engines (when a device is reachable) followed by
+    /// local host fallback providers. Gracefully skips the device probe if no device is connected.
+    pub async fn voice_providers_with_device(&mut self) -> Vec<VoiceProviderInfo> {
+        let host = Self::voice_providers();
+        let Ok(dev) = self.active_device(None).await else {
+            return host;
+        };
+        if self.enforce_read_policy("voice_providers", &dev).await.is_err() {
+            return host;
+        }
+        let tts = dev
+            .list_native_tts_voices(None)
+            .await
+            .map_err(|e| e.to_string());
+        let stt = dev.native_stt_info().await.map_err(|e| e.to_string());
+        merge_native_voice_providers(Some(tts), Some(stt), host)
+    }
+
+    /// Lists offline Android on-device TTS voices from the connected device's built-in TTS engine.
+    pub async fn voice_list_voices(&mut self, lang: Option<&str>) -> Result<NativeTtsCatalog> {
+        let dev = self.active_device(None).await?;
+        self.enforce_read_policy("voice_list_voices", &dev).await?;
+        let filter = lang.map(str::trim).filter(|s| !s.is_empty());
+        dev.list_native_tts_voices(filter)
+            .await
+            .context("failed to list Android on-device TTS voices")
+    }
+
+    /// Synthesizes UTF-8 `text` to a local RIFF/WAV file using Tier-1 Android on-device TTS
+    /// by default (`auto` / `android-native`), with automatic fallback to host TTS CLIs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn voice_synth_to_wav(
+        &mut self,
+        text: &str,
+        out_path: &Path,
+        lang: Option<&str>,
+        voice: Option<&str>,
+        rate: f32,
+        pitch: f32,
+        provider: Option<&str>,
+    ) -> Result<VoiceSynthFileOutcome> {
+        if text.trim().is_empty() {
+            bail!("cannot synthesize empty speech text");
+        }
+        let lang_tag = normalized_voice_lang(lang);
+        let route = classify_voice_provider(provider, "android-native-tts");
+
+        let dev = match route {
+            VoiceProviderRoute::HostExplicit(_) => None,
+            VoiceProviderRoute::AndroidNativeOnly => {
+                let d = self.active_device(None).await?;
+                self.enforce_read_policy("voice_synth_to_wav", &d).await?;
+                Some(d)
+            }
+            VoiceProviderRoute::Auto => match self.active_device(None).await {
+                Ok(d) if self.enforce_read_policy("voice_synth_to_wav", &d).await.is_ok() => {
+                    Some(d)
+                }
+                _ => None,
+            },
+        };
+
+        let mut native_err: Option<String> = None;
+        if matches!(
+            route,
+            VoiceProviderRoute::Auto | VoiceProviderRoute::AndroidNativeOnly
+        ) {
+            if let Some(dev) = dev.as_ref() {
+                match dev
+                    .native_tts_synthesize_wav(text, Some(lang_tag), voice, rate, pitch)
+                    .await
+                {
+                    Ok(native) => match decode_wav(&native.wav_bytes) {
+                        Ok(decoded) => {
+                            save_output_bytes(out_path, &native.wav_bytes)?;
+                            return Ok(VoiceSynthFileOutcome {
+                                path: out_path.to_path_buf(),
+                                engine: format!("android-native:{}", native.engine),
+                                sample_rate: native.sample_rate,
+                                duration_ms: decoded.duration_ms(),
+                                elapsed_ms: native.elapsed_ms,
+                                bytes: native.wav_bytes.len(),
+                            });
+                        }
+                        Err(e) => {
+                            if matches!(route, VoiceProviderRoute::AndroidNativeOnly) {
+                                return Err(anyhow!(
+                                    "android-native TTS returned invalid WAV payload: {e}"
+                                ));
+                            }
+                            native_err = Some(format!("invalid WAV payload: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        if matches!(route, VoiceProviderRoute::AndroidNativeOnly) {
+                            return Err(anyhow!("android-native TTS failed: {e}"));
+                        }
+                        native_err = Some(e.to_string());
+                    }
+                }
+            } else if matches!(route, VoiceProviderRoute::AndroidNativeOnly) {
+                bail!("android-native TTS requested but no Android device is connected");
+            }
+        }
+
+        let host_provider = match route {
+            VoiceProviderRoute::HostExplicit(p) => Some(p.to_string()),
+            VoiceProviderRoute::Auto | VoiceProviderRoute::AndroidNativeOnly => None,
+        };
+        let text_owned = text.to_string();
+        let voice_owned = voice.map(ToString::to_string);
+        let synth = tokio::task::spawn_blocking(move || {
+            synthesize_speech(
+                &text_owned,
+                host_provider.as_deref(),
+                voice_owned.as_deref(),
+                16_000,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("TTS task panicked: {e}"))?
+        .map_err(|host_err| match native_err {
+            Some(ne) => anyhow!("android-native TTS failed ({ne}); host fallback failed: {host_err}"),
+            None => anyhow!("{host_err}"),
+        })?;
+
+        let wav_bytes = encode_wav(&synth.audio);
+        save_output_bytes(out_path, &wav_bytes)?;
+        Ok(VoiceSynthFileOutcome {
+            path: out_path.to_path_buf(),
+            engine: synth.provider,
+            sample_rate: synth.audio.sample_rate,
+            duration_ms: synth.audio.duration_ms(),
+            elapsed_ms: synth.elapsed_ms,
+            bytes: wav_bytes.len(),
+        })
+    }
+
+    /// Decodes a local RIFF/WAV file, normalizes to 16 kHz mono PCM16, and transcribes via
+    /// Tier-1 Android on-device STT (`auto` / `android-native`) with automatic host CLI fallback.
+    pub async fn voice_transcribe_wav(
+        &mut self,
+        wav_path: &Path,
+        lang: Option<&str>,
+        provider: Option<&str>,
+    ) -> Result<VoiceTranscript> {
+        let wav_bytes = tokio::fs::read(wav_path)
+            .await
+            .with_context(|| format!("failed to read WAV file {}", wav_path.display()))?;
+        let decoded = decode_wav(&wav_bytes)
+            .with_context(|| format!("failed to decode WAV file {}", wav_path.display()))?;
+        let mono16k = normalize_pcm_16k_mono(&decoded);
+
+        let route = classify_voice_provider(provider, "android-native-stt");
+        let dev = match route {
+            VoiceProviderRoute::HostExplicit(_) => None,
+            VoiceProviderRoute::AndroidNativeOnly => {
+                let d = self.active_device(None).await?;
+                self.enforce_read_policy("voice_transcribe_wav", &d).await?;
+                Some(d)
+            }
+            VoiceProviderRoute::Auto => match self.active_device(None).await {
+                Ok(d) if self.enforce_read_policy("voice_transcribe_wav", &d).await.is_ok() => {
+                    Some(d)
+                }
+                _ => None,
+            },
+        };
+
+        transcribe_pcm_with_tier1(dev.as_ref(), &mono16k, lang, provider).await
+    }
+
     /// Speaks/injects 16 kHz mono PCM16 audio via the 4-tier route resolver
     /// (`AppBridge` -> `AndroidPolicy` -> `EmuGrpc` -> `HostAudio`) with optional duplex reply
-    /// capture, acoustic verification, WAV export, and best-effort STT transcription.
+    /// capture, acoustic verification, WAV export, and Tier-1 Android on-device STT transcription.
     pub async fn voice_speak(
         &mut self,
         serial_override: Option<&str>,
@@ -2618,8 +2790,8 @@ impl MobileSession {
         }
         let serial = dev.serial().to_string();
 
-        // 1. Prepare and normalize input audio to 16 kHz mono PCM16.
-        let (pcm, source_label) = prepare_voice_input(&req).await?;
+        // 1. Prepare and normalize input audio to 16 kHz mono PCM16 (Tier-1 Android TTS first).
+        let (pcm, source_label) = prepare_voice_input(&dev, &req).await?;
         let injected_duration_ms = pcm.duration_ms();
         let injected_samples = pcm.samples.len();
         let reply_ms = req.reply_ms.clamp(250, 45_000);
@@ -2636,11 +2808,13 @@ impl MobileSession {
                     let (reply_report, reply_wav_path, transcript, transcript_error) =
                         if let Some(cap) = reply_pcm {
                             finalize_captured_audio(
+                                Some(&dev),
                                 &cap,
                                 req.verify_tone_hz,
                                 req.save_wav.as_deref(),
                                 req.transcribe,
                                 req.stt_provider.as_deref(),
+                                req.lang.as_deref(),
                             )
                             .await?
                         } else {
@@ -2677,7 +2851,7 @@ impl MobileSession {
             }
         }
 
-        // 3. Tier 2: Android AudioPolicy full-duplex / injector via `papz-helper.dex` v0.4.0.
+        // 3. Tier 2: Android AudioPolicy full-duplex / injector via `papz-helper.dex` v0.5.0.
         if matches!(
             req.route,
             AudioRouteKind::Auto | AudioRouteKind::AndroidPolicy
@@ -2687,11 +2861,13 @@ impl MobileSession {
                     let (reply_report, reply_wav_path, transcript, transcript_error) =
                         if let Some(cap) = reply_pcm {
                             finalize_captured_audio(
+                                Some(&dev),
                                 &cap,
                                 req.verify_tone_hz,
                                 req.save_wav.as_deref(),
                                 req.transcribe,
                                 req.stt_provider.as_deref(),
+                                req.lang.as_deref(),
                             )
                             .await?
                         } else {
@@ -2885,13 +3061,15 @@ impl MobileSession {
         let _ = dev.stop_audio().await;
         let pcm = stream_res?;
 
-        // 2. Analyze captured PCM, optionally export `.wav`, and optionally run best-effort STT.
+        // 2. Analyze captured PCM, optionally export `.wav`, and optionally run Tier-1 STT.
         let (report_opt, wav_path, transcript, transcript_error) = finalize_captured_audio(
+            Some(&dev),
             &pcm,
             req.verify_tone_hz,
             req.save_wav.as_deref(),
             req.transcribe,
             req.stt_provider.as_deref(),
+            req.lang.as_deref(),
         )
         .await?;
         let report = report_opt.expect("finalize_captured_audio always produces a report");
@@ -3167,6 +3345,7 @@ impl MobileSession {
         duration_ms: u64,
         capture_audio: bool,
         transcribe: bool,
+        lang: Option<&str>,
     ) -> Result<TalkBackSweepReport> {
         let dev = self.active_device(serial_override).await?;
         self.enforce_read_policy("a11y_talkback_sweep", &dev)
@@ -3199,6 +3378,7 @@ impl MobileSession {
                         verify_tone_hz: None,
                         transcribe,
                         stt_provider: None,
+                        lang: lang.map(ToString::to_string),
                         save_wav: None,
                     },
                 )
@@ -3284,6 +3464,9 @@ pub struct VoiceSpeakRequest {
     pub duration_ms: Option<u32>,
     pub provider: Option<String>,
     pub voice: Option<String>,
+    pub lang: Option<String>,
+    pub rate: Option<f32>,
+    pub pitch: Option<f32>,
     pub package: Option<String>,
     pub pad_ms: Option<u32>,
     pub snr_db: Option<f32>,
@@ -3294,6 +3477,16 @@ pub struct VoiceSpeakRequest {
     pub transcribe: bool,
     pub stt_provider: Option<String>,
     pub save_wav: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VoiceSynthFileOutcome {
+    pub path: PathBuf,
+    pub engine: String,
+    pub sample_rate: u32,
+    pub duration_ms: u64,
+    pub elapsed_ms: u64,
+    pub bytes: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -3327,6 +3520,7 @@ pub struct AudioCaptureRequest {
     pub verify_tone_hz: Option<f64>,
     pub transcribe: bool,
     pub stt_provider: Option<String>,
+    pub lang: Option<String>,
     pub save_wav: Option<PathBuf>,
 }
 
@@ -3340,6 +3534,7 @@ impl Default for AudioCaptureRequest {
             verify_tone_hz: None,
             transcribe: false,
             stt_provider: None,
+            lang: None,
             save_wav: None,
         }
     }
@@ -3417,7 +3612,126 @@ pub struct TalkBackSweepReport {
     pub transcript_error: Option<String>,
 }
 
-async fn prepare_voice_input(req: &VoiceSpeakRequest) -> Result<(Pcm16Buffer, String)> {
+const DEFAULT_VOICE_LANG: &str = "en-US";
+
+fn normalized_voice_lang(lang: Option<&str>) -> &str {
+    lang.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_VOICE_LANG)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceProviderRoute<'a> {
+    Auto,
+    AndroidNativeOnly,
+    HostExplicit(&'a str),
+}
+
+fn classify_voice_provider<'a>(
+    provider: Option<&'a str>,
+    native_alias: &str,
+) -> VoiceProviderRoute<'a> {
+    match provider.map(str::trim).filter(|s| !s.is_empty()) {
+        None => VoiceProviderRoute::Auto,
+        Some(p) if p.eq_ignore_ascii_case("auto") => VoiceProviderRoute::Auto,
+        Some(p)
+            if p.eq_ignore_ascii_case("android-native")
+                || p.eq_ignore_ascii_case(native_alias) =>
+        {
+            VoiceProviderRoute::AndroidNativeOnly
+        }
+        Some(p) => VoiceProviderRoute::HostExplicit(p),
+    }
+}
+
+fn normalize_pcm_16k_mono(pcm: &Pcm16Buffer) -> Pcm16Buffer {
+    if pcm.channels == 1 && pcm.sample_rate == 16_000 {
+        pcm.clone()
+    } else {
+        let mono = to_mono(pcm);
+        resample_mono(&mono, 16_000)
+    }
+}
+
+fn merge_native_voice_providers(
+    tts: Option<std::result::Result<NativeTtsCatalog, String>>,
+    stt: Option<std::result::Result<NativeSttInfo, String>>,
+    host: Vec<VoiceProviderInfo>,
+) -> Vec<VoiceProviderInfo> {
+    let mut out = Vec::with_capacity(host.len() + 2);
+    if let Some(tts_res) = tts {
+        match tts_res {
+            Ok(cat) => {
+                let count = cat.voices.len();
+                out.push(VoiceProviderInfo {
+                    name: "android-native-tts".to_owned(),
+                    kind: "tts".to_owned(),
+                    license: "android-on-device".to_owned(),
+                    available: true,
+                    binary_path: Some(format!(
+                        "{} ({count} offline voice{})",
+                        cat.engine,
+                        if count == 1 { "" } else { "s" }
+                    )),
+                });
+            }
+            Err(err) => {
+                out.push(VoiceProviderInfo {
+                    name: "android-native-tts".to_owned(),
+                    kind: "tts".to_owned(),
+                    license: "android-on-device".to_owned(),
+                    available: false,
+                    binary_path: Some(format!("unavailable: {err}")),
+                });
+            }
+        }
+    }
+    if let Some(stt_res) = stt {
+        match stt_res {
+            Ok(info) => {
+                let langs_summary = if info.installed_languages.is_empty() {
+                    format!("0 installed, {} supported", info.supported_count)
+                } else {
+                    let preview: Vec<&str> = info
+                        .installed_languages
+                        .iter()
+                        .take(6)
+                        .map(String::as_str)
+                        .collect();
+                    let extra = info.installed_languages.len().saturating_sub(preview.len());
+                    if extra > 0 {
+                        format!("installed=[{}, +{extra} more]", preview.join(","))
+                    } else {
+                        format!("installed=[{}]", preview.join(","))
+                    }
+                };
+                out.push(VoiceProviderInfo {
+                    name: "android-native-stt".to_owned(),
+                    kind: "stt".to_owned(),
+                    license: "android-on-device".to_owned(),
+                    available: true,
+                    binary_path: Some(format!("{} ({langs_summary})", info.engine)),
+                });
+            }
+            Err(err) => {
+                out.push(VoiceProviderInfo {
+                    name: "android-native-stt".to_owned(),
+                    kind: "stt".to_owned(),
+                    license: "android-on-device".to_owned(),
+                    available: false,
+                    binary_path: Some(format!("unavailable: {err}")),
+                });
+            }
+        }
+    }
+    out.extend(host);
+    out
+}
+
+async fn prepare_voice_input(
+    dev: &AndroidDevice,
+    req: &VoiceSpeakRequest,
+) -> Result<(Pcm16Buffer, String)> {
     const TARGET_RATE: u32 = 16_000;
     let sources_set = usize::from(req.text.is_some())
         + usize::from(req.wav_path.is_some())
@@ -3430,14 +3744,75 @@ async fn prepare_voice_input(req: &VoiceSpeakRequest) -> Result<(Pcm16Buffer, St
     }
 
     let (raw, label) = if let Some(text) = req.text.clone() {
-        let provider = req.provider.clone();
-        let voice = req.voice.clone();
-        let synth = tokio::task::spawn_blocking(move || {
-            synthesize_speech(&text, provider.as_deref(), voice.as_deref(), TARGET_RATE)
-        })
-        .await
-        .map_err(|e| anyhow!("TTS task panicked: {e}"))??;
-        (synth.audio, format!("tts:{}", synth.provider))
+        let lang = normalized_voice_lang(req.lang.as_deref());
+        let rate = req.rate.unwrap_or(1.0);
+        let pitch = req.pitch.unwrap_or(1.0);
+        let route = classify_voice_provider(req.provider.as_deref(), "android-native-tts");
+
+        let mut native_audio: Option<(Pcm16Buffer, String)> = None;
+        let mut native_err: Option<String> = None;
+
+        // 1. Tier-1: Built-in Android on-device TTS (`papz-helper.dex` v0.5.0).
+        if matches!(
+            route,
+            VoiceProviderRoute::Auto | VoiceProviderRoute::AndroidNativeOnly
+        ) {
+            match dev
+                .native_tts_synthesize_wav(&text, Some(lang), req.voice.as_deref(), rate, pitch)
+                .await
+            {
+                Ok(native) => match decode_wav(&native.wav_bytes) {
+                    Ok(decoded) => {
+                        let mono = to_mono(&decoded);
+                        let resampled = resample_mono(&mono, TARGET_RATE);
+                        let provider_label = format!("android-native:{}", native.engine);
+                        native_audio = Some((resampled, format!("tts:{provider_label}")));
+                    }
+                    Err(e) => {
+                        if matches!(route, VoiceProviderRoute::AndroidNativeOnly) {
+                            return Err(anyhow!(
+                                "android-native TTS returned invalid WAV payload: {e}"
+                            ));
+                        }
+                        native_err = Some(format!("invalid WAV payload: {e}"));
+                    }
+                },
+                Err(e) => {
+                    if matches!(route, VoiceProviderRoute::AndroidNativeOnly) {
+                        return Err(anyhow!("android-native TTS failed: {e}"));
+                    }
+                    native_err = Some(e.to_string());
+                }
+            }
+        }
+
+        // 2. Fallback or explicit host TTS CLI provider.
+        if let Some(pair) = native_audio {
+            pair
+        } else {
+            let host_provider = match route {
+                VoiceProviderRoute::HostExplicit(p) => Some(p.to_string()),
+                VoiceProviderRoute::Auto | VoiceProviderRoute::AndroidNativeOnly => None,
+            };
+            let voice = req.voice.clone();
+            let synth = tokio::task::spawn_blocking(move || {
+                synthesize_speech(
+                    &text,
+                    host_provider.as_deref(),
+                    voice.as_deref(),
+                    TARGET_RATE,
+                )
+            })
+            .await
+            .map_err(|e| anyhow!("TTS task panicked: {e}"))?
+            .map_err(|host_err| match native_err {
+                Some(ne) => {
+                    anyhow!("android-native TTS failed ({ne}); host fallback failed: {host_err}")
+                }
+                None => anyhow!("{host_err}"),
+            })?;
+            (synth.audio, format!("tts:{}", synth.provider))
+        }
     } else if let Some(path) = req.wav_path.as_deref() {
         let wav_bytes = tokio::fs::read(path)
             .await
@@ -3649,12 +4024,75 @@ async fn read_pcm_for_duration<R: tokio::io::AsyncRead + Unpin>(
     Ok(out)
 }
 
+async fn transcribe_pcm_with_tier1(
+    dev: Option<&AndroidDevice>,
+    pcm: &Pcm16Buffer,
+    lang: Option<&str>,
+    stt_provider: Option<&str>,
+) -> Result<VoiceTranscript> {
+    if pcm.samples.is_empty() {
+        bail!("cannot transcribe empty audio buffer");
+    }
+    let lang_tag = normalized_voice_lang(lang);
+    let route = classify_voice_provider(stt_provider, "android-native-stt");
+
+    let mut native_err: Option<String> = None;
+
+    // 1. Tier-1: Built-in Android on-device SpeechRecognizer (`papz-helper.dex` v0.5.0).
+    if matches!(
+        route,
+        VoiceProviderRoute::Auto | VoiceProviderRoute::AndroidNativeOnly
+    ) {
+        if let Some(dev) = dev {
+            let mono16k = normalize_pcm_16k_mono(pcm);
+            let pcm_bytes = pcm_i16_to_le_bytes(&mono16k.samples);
+            match dev
+                .native_stt_transcribe_pcm(&pcm_bytes, 16_000, Some(lang_tag))
+                .await
+            {
+                Ok(res) => {
+                    let cleaned = redact_secrets(&scrub_untrusted_text(res.transcript.trim()));
+                    return Ok(VoiceTranscript {
+                        text: cleaned,
+                        provider: format!("android-native:{}", res.engine),
+                        elapsed_ms: res.elapsed_ms,
+                    });
+                }
+                Err(e) => {
+                    if matches!(route, VoiceProviderRoute::AndroidNativeOnly) {
+                        return Err(anyhow!("android-native STT failed: {e}"));
+                    }
+                    native_err = Some(e.to_string());
+                }
+            }
+        } else if matches!(route, VoiceProviderRoute::AndroidNativeOnly) {
+            bail!("android-native STT requested but no Android device is connected");
+        }
+    }
+
+    // 2. Automatic fallback or explicit host STT CLI provider.
+    let buf_clone = pcm.clone();
+    let host_prov = match route {
+        VoiceProviderRoute::HostExplicit(p) => Some(p.to_string()),
+        VoiceProviderRoute::Auto | VoiceProviderRoute::AndroidNativeOnly => None,
+    };
+    tokio::task::spawn_blocking(move || transcribe_audio(&buf_clone, host_prov.as_deref()))
+        .await
+        .map_err(|e| anyhow!("STT task panicked: {e}"))?
+        .map_err(|host_err| match native_err {
+            Some(ne) => anyhow!("android-native STT failed ({ne}); host fallback failed: {host_err}"),
+            None => anyhow!("{host_err}"),
+        })
+}
+
 async fn finalize_captured_audio(
+    dev: Option<&AndroidDevice>,
     pcm: &Pcm16Buffer,
     verify_tone_hz: Option<f64>,
     save_wav: Option<&Path>,
     transcribe: bool,
     stt_provider: Option<&str>,
+    lang: Option<&str>,
 ) -> Result<(
     Option<AudioVerificationReport>,
     Option<PathBuf>,
@@ -3671,14 +4109,9 @@ async fn finalize_captured_audio(
     };
 
     let (transcript, transcript_error) = if transcribe {
-        let buf_clone = pcm.clone();
-        let prov = stt_provider.map(ToString::to_string);
-        match tokio::task::spawn_blocking(move || transcribe_audio(&buf_clone, prov.as_deref()))
-            .await
-        {
-            Ok(Ok(t)) => (Some(t), None),
-            Ok(Err(e)) => (None, Some(e.to_string())),
-            Err(e) => (None, Some(format!("STT task panicked: {e}"))),
+        match transcribe_pcm_with_tier1(dev, pcm, lang, stt_provider).await {
+            Ok(t) => (Some(t), None),
+            Err(e) => (None, Some(e.to_string())),
         }
     } else {
         (None, None)
@@ -4087,5 +4520,123 @@ mod tests {
         assert_eq!(parse_webp_dimensions(&vp8l), Some((640, 480)));
 
         assert_eq!(parse_webp_dimensions(b"not-webp"), None);
+    }
+
+    #[test]
+    fn classify_voice_provider_and_lang_defaults_match_tier1_policy() {
+        assert_eq!(normalized_voice_lang(None), "en-US");
+        assert_eq!(normalized_voice_lang(Some("   ")), "en-US");
+        assert_eq!(normalized_voice_lang(Some(" en-AU ")), "en-AU");
+
+        assert_eq!(
+            classify_voice_provider(None, "android-native-tts"),
+            VoiceProviderRoute::Auto
+        );
+        assert_eq!(
+            classify_voice_provider(Some("auto"), "android-native-tts"),
+            VoiceProviderRoute::Auto
+        );
+        assert_eq!(
+            classify_voice_provider(Some("AUTO"), "android-native-stt"),
+            VoiceProviderRoute::Auto
+        );
+        assert_eq!(
+            classify_voice_provider(Some("android-native"), "android-native-tts"),
+            VoiceProviderRoute::AndroidNativeOnly
+        );
+        assert_eq!(
+            classify_voice_provider(Some("android-native-tts"), "android-native-tts"),
+            VoiceProviderRoute::AndroidNativeOnly
+        );
+        assert_eq!(
+            classify_voice_provider(Some("android-native-stt"), "android-native-stt"),
+            VoiceProviderRoute::AndroidNativeOnly
+        );
+        assert_eq!(
+            classify_voice_provider(Some("espeak-ng"), "android-native-tts"),
+            VoiceProviderRoute::HostExplicit("espeak-ng")
+        );
+        assert_eq!(
+            classify_voice_provider(Some("whisper-cli"), "android-native-stt"),
+            VoiceProviderRoute::HostExplicit("whisper-cli")
+        );
+    }
+
+    #[test]
+    fn merge_native_voice_providers_places_tier1_android_entries_first() {
+        use papz_mobile_adb::NativeTtsVoice;
+        let host = MobileSession::voice_providers();
+        let host_len = host.len();
+
+        let tts_cat = NativeTtsCatalog {
+            engine: "com.google.android.tts".to_string(),
+            voices: vec![
+                NativeTtsVoice {
+                    name: "en-us-x-sfg-local".to_string(),
+                    locale: "en-US".to_string(),
+                    quality: 400,
+                    latency: 200,
+                },
+                NativeTtsVoice {
+                    name: "en-au-x-aub-local".to_string(),
+                    locale: "en-AU".to_string(),
+                    quality: 400,
+                    latency: 200,
+                },
+            ],
+        };
+        let stt_info = NativeSttInfo {
+            engine: "com.google.android.as/OnDeviceRecognitionService".to_string(),
+            installed_languages: vec!["en-US".to_string(), "en-AU".to_string()],
+            supported_count: 14,
+        };
+
+        let merged = merge_native_voice_providers(Some(Ok(tts_cat)), Some(Ok(stt_info)), host);
+        assert_eq!(merged.len(), host_len + 2);
+        assert_eq!(merged[0].name, "android-native-tts");
+        assert_eq!(merged[0].kind, "tts");
+        assert!(merged[0].available);
+        assert_eq!(
+            merged[0].binary_path.as_deref(),
+            Some("com.google.android.tts (2 offline voices)")
+        );
+        assert_eq!(merged[1].name, "android-native-stt");
+        assert_eq!(merged[1].kind, "stt");
+        assert!(merged[1].available);
+        assert!(merged[1]
+            .binary_path
+            .as_deref()
+            .unwrap_or_default()
+            .contains("en-US,en-AU"));
+    }
+
+    #[tokio::test]
+    async fn voice_synth_to_wav_tone_provider_works_without_device() {
+        let mut sess = MobileSession::new(MobileConfig::default(), None).expect("session");
+        let tmp = std::env::temp_dir().join(format!(
+            "papz-voice-synth-test-{}.wav",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let out = sess
+            .voice_synth_to_wav(
+                "Hello native voice",
+                &tmp,
+                Some("en-US"),
+                None,
+                1.0,
+                1.0,
+                Some("tone"),
+            )
+            .await
+            .expect("tone synth");
+        assert_eq!(out.engine, "tone");
+        assert_eq!(out.sample_rate, 16_000);
+        assert!(out.duration_ms >= 300);
+        assert!(out.bytes > 44);
+        let decoded = decode_wav(&std::fs::read(&tmp).expect("read wav")).expect("decode wav");
+        assert_eq!(decoded.sample_rate, 16_000);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

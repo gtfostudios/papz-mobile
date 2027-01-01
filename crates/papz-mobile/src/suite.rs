@@ -188,6 +188,14 @@ pub struct BatchStep {
     #[serde(default)]
     pub voice: Option<String>,
     #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub rate: Option<f32>,
+    #[serde(default)]
+    pub pitch: Option<f32>,
+    #[serde(default)]
+    pub stt_provider: Option<String>,
+    #[serde(default)]
     pub pad_ms: Option<u32>,
     #[serde(default)]
     pub snr_db: Option<f32>,
@@ -1533,6 +1541,9 @@ async fn execute_step_inner(
                 duration_ms: step.duration_ms,
                 provider: step.provider.clone(),
                 voice: step.voice.clone(),
+                lang: step.lang.clone(),
+                rate: step.rate,
+                pitch: step.pitch,
                 package: step.package.clone().or_else(|| suite_package.map(ToString::to_string)),
                 pad_ms: step.pad_ms,
                 snr_db: step.snr_db,
@@ -1541,7 +1552,7 @@ async fn execute_step_inner(
                 reply_ms: step.reply_ms.unwrap_or(3_000),
                 verify_tone_hz: step.verify_tone_hz,
                 transcribe: step.transcribe,
-                stt_provider: None,
+                stt_provider: step.stt_provider.clone(),
                 save_wav,
             };
             let rep = sess.voice_speak(None, req).await?;
@@ -1571,7 +1582,8 @@ async fn execute_step_inner(
                 package: step.package.clone().or_else(|| suite_package.map(ToString::to_string)),
                 verify_tone_hz: step.verify_tone_hz,
                 transcribe: step.transcribe,
-                stt_provider: None,
+                stt_provider: step.stt_provider.clone(),
+                lang: step.lang.clone(),
                 save_wav,
             };
             let cap = sess.audio_capture(None, req).await?;
@@ -2042,7 +2054,11 @@ package = "com.example.assistant"
 name = "ask-weather"
 action = "voice_speak"
 text = "What is the weather in Sydney?"
-provider = "espeak-ng"
+provider = "android-native"
+lang = "en-AU"
+rate = 1.1
+pitch = 0.95
+stt_provider = "android-native"
 route = "android-policy"
 pad_ms = 150
 snr_db = 20.0
@@ -2057,6 +2073,7 @@ name = "capture-talkback"
 action = "audio_capture"
 usage = "a11y"
 duration_ms = 2500
+lang = "en-US"
 transcribe = true
 
 [[step]]
@@ -2085,6 +2102,11 @@ image_path = "fixtures/qr.png"
         let s0 = &parsed.step[0];
         assert_eq!(s0.action, "voice_speak");
         assert_eq!(s0.text.as_deref(), Some("What is the weather in Sydney?"));
+        assert_eq!(s0.provider.as_deref(), Some("android-native"));
+        assert_eq!(s0.lang.as_deref(), Some("en-AU"));
+        assert_eq!(s0.rate, Some(1.1));
+        assert_eq!(s0.pitch, Some(0.95));
+        assert_eq!(s0.stt_provider.as_deref(), Some("android-native"));
         assert_eq!(s0.route.as_deref(), Some("android-policy"));
         assert_eq!(s0.pad_ms, Some(150));
         assert_eq!(s0.snr_db, Some(20.0));
@@ -2098,6 +2120,7 @@ image_path = "fixtures/qr.png"
         assert_eq!(s1.action, "audio_capture");
         assert_eq!(s1.usage.as_deref(), Some("a11y"));
         assert_eq!(s1.duration_ms, Some(2500));
+        assert_eq!(s1.lang.as_deref(), Some("en-US"));
         assert!(s1.transcribe);
 
         let s2 = &parsed.step[2];

@@ -25,9 +25,12 @@ pub const HELPER_SOCKET_NAME: &str = "papz_mobile_helper";
 pub const VIDEO_SOCKET_NAME: &str = "papz_mobile_video";
 pub const AUDIO_SOCKET_NAME: &str = "papz_mobile_audio";
 pub const HELPER_REMOTE_PATH: &str = "/data/local/tmp/papz-helper.dex";
-pub const HELPER_EXPECTED_VERSION: &str = "0.4.0";
+pub const HELPER_EXPECTED_VERSION: &str = "0.5.0";
 pub const HELPER_VERSION: &str = HELPER_EXPECTED_VERSION;
-pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.4.0";
+pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.5.0";
+
+const MAX_NATIVE_TTS_TEXT_CHARS: usize = 4_000;
+const MAX_NATIVE_STT_PCM_BYTES: usize = 8 * 1024 * 1024;
 
 const HELPER_DEX_BYTES: &[u8] = include_bytes!("../assets/papz-helper.dex");
 
@@ -218,6 +221,48 @@ pub struct HelperEvent {
     pub event_type: String,
     pub package: String,
     pub text: String,
+}
+
+/// Offline Android on-device TTS voice metadata reported by `TTS_VOICES`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeTtsVoice {
+    pub name: String,
+    pub locale: String,
+    pub quality: u32,
+    pub latency: u32,
+}
+
+/// On-device Android TTS engine and offline voice catalog returned by `TTS_VOICES`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeTtsCatalog {
+    pub engine: String,
+    pub voices: Vec<NativeTtsVoice>,
+}
+
+/// On-device Android TTS synthesized WAV audio returned by `TTS_SYNTH`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeTtsAudio {
+    pub engine: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub elapsed_ms: u64,
+    pub wav_bytes: Vec<u8>,
+}
+
+/// On-device Android speech recognition engine and installed language summary returned by `STT_LANGUAGES`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSttInfo {
+    pub engine: String,
+    pub installed_languages: Vec<String>,
+    pub supported_count: usize,
+}
+
+/// On-device Android speech recognition transcript returned by `STT_TRANSCRIBE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSttResult {
+    pub engine: String,
+    pub elapsed_ms: u64,
+    pub transcript: String,
 }
 
 /// Typed client wrapper speaking the `papz-helper.dex` v0.2 protocol over `localabstract:papz_mobile_helper`.
@@ -485,6 +530,41 @@ impl HelperClient {
     pub async fn resolve_package_uid(&self, package: &str) -> Result<Option<u32>, AdbError> {
         self.device.resolve_package_uid(package).await
     }
+
+    pub async fn list_native_tts_voices(
+        &self,
+        lang: Option<&str>,
+    ) -> Result<NativeTtsCatalog, AdbError> {
+        self.device.list_native_tts_voices(lang).await
+    }
+
+    pub async fn native_tts_synthesize_wav(
+        &self,
+        text: &str,
+        lang: Option<&str>,
+        voice: Option<&str>,
+        rate: f32,
+        pitch: f32,
+    ) -> Result<NativeTtsAudio, AdbError> {
+        self.device
+            .native_tts_synthesize_wav(text, lang, voice, rate, pitch)
+            .await
+    }
+
+    pub async fn native_stt_info(&self) -> Result<NativeSttInfo, AdbError> {
+        self.device.native_stt_info().await
+    }
+
+    pub async fn native_stt_transcribe_pcm(
+        &self,
+        pcm_s16le_mono: &[u8],
+        sample_rate: u32,
+        lang: Option<&str>,
+    ) -> Result<NativeSttResult, AdbError> {
+        self.device
+            .native_stt_transcribe_pcm(pcm_s16le_mono, sample_rate, lang)
+            .await
+    }
 }
 
 /// Parses a `DISPLAY_CREATE` reply (`"OK <display_id>"`).
@@ -653,6 +733,205 @@ pub fn parse_helper_events_response(raw: &str) -> Result<(u64, Vec<HelperEvent>)
     let events: Vec<HelperEvent> = serde_json::from_slice(&json_bytes)
         .map_err(|e| AdbError::MalformedResponse(format!("events JSON decode: {e}")))?;
     Ok((latest_seq, events))
+}
+
+/// Parses a `TTS_VOICES` reply (`"OK <engine_pkg>\nname|locale|quality|latency\n..."`).
+pub fn parse_native_tts_voices_response(raw: &str) -> Result<NativeTtsCatalog, AdbError> {
+    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().ok_or_else(|| {
+        AdbError::MalformedResponse("empty TTS_VOICES reply".to_string())
+    })?;
+    if let Some(err) = first.strip_prefix("ERR ") {
+        return Err(AdbError::ProtocolFail(err.trim().to_string()));
+    }
+    let engine = first
+        .strip_prefix("OK ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AdbError::MalformedResponse(format!("unexpected TTS_VOICES header: {first:?}"))
+        })?
+        .to_string();
+
+    let mut voices = Vec::new();
+    for line in lines {
+        let cols: Vec<&str> = line.split('|').collect();
+        if cols.len() != 4 {
+            return Err(AdbError::MalformedResponse(format!(
+                "invalid TTS_VOICES row (expected 4 pipe-separated fields): {line:?}"
+            )));
+        }
+        let quality = cols[2].parse::<u32>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid TTS_VOICES quality {:?}: {e}", cols[2]))
+        })?;
+        let latency = cols[3].parse::<u32>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid TTS_VOICES latency {:?}: {e}", cols[3]))
+        })?;
+        voices.push(NativeTtsVoice {
+            name: cols[0].to_string(),
+            locale: cols[1].to_string(),
+            quality,
+            latency,
+        });
+    }
+
+    Ok(NativeTtsCatalog { engine, voices })
+}
+
+/// Parses a `TTS_SYNTH` reply (`"OK <engine_pkg> <sample_rate> <channels> <elapsed_ms> <byte_len>\n<wav_bytes>"`).
+pub fn parse_native_tts_synth_response(body: &[u8]) -> Result<NativeTtsAudio, AdbError> {
+    if body.starts_with(b"ERR ") {
+        let msg = String::from_utf8_lossy(body);
+        return Err(AdbError::ProtocolFail(
+            msg.trim().strip_prefix("ERR ").unwrap_or(msg.trim()).to_string(),
+        ));
+    }
+    let Some(nl_pos) = body.iter().position(|&b| b == b'\n') else {
+        return Err(AdbError::MalformedResponse(
+            "TTS_SYNTH response missing header newline".to_string(),
+        ));
+    };
+    let header = std::str::from_utf8(&body[..nl_pos])
+        .map_err(|e| AdbError::MalformedResponse(format!("non-UTF8 TTS_SYNTH header: {e}")))?
+        .trim();
+    let cols: Vec<&str> = header.split_whitespace().collect();
+    let ["OK", engine, sr_str, ch_str, elapsed_str, len_str] = cols.as_slice() else {
+        return Err(AdbError::MalformedResponse(format!(
+            "unexpected TTS_SYNTH header: {header:?}"
+        )));
+    };
+    let sample_rate = sr_str.parse::<u32>().map_err(|e| {
+        AdbError::MalformedResponse(format!("invalid TTS_SYNTH sample_rate {sr_str:?}: {e}"))
+    })?;
+    let channels = ch_str.parse::<u16>().map_err(|e| {
+        AdbError::MalformedResponse(format!("invalid TTS_SYNTH channels {ch_str:?}: {e}"))
+    })?;
+    let elapsed_ms = elapsed_str.parse::<u64>().map_err(|e| {
+        AdbError::MalformedResponse(format!("invalid TTS_SYNTH elapsed_ms {elapsed_str:?}: {e}"))
+    })?;
+    let expected_len = len_str.parse::<usize>().map_err(|e| {
+        AdbError::MalformedResponse(format!("invalid TTS_SYNTH byte_len {len_str:?}: {e}"))
+    })?;
+    let payload = &body[nl_pos + 1..];
+    if payload.len() != expected_len {
+        return Err(AdbError::MalformedResponse(format!(
+            "TTS_SYNTH WAV length mismatch: header={expected_len}, actual={}",
+            payload.len()
+        )));
+    }
+    if payload.len() < 12 || &payload[0..4] != b"RIFF" || &payload[8..12] != b"WAVE" {
+        return Err(AdbError::MalformedResponse(
+            "TTS_SYNTH payload is not valid RIFF/WAVE bytes".to_string(),
+        ));
+    }
+    Ok(NativeTtsAudio {
+        engine: (*engine).to_string(),
+        sample_rate,
+        channels,
+        elapsed_ms,
+        wav_bytes: payload.to_vec(),
+    })
+}
+
+/// Parses an `STT_LANGUAGES` reply (`"OK engine=<pkg>/<cls> installed=<langs> supported_count=<n>"`).
+pub fn parse_native_stt_languages_response(raw: &str) -> Result<NativeSttInfo, AdbError> {
+    let trimmed = raw.trim();
+    if let Some(err) = trimmed.strip_prefix("ERR ") {
+        return Err(AdbError::ProtocolFail(err.trim().to_string()));
+    }
+    let rest = trimmed.strip_prefix("OK ").ok_or_else(|| {
+        AdbError::MalformedResponse(format!("unexpected STT_LANGUAGES reply: {trimmed:?}"))
+    })?;
+
+    let mut engine: Option<String> = None;
+    let mut installed_languages: Option<Vec<String>> = None;
+    let mut supported_count: Option<usize> = None;
+
+    for token in rest.split_whitespace() {
+        if let Some(val) = token.strip_prefix("engine=") {
+            if !val.is_empty() {
+                engine = Some(val.to_string());
+            }
+        } else if let Some(val) = token.strip_prefix("installed=") {
+            let langs = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            installed_languages = Some(langs);
+        } else if let Some(val) = token.strip_prefix("supported_count=") {
+            let n = val.parse::<usize>().map_err(|e| {
+                AdbError::MalformedResponse(format!(
+                    "invalid STT_LANGUAGES supported_count {val:?}: {e}"
+                ))
+            })?;
+            supported_count = Some(n);
+        }
+    }
+
+    let engine = engine.ok_or_else(|| {
+        AdbError::MalformedResponse(format!("STT_LANGUAGES missing engine=: {trimmed:?}"))
+    })?;
+    let installed_languages = installed_languages.ok_or_else(|| {
+        AdbError::MalformedResponse(format!("STT_LANGUAGES missing installed=: {trimmed:?}"))
+    })?;
+    let supported_count = supported_count.ok_or_else(|| {
+        AdbError::MalformedResponse(format!(
+            "STT_LANGUAGES missing supported_count=: {trimmed:?}"
+        ))
+    })?;
+
+    Ok(NativeSttInfo {
+        engine,
+        installed_languages,
+        supported_count,
+    })
+}
+
+/// Parses an `STT_TRANSCRIBE` reply (`"OK <pkg> <elapsed_ms> <base64_utf8_transcript>"`).
+pub fn parse_native_stt_transcribe_response(raw: &str) -> Result<NativeSttResult, AdbError> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if let Some(err) = trimmed.strip_prefix("ERR ") {
+        return Err(AdbError::ProtocolFail(err.trim().to_string()));
+    }
+    let rest = trimmed.strip_prefix("OK ").ok_or_else(|| {
+        AdbError::MalformedResponse(format!("unexpected STT_TRANSCRIBE reply: {trimmed:?}"))
+    })?;
+    let mut parts = rest.splitn(3, ' ');
+    let engine = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AdbError::MalformedResponse(format!("STT_TRANSCRIBE missing engine: {trimmed:?}"))
+        })?
+        .to_string();
+    let elapsed_str = parts.next().map(str::trim).unwrap_or("");
+    let elapsed_ms = elapsed_str.parse::<u64>().map_err(|e| {
+        AdbError::MalformedResponse(format!(
+            "invalid STT_TRANSCRIBE elapsed_ms {elapsed_str:?}: {e}"
+        ))
+    })?;
+    let b64 = parts.next().map(str::trim).unwrap_or("");
+    let transcript = if b64.is_empty() {
+        String::new()
+    } else {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| {
+                AdbError::MalformedResponse(format!("STT_TRANSCRIBE base64 decode: {e}"))
+            })?;
+        String::from_utf8(bytes).map_err(|e| {
+            AdbError::MalformedResponse(format!("STT_TRANSCRIBE UTF-8 decode: {e}"))
+        })?
+    };
+
+    Ok(NativeSttResult {
+        engine,
+        elapsed_ms,
+        transcript,
+    })
 }
 
 impl AndroidDevice {
@@ -1215,6 +1494,192 @@ impl AndroidDevice {
         self.helper_connect_abstract_stream(AUDIO_SOCKET_NAME).await
     }
 
+    /// Queries offline on-device Android TTS voices via `papz-helper.dex` `TTS_VOICES`.
+    pub async fn helper_tts_voices(
+        &self,
+        lang: Option<&str>,
+    ) -> Result<NativeTtsCatalog, AdbError> {
+        let req = match lang.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(prefix) => {
+                validate_wire_token(prefix, "lang")?;
+                format!("TTS_VOICES {prefix}\n")
+            }
+            None => "TTS_VOICES\n".to_string(),
+        };
+        let (ok, body) = self
+            .helper_speech_exchange(
+                req.as_bytes(),
+                None,
+                MAX_TEXT_PAYLOAD_BYTES,
+                Duration::from_secs(15),
+            )
+            .await?;
+        let text = String::from_utf8_lossy(&body);
+        if !ok {
+            return Err(AdbError::ProtocolFail(text.trim().to_string()));
+        }
+        parse_native_tts_voices_response(&text)
+    }
+
+    /// Synthesizes UTF-8 text to WAV on-device via `papz-helper.dex` `TTS_SYNTH`.
+    pub async fn helper_tts_synth_wav(
+        &self,
+        text: &str,
+        lang: Option<&str>,
+        voice: Option<&str>,
+        rate: f32,
+        pitch: f32,
+    ) -> Result<NativeTtsAudio, AdbError> {
+        if text.trim().is_empty() {
+            return Err(AdbError::ProtocolFail(
+                "TTS_SYNTH text must not be empty".to_string(),
+            ));
+        }
+        if text.chars().count() > MAX_NATIVE_TTS_TEXT_CHARS {
+            return Err(AdbError::ProtocolFail(format!(
+                "TTS_SYNTH text exceeds max length of {MAX_NATIVE_TTS_TEXT_CHARS} chars"
+            )));
+        }
+        let lang_tok = lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en-US");
+        validate_wire_token(lang_tok, "lang")?;
+        let voice_tok = voice.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("-");
+        validate_wire_token(voice_tok, "voice")?;
+
+        let clamped_rate = if rate.is_finite() {
+            rate.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let clamped_pitch = if pitch.is_finite() {
+            pitch.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let rate_x100 = (clamped_rate * 100.0).round() as u32;
+        let pitch_x100 = (clamped_pitch * 100.0).round() as u32;
+        let text_b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let req = format!("TTS_SYNTH {lang_tok} {voice_tok} {rate_x100} {pitch_x100} {text_b64}\n");
+
+        let (ok, body) = self
+            .helper_speech_exchange(
+                req.as_bytes(),
+                None,
+                MAX_BINARY_PAYLOAD_BYTES,
+                Duration::from_secs(25),
+            )
+            .await?;
+        if !ok {
+            return Err(AdbError::ProtocolFail(
+                String::from_utf8_lossy(&body).trim().to_string(),
+            ));
+        }
+        parse_native_tts_synth_response(&body)
+    }
+
+    /// Queries on-device Android speech recognition engine and installed languages via `STT_LANGUAGES`.
+    pub async fn helper_stt_languages(&self) -> Result<NativeSttInfo, AdbError> {
+        let (ok, body) = self
+            .helper_speech_exchange(
+                b"STT_LANGUAGES\n",
+                None,
+                MAX_TEXT_PAYLOAD_BYTES,
+                Duration::from_secs(15),
+            )
+            .await?;
+        let text = String::from_utf8_lossy(&body);
+        if !ok {
+            return Err(AdbError::ProtocolFail(text.trim().to_string()));
+        }
+        parse_native_stt_languages_response(&text)
+    }
+
+    /// Transcribes 16-bit LE mono PCM audio on-device via `papz-helper.dex` `STT_TRANSCRIBE`.
+    pub async fn helper_stt_transcribe_pcm(
+        &self,
+        pcm_s16le_mono: &[u8],
+        sample_rate: u32,
+        lang: Option<&str>,
+    ) -> Result<NativeSttResult, AdbError> {
+        if pcm_s16le_mono.is_empty() {
+            return Err(AdbError::ProtocolFail(
+                "STT_TRANSCRIBE PCM payload must not be empty".to_string(),
+            ));
+        }
+        if pcm_s16le_mono.len() > MAX_NATIVE_STT_PCM_BYTES {
+            return Err(AdbError::PayloadTooLarge {
+                limit: MAX_NATIVE_STT_PCM_BYTES,
+            });
+        }
+        if !(8_000..=48_000).contains(&sample_rate) {
+            return Err(AdbError::ProtocolFail(format!(
+                "STT_TRANSCRIBE sample_rate {sample_rate} out of supported range 8000..=48000"
+            )));
+        }
+        let lang_tok = lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en-US");
+        validate_wire_token(lang_tok, "lang")?;
+
+        let header = format!(
+            "STT_TRANSCRIBE {lang_tok} {sample_rate} {}\n",
+            pcm_s16le_mono.len()
+        );
+        let (ok, body) = self
+            .helper_speech_exchange(
+                header.as_bytes(),
+                Some(pcm_s16le_mono),
+                MAX_TEXT_PAYLOAD_BYTES,
+                Duration::from_secs(25),
+            )
+            .await?;
+        let text = String::from_utf8_lossy(&body);
+        if !ok {
+            let trimmed = text.trim();
+            let clean = trimmed.strip_prefix("ERR ").unwrap_or(trimmed);
+            return Err(AdbError::ProtocolFail(clean.to_string()));
+        }
+        parse_native_stt_transcribe_response(&text)
+    }
+
+    async fn helper_speech_exchange(
+        &self,
+        header: &[u8],
+        binary_body: Option<&[u8]>,
+        max_bytes: usize,
+        min_timeout: Duration,
+    ) -> Result<(bool, Vec<u8>), AdbError> {
+        let mut stream = self.helper_connect_abstract_stream(HELPER_SOCKET_NAME).await?;
+        let timeout_dur = self.wire().command_timeout.max(min_timeout);
+        tokio::time::timeout(timeout_dur, async {
+            stream.write_all(header).await?;
+            if let Some(payload) = binary_body {
+                stream.write_all(payload).await?;
+            }
+            stream.flush().await?;
+
+            let mut hdr = [0u8; 5];
+            stream.read_exact(&mut hdr).await?;
+            let ok = hdr[0] == 0;
+            let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            if len > max_bytes {
+                return Err(AdbError::PayloadTooLarge { limit: max_bytes });
+            }
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                stream.read_exact(&mut body).await?;
+            }
+            Ok((ok, body))
+        })
+        .await
+        .map_err(|_| AdbError::Timeout {
+            timeout_ms: timeout_dur.as_millis() as u64,
+        })?
+    }
+
     async fn helper_connect_abstract_stream(&self, socket_name: &str) -> Result<TcpStream, AdbError> {
         let mut stream = self.wire().connect_stream().await?;
         let timeout_dur = self.wire().command_timeout;
@@ -1232,6 +1697,15 @@ impl AndroidDevice {
         })??;
         Ok(stream)
     }
+}
+
+fn validate_wire_token(token: &str, field: &str) -> Result<(), AdbError> {
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AdbError::ProtocolFail(format!(
+            "invalid {field} token {token:?}: must not contain whitespace or control characters"
+        )));
+    }
+    Ok(())
 }
 
 async fn send_adb_frame(stream: &mut TcpStream, cmd: &str) -> Result<(), AdbError> {
@@ -1290,10 +1764,10 @@ mod tests {
     }
 
     #[test]
-    fn helper_version_is_0_4_0() {
-        assert_eq!(HELPER_VERSION, "0.4.0");
-        assert_eq!(HELPER_EXPECTED_VERSION, "0.4.0");
-        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.4.0");
+    fn helper_version_is_0_5_0() {
+        assert_eq!(HELPER_VERSION, "0.5.0");
+        assert_eq!(HELPER_EXPECTED_VERSION, "0.5.0");
+        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.5.0");
         assert_eq!(VIDEO_SOCKET_NAME, "papz_mobile_video");
         assert_eq!(AUDIO_SOCKET_NAME, "papz_mobile_audio");
     }
@@ -1352,15 +1826,183 @@ mod tests {
         assert!(!st1.video_streaming);
         assert!(st1.audio_active.is_empty());
 
-        let v04 = r#"{"ok":true,"banner":"PONG papz-helper v0.4.0","version":"0.4.0","api":37,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","dex_hash":"0123456789abcdef","uiauto_err":""}"#;
-        let st4: HelperStatus = serde_json::from_str(v04).expect("parse v0.4");
-        assert_eq!(st4.version, HELPER_EXPECTED_VERSION);
-        assert_eq!(st4.banner, HELPER_PROTOCOL_BANNER);
-        assert!(st4.shell_ctx && st4.clipboard && st4.events);
-        assert_eq!(st4.vdisplays, 2);
-        assert!(st4.video_streaming);
-        assert_eq!(st4.audio_active, "duplex");
-        assert_eq!(st4.dex_hash, "0123456789abcdef");
+        let v05 = r#"{"ok":true,"banner":"PONG papz-helper v0.5.0","version":"0.5.0","api":37,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","dex_hash":"0123456789abcdef","uiauto_err":""}"#;
+        let st5: HelperStatus = serde_json::from_str(v05).expect("parse v0.5");
+        assert_eq!(st5.version, HELPER_EXPECTED_VERSION);
+        assert_eq!(st5.banner, HELPER_PROTOCOL_BANNER);
+        assert!(st5.shell_ctx && st5.clipboard && st5.events);
+        assert_eq!(st5.vdisplays, 2);
+        assert!(st5.video_streaming);
+        assert_eq!(st5.audio_active, "duplex");
+        assert_eq!(st5.dex_hash, "0123456789abcdef");
+    }
+
+    #[test]
+    fn parse_native_tts_voices_response_parses_catalog_and_errors() {
+        let raw = "OK com.google.android.tts\n\
+                   en-us-x-iob-local|en-US|400|200\n\
+                   en-us-x-sfg-local|en-US|400|200\n";
+        let cat = parse_native_tts_voices_response(raw).expect("parse TTS_VOICES");
+        assert_eq!(cat.engine, "com.google.android.tts");
+        assert_eq!(
+            cat.voices,
+            vec![
+                NativeTtsVoice {
+                    name: "en-us-x-iob-local".to_string(),
+                    locale: "en-US".to_string(),
+                    quality: 400,
+                    latency: 200,
+                },
+                NativeTtsVoice {
+                    name: "en-us-x-sfg-local".to_string(),
+                    locale: "en-US".to_string(),
+                    quality: 400,
+                    latency: 200,
+                },
+            ]
+        );
+
+        let empty = parse_native_tts_voices_response("OK com.google.android.tts\n").expect("empty");
+        assert_eq!(empty.engine, "com.google.android.tts");
+        assert!(empty.voices.is_empty());
+
+        assert!(parse_native_tts_voices_response("ERR no engine").is_err());
+        assert!(parse_native_tts_voices_response("OK com.google.android.tts\nbad_row").is_err());
+    }
+
+    #[test]
+    fn parse_native_tts_synth_response_parses_wav_header_and_validates_payload() {
+        let mut fake_wav = Vec::new();
+        fake_wav.extend_from_slice(b"RIFF");
+        fake_wav.extend_from_slice(&36u32.to_le_bytes());
+        fake_wav.extend_from_slice(b"WAVE");
+        fake_wav.extend_from_slice(&[0u8; 32]);
+
+        let mut frame = format!(
+            "OK com.google.android.tts 24000 1 31 {}\n",
+            fake_wav.len()
+        )
+        .into_bytes();
+        frame.extend_from_slice(&fake_wav);
+
+        let audio = parse_native_tts_synth_response(&frame).expect("parse TTS_SYNTH");
+        assert_eq!(audio.engine, "com.google.android.tts");
+        assert_eq!(audio.sample_rate, 24_000);
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.elapsed_ms, 31);
+        assert_eq!(audio.wav_bytes, fake_wav);
+
+        assert!(parse_native_tts_synth_response(b"ERR synth timeout\n").is_err());
+        assert!(parse_native_tts_synth_response(b"OK com.google.android.tts 24000 1 31 999\nRIFF0000WAVE").is_err());
+        assert!(parse_native_tts_synth_response(b"OK com.google.android.tts 24000 1 31 4\nNOPE").is_err());
+    }
+
+    #[test]
+    fn parse_native_stt_languages_response_handles_installed_and_empty() {
+        let raw = "OK engine=com.google.android.as/com.google.android.apps.miphone.aiai.app.AiAiSpeechRecognitionService installed=en-US,es-ES supported_count=36\n";
+        let info = parse_native_stt_languages_response(raw).expect("parse STT_LANGUAGES");
+        assert_eq!(
+            info.engine,
+            "com.google.android.as/com.google.android.apps.miphone.aiai.app.AiAiSpeechRecognitionService"
+        );
+        assert_eq!(info.installed_languages, vec!["en-US", "es-ES"]);
+        assert_eq!(info.supported_count, 36);
+
+        let empty = parse_native_stt_languages_response(
+            "OK engine=com.google.android.tts/GoogleTTSRecognitionService installed= supported_count=0",
+        )
+        .expect("empty installed");
+        assert!(empty.installed_languages.is_empty());
+        assert_eq!(empty.supported_count, 0);
+
+        assert!(parse_native_stt_languages_response("ERR unavailable").is_err());
+        assert!(parse_native_stt_languages_response("OK engine=foo").is_err());
+    }
+
+    #[test]
+    fn parse_native_stt_transcribe_response_decodes_base64_and_errors() {
+        let text = "Hello, Papz! Café 🎙️";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let raw = format!("OK com.google.android.as 1018 {b64}\n");
+        let res = parse_native_stt_transcribe_response(&raw).expect("parse STT_TRANSCRIBE");
+        assert_eq!(res.engine, "com.google.android.as");
+        assert_eq!(res.elapsed_ms, 1018);
+        assert_eq!(res.transcript, text);
+
+        let silent = parse_native_stt_transcribe_response("OK com.google.android.as 412 \n")
+            .expect("empty transcript");
+        assert_eq!(silent.transcript, "");
+        assert_eq!(silent.elapsed_ms, 412);
+
+        assert!(parse_native_stt_transcribe_response("ERR SpeechRecognizer error 7 (ERROR_NO_MATCH)\n").is_err());
+        assert!(parse_native_stt_transcribe_response("OK com.google.android.as bad_ms !!").is_err());
+    }
+
+    #[tokio::test]
+    async fn helper_stt_transcribe_pcm_streams_header_and_raw_pcm_over_localabstract() {
+        use crate::client::AdbClient;
+        use crate::wire::AdbWire;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let sample_pcm = vec![0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let expected_pcm = sample_pcm.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await.expect("len1");
+            let len1 = usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+            let mut cmd1 = vec![0u8; len1];
+            sock.read_exact(&mut cmd1).await.expect("cmd1");
+            assert_eq!(std::str::from_utf8(&cmd1).unwrap(), "host:transport:speech-dev");
+            sock.write_all(b"OKAY").await.unwrap();
+
+            sock.read_exact(&mut len_buf).await.expect("len2");
+            let len2 = usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+            let mut cmd2 = vec![0u8; len2];
+            sock.read_exact(&mut cmd2).await.expect("cmd2");
+            assert_eq!(
+                std::str::from_utf8(&cmd2).unwrap(),
+                "localabstract:papz_mobile_helper"
+            );
+            sock.write_all(b"OKAY").await.unwrap();
+
+            let expected_hdr = format!("STT_TRANSCRIBE en-US 16000 {}\n", expected_pcm.len());
+            let mut got_hdr = vec![0u8; expected_hdr.len()];
+            sock.read_exact(&mut got_hdr).await.expect("read hdr");
+            assert_eq!(std::str::from_utf8(&got_hdr).unwrap(), expected_hdr);
+
+            let mut got_pcm = vec![0u8; expected_pcm.len()];
+            sock.read_exact(&mut got_pcm).await.expect("read pcm");
+            assert_eq!(got_pcm, expected_pcm);
+
+            let b64 = base64::engine::general_purpose::STANDARD.encode(b"testing native stt");
+            let body = format!("OK com.google.android.as 980 {b64}\n");
+            let mut resp = Vec::with_capacity(5 + body.len());
+            resp.push(0u8);
+            resp.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            resp.extend_from_slice(body.as_bytes());
+            sock.write_all(&resp).await.unwrap();
+        });
+
+        let client = AdbClient::with_wire(AdbWire::new(
+            "127.0.0.1",
+            port,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            false,
+        ));
+        let dev = client.device("speech-dev");
+        let res = dev
+            .helper_stt_transcribe_pcm(&sample_pcm, 16_000, Some("en-US"))
+            .await
+            .expect("transcribe");
+        assert_eq!(res.engine, "com.google.android.as");
+        assert_eq!(res.elapsed_ms, 980);
+        assert_eq!(res.transcript, "testing native stt");
+        server.await.expect("server join");
     }
 
     #[test]

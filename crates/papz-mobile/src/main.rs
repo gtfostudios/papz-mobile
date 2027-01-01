@@ -883,12 +883,21 @@ struct VoiceSpeakArgs {
     /// Sine tone duration in milliseconds (default 1000)
     #[arg(long)]
     duration_ms: Option<u32>,
-    /// Explicit TTS provider name (e.g. espeak-ng, piper, papz-voice-sidecar, tone)
+    /// TTS provider: auto|android-native|espeak-ng|piper|papz-voice-sidecar|tone (default auto)
     #[arg(long)]
     provider: Option<String>,
     /// Optional TTS voice identifier/model
     #[arg(long)]
     voice: Option<String>,
+    /// BCP-47 language tag for TTS and STT (default en-US)
+    #[arg(long)]
+    lang: Option<String>,
+    /// Optional Android TTS speech rate multiplier (default 1.0)
+    #[arg(long)]
+    rate: Option<f32>,
+    /// Optional Android TTS speech pitch multiplier (default 1.0)
+    #[arg(long)]
+    pitch: Option<f32>,
     /// Optional Android package name for UID-scoped AudioPolicy routing
     #[arg(long)]
     package: Option<String>,
@@ -910,9 +919,12 @@ struct VoiceSpeakArgs {
     /// Optional target tone frequency (Hz) for Goertzel spectral verification on captured reply
     #[arg(long)]
     verify_tone_hz: Option<f64>,
-    /// Run best-effort local STT transcription on captured reply audio
+    /// Run Tier-1 Android on-device STT (with host fallback) on captured reply audio
     #[arg(long)]
     transcribe: bool,
+    /// Optional explicit STT provider: auto|android-native|whisper-cli|tinyasr|papz-voice-sidecar
+    #[arg(long)]
+    stt_provider: Option<String>,
     /// Optional output path to save captured reply audio as RIFF/WAV
     #[arg(long)]
     save_wav: Option<PathBuf>,
@@ -920,8 +932,48 @@ struct VoiceSpeakArgs {
 
 #[derive(Debug, Subcommand)]
 enum VoiceAction {
-    /// List locally discovered TTS and STT providers on `$PATH` / env overrides
+    /// List Tier-1 Android on-device TTS/STT engines (if connected) and local host fallback providers
     Providers,
+    /// List offline Android on-device TTS voices (optionally filtered by BCP-47 locale prefix)
+    Voices {
+        /// Optional BCP-47 language/locale prefix filter (e.g. en-US)
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    /// Synthesize speech text to a local RIFF/WAV file (Tier-1 Android on-device TTS with host fallback)
+    Synth {
+        /// Speech text to synthesize
+        text: String,
+        /// Output RIFF/WAV file path
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        /// BCP-47 language tag (default en-US)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Optional TTS voice identifier/model
+        #[arg(long)]
+        voice: Option<String>,
+        /// Speech rate multiplier (default 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        rate: f32,
+        /// Speech pitch multiplier (default 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        pitch: f32,
+        /// TTS provider: auto|android-native|espeak-ng|piper|papz-voice-sidecar|tone (default auto)
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Transcribe a local RIFF/WAV file (Tier-1 Android on-device STT with host fallback)
+    Transcribe {
+        /// Local RIFF/WAV file path to transcribe
+        wav_path: PathBuf,
+        /// BCP-47 language tag (default en-US)
+        #[arg(long)]
+        lang: Option<String>,
+        /// STT provider: auto|android-native|whisper-cli|tinyasr|papz-voice-sidecar (default auto)
+        #[arg(long)]
+        provider: Option<String>,
+    },
     /// Inject TTS speech, a WAV file, or a sine tone via the 4-tier audio route resolver
     Speak(Box<VoiceSpeakArgs>),
     /// Capture Android playback audio (`media|a11y|voice|all`) via `papz-helper.dex` AudioPolicy
@@ -938,9 +990,15 @@ enum VoiceAction {
         /// Optional target tone frequency (Hz) for Goertzel spectral verification
         #[arg(long)]
         verify_tone_hz: Option<f64>,
-        /// Run best-effort local STT transcription on captured audio
+        /// Run Tier-1 Android on-device STT (with host fallback) on captured audio
         #[arg(long)]
         transcribe: bool,
+        /// BCP-47 language tag for STT transcription (default en-US)
+        #[arg(long)]
+        lang: Option<String>,
+        /// Optional explicit STT provider: auto|android-native|whisper-cli|tinyasr|papz-voice-sidecar
+        #[arg(long)]
+        stt_provider: Option<String>,
         /// Optional output path to save captured audio as RIFF/WAV
         #[arg(long)]
         save_wav: Option<PathBuf>,
@@ -1004,9 +1062,12 @@ enum A11yAction {
         /// Also capture `AudioUsage::Accessibility` playback audio during the sweep
         #[arg(long)]
         capture_audio: bool,
-        /// Run best-effort local STT transcription on captured TalkBack audio
+        /// Run Tier-1 Android on-device STT (with host fallback) on captured TalkBack audio
         #[arg(long)]
         transcribe: bool,
+        /// BCP-47 language tag for TalkBack STT transcription (default en-US)
+        #[arg(long)]
+        lang: Option<String>,
     },
 }
 
@@ -1887,7 +1948,7 @@ async fn run_cli_command(
         },
         Commands::Voice { action } => match action {
             VoiceAction::Providers => {
-                let providers = MobileSession::voice_providers();
+                let providers = sess.voice_providers_with_device().await;
                 let available = providers.iter().filter(|p| p.available).count();
                 match mode {
                     OutputMode::Json => println!("{}", serde_json::to_string_pretty(&providers)?),
@@ -1929,6 +1990,119 @@ async fn run_cli_command(
                     }
                 }
             }
+            VoiceAction::Voices { lang } => {
+                let catalog = sess.voice_list_voices(lang.as_deref()).await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&catalog)?),
+                    OutputMode::Ai => {
+                        println!(
+                            "@papz-mobile cmd=voice-voices engine={} total={} lang={}",
+                            sanitize_field(&catalog.engine),
+                            catalog.voices.len(),
+                            sanitize_field(lang.as_deref().unwrap_or("-"))
+                        );
+                        println!(
+                            "#voices[{}/{}]\tname\tlocale\tquality\tlatency",
+                            catalog.voices.len(),
+                            catalog.voices.len()
+                        );
+                        for v in &catalog.voices {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                sanitize_field(&v.name),
+                                sanitize_field(&v.locale),
+                                v.quality,
+                                v.latency
+                            );
+                        }
+                    }
+                    OutputMode::Human => {
+                        println!(
+                            "Android TTS engine: {} ({} offline voice(s))",
+                            catalog.engine,
+                            catalog.voices.len()
+                        );
+                        for v in &catalog.voices {
+                            println!(
+                                "  {:<32} {:<10} quality={} latency={}",
+                                v.name, v.locale, v.quality, v.latency
+                            );
+                        }
+                    }
+                }
+            }
+            VoiceAction::Synth {
+                text,
+                out,
+                lang,
+                voice,
+                rate,
+                pitch,
+                provider,
+            } => {
+                let res = sess
+                    .voice_synth_to_wav(
+                        &text,
+                        &out,
+                        lang.as_deref(),
+                        voice.as_deref(),
+                        rate,
+                        pitch,
+                        provider.as_deref(),
+                    )
+                    .await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&res)?),
+                    OutputMode::Ai => {
+                        println!(
+                            "@papz-mobile cmd=voice-synth engine={} path={} sr={} dur_ms={} elapsed_ms={} bytes={}",
+                            sanitize_field(&res.engine),
+                            sanitize_field(&res.path.display().to_string()),
+                            res.sample_rate,
+                            res.duration_ms,
+                            res.elapsed_ms,
+                            res.bytes
+                        );
+                    }
+                    OutputMode::Human => {
+                        println!(
+                            "Synthesized WAV [{}]: {} ({}ms @ {}Hz, {} bytes, {}ms)",
+                            res.engine,
+                            res.path.display(),
+                            res.duration_ms,
+                            res.sample_rate,
+                            res.bytes,
+                            res.elapsed_ms
+                        );
+                    }
+                }
+            }
+            VoiceAction::Transcribe {
+                wav_path,
+                lang,
+                provider,
+            } => {
+                let tr = sess
+                    .voice_transcribe_wav(&wav_path, lang.as_deref(), provider.as_deref())
+                    .await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&tr)?),
+                    OutputMode::Ai => {
+                        println!(
+                            "@papz-mobile cmd=voice-transcribe provider={} elapsed_ms={} text={}",
+                            sanitize_field(&tr.provider),
+                            tr.elapsed_ms,
+                            sanitize_field(&tr.text)
+                        );
+                    }
+                    OutputMode::Human => {
+                        println!(
+                            "Transcript [{}] ({}ms): {:?}",
+                            tr.provider, tr.elapsed_ms, tr.text
+                        );
+                    }
+                }
+            }
             VoiceAction::Speak(args) => {
                 let VoiceSpeakArgs {
                     text,
@@ -1937,6 +2111,9 @@ async fn run_cli_command(
                     duration_ms,
                     provider,
                     voice,
+                    lang,
+                    rate,
+                    pitch,
                     package,
                     pad_ms,
                     snr_db,
@@ -1945,6 +2122,7 @@ async fn run_cli_command(
                     reply_ms,
                     verify_tone_hz,
                     transcribe,
+                    stt_provider,
                     save_wav,
                 } = *args;
                 let parsed_route = AudioRouteKind::from_str(&route)?;
@@ -1955,6 +2133,9 @@ async fn run_cli_command(
                     duration_ms,
                     provider,
                     voice,
+                    lang,
+                    rate,
+                    pitch,
                     package,
                     pad_ms,
                     snr_db,
@@ -1963,7 +2144,7 @@ async fn run_cli_command(
                     reply_ms,
                     verify_tone_hz,
                     transcribe,
-                    stt_provider: None,
+                    stt_provider,
                     save_wav,
                 };
                 let rep = sess.voice_speak(None, req).await?;
@@ -2038,6 +2219,8 @@ async fn run_cli_command(
                 package,
                 verify_tone_hz,
                 transcribe,
+                lang,
+                stt_provider,
                 save_wav,
             } => {
                 let parsed_usage = AudioUsage::from_str(&usage)
@@ -2049,7 +2232,8 @@ async fn run_cli_command(
                     package,
                     verify_tone_hz,
                     transcribe,
-                    stt_provider: None,
+                    stt_provider,
+                    lang,
                     save_wav,
                 };
                 let cap = sess.audio_capture(None, req).await?;
@@ -2186,9 +2370,16 @@ async fn run_cli_command(
                 duration_ms,
                 capture_audio,
                 transcribe,
+                lang,
             } => {
                 let rep = sess
-                    .a11y_talkback_sweep(None, duration_ms, capture_audio, transcribe)
+                    .a11y_talkback_sweep(
+                        None,
+                        duration_ms,
+                        capture_audio,
+                        transcribe,
+                        lang.as_deref(),
+                    )
                     .await?;
                 match mode {
                     OutputMode::Json => println!("{}", serde_json::to_string_pretty(&rep)?),
@@ -4558,15 +4749,91 @@ mod tests {
                 "3000",
                 "--capture-audio",
                 "--transcribe",
+                "--lang",
+                "en-AU",
             ]),
             Commands::A11y {
                 action: A11yAction::Talkback {
                     duration_ms: 3000,
                     capture_audio: true,
-                    transcribe: true
+                    transcribe: true,
+                    lang: Some(_),
                 }
             }
         ));
+
+        assert!(matches!(
+            parse_cli_on_large_stack(&["papz-mobile", "voice", "voices", "--lang", "en-US"]),
+            Commands::Voice {
+                action: VoiceAction::Voices { lang: Some(_) }
+            }
+        ));
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "voice",
+            "synth",
+            "Hello world",
+            "--out",
+            "out.wav",
+            "--lang",
+            "en-AU",
+            "--voice",
+            "en-au-x-aub-local",
+            "--rate",
+            "1.25",
+            "--pitch",
+            "0.9",
+            "--provider",
+            "android-native",
+        ]) {
+            Commands::Voice {
+                action:
+                    VoiceAction::Synth {
+                        text,
+                        out,
+                        lang,
+                        voice,
+                        rate,
+                        pitch,
+                        provider,
+                    },
+            } => {
+                assert_eq!(text, "Hello world");
+                assert_eq!(out, PathBuf::from("out.wav"));
+                assert_eq!(lang.as_deref(), Some("en-AU"));
+                assert_eq!(voice.as_deref(), Some("en-au-x-aub-local"));
+                assert!((rate - 1.25).abs() < f32::EPSILON);
+                assert!((pitch - 0.9).abs() < f32::EPSILON);
+                assert_eq!(provider.as_deref(), Some("android-native"));
+            }
+            other => panic!("unexpected voice synth parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "voice",
+            "transcribe",
+            "clip.wav",
+            "--lang",
+            "en-US",
+            "--provider",
+            "auto",
+        ]) {
+            Commands::Voice {
+                action:
+                    VoiceAction::Transcribe {
+                        wav_path,
+                        lang,
+                        provider,
+                    },
+            } => {
+                assert_eq!(wav_path, PathBuf::from("clip.wav"));
+                assert_eq!(lang.as_deref(), Some("en-US"));
+                assert_eq!(provider.as_deref(), Some("auto"));
+            }
+            other => panic!("unexpected voice transcribe parse: {other:?}"),
+        }
     }
 
     #[test]

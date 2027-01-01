@@ -1,7 +1,8 @@
 //! High-level Android device operations built on `AdbWire` (USB + Wireless ADB + Emulators).
 
 use crate::helper::{
-    AudioCapturePreset, AudioUsage, HelperEvent, SmartFrame, VirtualDisplayInfo,
+    AudioCapturePreset, AudioUsage, HelperEvent, NativeSttInfo, NativeSttResult, NativeTtsAudio,
+    NativeTtsCatalog, SmartFrame, VirtualDisplayInfo,
 };
 use crate::wire::{resolve_adb_binary, AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES};
 use papz_mobile_core::{
@@ -1471,6 +1472,51 @@ impl AndroidDevice {
         validate_android_ident(package)?;
         let out = self.exec_text(&format!("dumpsys package {package}")).await?;
         Ok(parse_package_uid(&out))
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Voice Wave 1: Built-In Android On-Device TTS & STT (v0.5.0)
+    // -------------------------------------------------------------------------
+
+    /// Lists offline Android on-device TTS voices, optionally filtered by locale prefix.
+    pub async fn list_native_tts_voices(
+        &self,
+        lang: Option<&str>,
+    ) -> Result<NativeTtsCatalog, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_tts_voices(lang).await
+    }
+
+    /// Synthesizes UTF-8 text to WAV bytes using the device's built-in offline TTS engine.
+    pub async fn native_tts_synthesize_wav(
+        &self,
+        text: &str,
+        lang: Option<&str>,
+        voice: Option<&str>,
+        rate: f32,
+        pitch: f32,
+    ) -> Result<NativeTtsAudio, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_tts_synth_wav(text, lang, voice, rate, pitch)
+            .await
+    }
+
+    /// Queries the device's built-in on-device speech recognition engine and installed languages.
+    pub async fn native_stt_info(&self) -> Result<NativeSttInfo, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_stt_languages().await
+    }
+
+    /// Transcribes 16-bit LE mono PCM audio using the device's built-in on-device speech recognizer.
+    pub async fn native_stt_transcribe_pcm(
+        &self,
+        pcm_s16le_mono: &[u8],
+        sample_rate: u32,
+        lang: Option<&str>,
+    ) -> Result<NativeSttResult, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_stt_transcribe_pcm(pcm_s16le_mono, sample_rate, lang)
+            .await
     }
 }
 

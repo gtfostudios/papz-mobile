@@ -958,17 +958,20 @@ fn media_tool_defs() -> Vec<Value> {
         ),
         tool_def(
             "mobile_voice_speak",
-            "Inject synthesized speech (TTS), a local WAV file, or a calibration sine tone via the 4-tier audio route resolver (AppBridge -> AndroidPolicy -> EmuGrpc -> HostAudio) with optional full-duplex reply capture, Goertzel tone check, and STT transcription.",
+            "Inject synthesized speech (Tier-1 built-in Android on-device TTS by default, automatic host CLI fallback), a local WAV file, or a calibration sine tone via the 4-tier audio route resolver (AppBridge -> AndroidPolicy -> EmuGrpc -> HostAudio) with optional full-duplex reply capture, Goertzel tone check, and Tier-1 Android on-device STT transcription.",
             json!({
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "text": { "type": "string", "description": "Text to synthesize via local TTS provider" },
+                    "text": { "type": "string", "description": "Text to synthesize via Tier-1 Android on-device TTS (or host fallback)" },
                     "wav_path": { "type": "string", "description": "Local RIFF/WAV file path to inject" },
                     "tone_hz": { "type": "number", "description": "Deterministic sine wave frequency in Hz" },
                     "duration_ms": { "type": "integer", "default": 1000, "description": "Sine tone duration in ms" },
-                    "provider": { "type": "string", "description": "Optional explicit TTS provider (espeak-ng, piper, papz-voice-sidecar, tone, etc.)" },
+                    "provider": { "type": "string", "description": "Optional TTS provider (auto, android-native, espeak-ng, piper, papz-voice-sidecar, tone; default auto)" },
                     "voice": { "type": "string", "description": "Optional TTS voice name/model" },
+                    "lang": { "type": "string", "description": "Optional BCP-47 language tag for TTS and STT (default en-US)" },
+                    "rate": { "type": "number", "description": "Optional Android TTS speech rate multiplier (default 1.0)" },
+                    "pitch": { "type": "number", "description": "Optional Android TTS speech pitch multiplier (default 1.0)" },
                     "package": { "type": "string", "description": "Optional Android package name for UID-scoped AudioPolicy routing" },
                     "pad_ms": { "type": "integer", "description": "Optional leading & trailing digital silence padding in ms" },
                     "snr_db": { "type": "number", "description": "Optional white-noise SNR mixing in dB" },
@@ -980,14 +983,15 @@ fn media_tool_defs() -> Vec<Value> {
                     "listen_reply": { "type": "boolean", "default": false, "description": "Use full-duplex AudioPolicy to capture device reply audio concurrently" },
                     "reply_ms": { "type": "integer", "default": 3000, "description": "Duration in ms to keep capturing reply audio after injection" },
                     "verify_tone_hz": { "type": "number", "description": "Optional target Hz for Goertzel spectral tone check on captured reply" },
-                    "transcribe": { "type": "boolean", "default": false, "description": "Run best-effort local STT CLI transcription on captured reply" },
+                    "transcribe": { "type": "boolean", "default": false, "description": "Run Tier-1 Android on-device STT (with host fallback) on captured reply" },
+                    "stt_provider": { "type": "string", "description": "Optional explicit STT provider (auto, android-native, whisper-cli, tinyasr, papz-voice-sidecar)" },
                     "save_wav": { "type": "string", "description": "Optional output path to save captured reply as RIFF/WAV" }
                 }
             }),
         ),
         tool_def(
             "mobile_audio_capture",
-            "Capture Android playback audio (media, a11y/TalkBack, voice, or all) via papz-helper.dex AudioPolicy and return acoustic RMS/peak/VAD/tone verification + optional WAV export and best-effort STT transcript.",
+            "Capture Android playback audio (media, a11y/TalkBack, voice, or all) via papz-helper.dex AudioPolicy and return acoustic RMS/peak/VAD/tone verification + optional WAV export and Tier-1 Android on-device STT transcript.",
             json!({
                 "type": "object",
                 "properties": {
@@ -996,7 +1000,9 @@ fn media_tool_defs() -> Vec<Value> {
                     "duration_ms": { "type": "integer", "default": 3000, "minimum": 100, "maximum": 60000 },
                     "package": { "type": "string", "description": "Optional Android package name for UID-scoped capture" },
                     "verify_tone_hz": { "type": "number", "description": "Optional target Hz for Goertzel tone verification" },
-                    "transcribe": { "type": "boolean", "default": false, "description": "Run best-effort local STT transcription" },
+                    "transcribe": { "type": "boolean", "default": false, "description": "Run Tier-1 Android on-device STT (with host fallback) transcription" },
+                    "lang": { "type": "string", "description": "Optional BCP-47 language tag for STT transcription (default en-US)" },
+                    "stt_provider": { "type": "string", "description": "Optional explicit STT provider (auto, android-native, whisper-cli, tinyasr, papz-voice-sidecar)" },
                     "save_wav": { "type": "string", "description": "Optional output path to save captured audio as RIFF/WAV" }
                 }
             }),
@@ -2678,6 +2684,9 @@ async fn dispatch_voice_media(
                     .and_then(Value::as_str)
                     .map(String::from),
                 voice: args.get("voice").and_then(Value::as_str).map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                rate: args.get("rate").and_then(Value::as_f64).map(|v| v as f32),
+                pitch: args.get("pitch").and_then(Value::as_f64).map(|v| v as f32),
                 package: args
                     .get("package")
                     .and_then(Value::as_str)
@@ -2701,7 +2710,10 @@ async fn dispatch_voice_media(
                     .get("transcribe")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                stt_provider: None,
+                stt_provider: args
+                    .get("stt_provider")
+                    .and_then(Value::as_str)
+                    .map(String::from),
                 save_wav: args
                     .get("save_wav")
                     .and_then(Value::as_str)
@@ -2731,7 +2743,11 @@ async fn dispatch_voice_media(
                     .get("transcribe")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                stt_provider: None,
+                stt_provider: args
+                    .get("stt_provider")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
                 save_wav: args
                     .get("save_wav")
                     .and_then(Value::as_str)

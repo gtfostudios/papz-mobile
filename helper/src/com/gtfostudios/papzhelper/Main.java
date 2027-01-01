@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -63,7 +64,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class Main {
     private static final String SOCKET_NAME = "papz_mobile_helper";
     private static final String DEX_PATH = "/data/local/tmp/papz-helper.dex";
-    private static final String VERSION = "0.4.0";
+    private static final String VERSION = "0.5.0";
     private static final String PROTOCOL_BANNER = "PONG papz-helper v" + VERSION;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
     private static final int WORKER_THREADS = 4;
@@ -76,6 +77,7 @@ public final class Main {
 
     private static final ArrayDeque<EventItem> EVENT_RING = new ArrayDeque<>(EVENT_RING_CAPACITY);
     private static final AtomicLong DISPLAY0_CAPTURE_SEQ = new AtomicLong(0L);
+    private static final AtomicBoolean SHUTDOWN_DONE = new AtomicBoolean(false);
     private static long eventSeq = 0L;
 
     private static volatile boolean running = true;
@@ -115,6 +117,7 @@ public final class Main {
                 Looper.prepareMainLooper();
             }
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                NativeSpeechBridge.shutdown();
                 AudioBridge.shutdown();
                 VideoStreamer.shutdown();
                 VirtualDisplayManager.releaseAll();
@@ -145,6 +148,27 @@ public final class Main {
                 + " dex_hash=" + dexHash);
             System.out.flush();
 
+            // Run LocalServerSocket accept loop on a dedicated non-daemon thread so the main
+            // thread runs Looper.loop() for SpeechRecognizer & TextToSpeech Main-Looper callbacks.
+            Thread acceptThread = new Thread(Main::runAcceptLoop, "papz-accept");
+            acceptThread.setDaemon(false);
+            acceptThread.start();
+
+            Looper.loop();
+            try {
+                acceptThread.join(1_000L);
+            } catch (InterruptedException ignored) {}
+        } catch (Throwable t) {
+            System.err.println("PAPZ_HELPER_FATAL: " + t);
+            t.printStackTrace(System.err);
+            System.exit(1);
+        } finally {
+            shutdownResources();
+        }
+    }
+
+    private static void runAcceptLoop() {
+        try {
             while (running) {
                 LocalSocket client;
                 try {
@@ -168,23 +192,26 @@ public final class Main {
                     try { accepted.close(); } catch (Throwable ignored) {}
                 }
             }
-        } catch (Throwable t) {
-            System.err.println("PAPZ_HELPER_FATAL: " + t);
-            t.printStackTrace(System.err);
-            System.exit(1);
         } finally {
-            shutdownResources();
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null) {
+                try { mainLooper.quitSafely(); } catch (Throwable ignored) {}
+            }
         }
     }
 
     private static void shutdownResources() {
         running = false;
-        AudioBridge.shutdown();
-        VideoStreamer.shutdown();
-        VirtualDisplayManager.releaseAll();
+        if (!SHUTDOWN_DONE.compareAndSet(false, true)) {
+            return;
+        }
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (Throwable ignored) {}
         }
+        NativeSpeechBridge.shutdown();
+        AudioBridge.shutdown();
+        VideoStreamer.shutdown();
+        VirtualDisplayManager.releaseAll();
         if (workerPool != null) {
             try { workerPool.shutdownNow(); } catch (Throwable ignored) {}
         }
@@ -197,6 +224,10 @@ public final class Main {
         }
         if (uiAutoThread != null) {
             try { uiAutoThread.quitSafely(); } catch (Throwable ignored) {}
+        }
+        Looper mainLooper = Looper.getMainLooper();
+        if (mainLooper != null) {
+            try { mainLooper.quitSafely(); } catch (Throwable ignored) {}
         }
     }
 
@@ -422,6 +453,56 @@ public final class Main {
                 }
                 case "AUDIO_STATUS": {
                     writeResponse(out, true, AudioBridge.statusLine().getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "TTS_VOICES": {
+                    String langPrefix = parts.length >= 2 ? parts[1] : "";
+                    String listing = NativeSpeechBridge.listTtsVoices(shellContext, langPrefix);
+                    writeResponse(out, true, listing.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "TTS_SYNTH": {
+                    if (parts.length < 6) {
+                        throw new IllegalArgumentException(
+                            "usage: TTS_SYNTH <lang> <voice_or_-> <rate_x100> <pitch_x100> <base64_utf8_text>"
+                        );
+                    }
+                    String lang = parts[1];
+                    String voice = parts[2];
+                    int rateX100 = Integer.parseInt(parts[3]);
+                    int pitchX100 = Integer.parseInt(parts[4]);
+                    String textB64 = parts[5];
+                    byte[] payload = NativeSpeechBridge.synthesizeTtsWav(
+                        shellContext, lang, voice, rateX100, pitchX100, textB64
+                    );
+                    writeResponse(out, true, payload);
+                    break;
+                }
+                case "STT_LANGUAGES": {
+                    String info = NativeSpeechBridge.querySttLanguages(shellContext);
+                    writeResponse(out, true, info.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "STT_TRANSCRIBE": {
+                    if (parts.length < 4) {
+                        throw new IllegalArgumentException(
+                            "usage: STT_TRANSCRIBE <lang> <sample_rate> <byte_len>"
+                        );
+                    }
+                    String lang = parts[1];
+                    int sampleRate = Integer.parseInt(parts[2]);
+                    int byteLen = Integer.parseInt(parts[3]);
+                    if (byteLen <= 0 || byteLen > NativeSpeechBridge.MAX_STT_PCM_BYTES) {
+                        throw new IllegalArgumentException(
+                            "STT_TRANSCRIBE byte_len out of range (1.." + NativeSpeechBridge.MAX_STT_PCM_BYTES + "): " + byteLen
+                        );
+                    }
+                    client.setSoTimeout(20_000);
+                    byte[] pcm = readExact(rawIn, byteLen);
+                    NativeSpeechBridge.SttResponse res = NativeSpeechBridge.transcribeSttPcm(
+                        shellContext, lang, sampleRate, pcm
+                    );
+                    writeResponse(out, res.ok, res.line.getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "DISPLAY_CREATE": {
@@ -1474,6 +1555,19 @@ public final class Main {
             if (baos.size() > 64 * 1024) break;
         }
         return baos.size() == 0 && b == -1 ? null : new String(baos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static byte[] readExact(InputStream in, int len) throws Exception {
+        byte[] buf = new byte[len];
+        int off = 0;
+        while (off < len) {
+            int n = in.read(buf, off, len - off);
+            if (n == -1) {
+                throw new IllegalStateException("unexpected EOF reading binary payload (" + off + "/" + len + " bytes)");
+            }
+            off += n;
+        }
+        return buf;
     }
 
     private static void writeResponse(DataOutputStream out, boolean ok, byte[] payload) throws Exception {
