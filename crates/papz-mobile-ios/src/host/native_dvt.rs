@@ -11,6 +11,11 @@ use std::time::Duration;
 
 /// Default sampling interval for a single `sysmontap` telemetry capture.
 pub const DEFAULT_SYSMON_INTERVAL_MS: u32 = 500;
+/// Maximum number of `sysmontap` samples inspected to skip initial iOS baseline-only rows.
+pub const MAX_SYSMON_SAMPLE_ATTEMPTS: usize = 3;
+/// Minimum timeout applied to `usbmuxd` / `os_trace_relay` connect and `start_trace` handshakes
+/// so short read windows still complete USB Lockdown setup while wedged daemons fail fast.
+pub const MIN_OS_TRACE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Standard 8-byte PNG file header magic.
 pub const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -130,6 +135,28 @@ pub fn is_png_signature(bytes: &[u8]) -> bool {
     bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
 }
 
+/// Returns `true` when `snapshot` represents an initial iOS `sysmontap` baseline/empty row
+/// rather than a populated live telemetry sample.
+///
+/// On iPadOS 17.7+, the first sample emitted after `sysmontap::start()` carries no process table
+/// (`process_count == 0`) and negative sentinel CPU loads (`-1.0`) because two ticks are needed
+/// to compute CPU deltas.
+#[must_use]
+pub fn is_baseline_only_sample(snapshot: &DvtSysmonSnapshot) -> bool {
+    let has_negative_cpu = snapshot.cpu_total_percent.is_some_and(|v| v < 0.0)
+        || snapshot.cpu_user_percent.is_some_and(|v| v < 0.0)
+        || snapshot.cpu_system_percent.is_some_and(|v| v < 0.0);
+    let no_process_data = snapshot.process_count == 0 && snapshot.memory_used_bytes.is_none();
+    has_negative_cpu || no_process_data
+}
+
+/// Computes the bounded connect/start timeout for [`read_os_trace_logs`], ensuring at least
+/// [`MIN_OS_TRACE_CONNECT_TIMEOUT`] while respecting longer caller-requested read durations.
+#[must_use]
+pub fn os_trace_connect_timeout(read_duration: Duration) -> Duration {
+    read_duration.max(MIN_OS_TRACE_CONNECT_TIMEOUT)
+}
+
 /// Captures a raw PNG screenshot through DVT `ScreenshotClient` over an active RSD userspace tunnel
 /// (zero companion runner RAM).
 #[cfg(feature = "idevice-host")]
@@ -244,12 +271,14 @@ pub async fn capture_sysmon_snapshot_rsd(
         (proc_attrs, sys_attrs)
     };
 
-    // 2. Configure and sample one sysmontap row, then cleanly stop the tap.
+    // 2. Configure and start sysmontap, then read up to MAX_SYSMON_SAMPLE_ATTEMPTS samples so
+    // an initial iOS baseline-only row (negative CPU / empty process table) is skipped.
     let mut tap = idevice::dvt::sysmontap::SysmontapClient::new(&mut dvt)
         .await
         .map_err(|e| IosError::from_idevice("DVT SysmontapClient", e))?;
+    let effective_interval_ms = interval_ms.max(100);
     let cfg = idevice::dvt::sysmontap::SysmontapConfig {
-        interval_ms: interval_ms.max(100),
+        interval_ms: effective_interval_ms,
         process_attributes: process_attributes.clone(),
         system_attributes,
     };
@@ -260,20 +289,47 @@ pub async fn capture_sysmon_snapshot_rsd(
         .await
         .map_err(|e| IosError::from_idevice("sysmontap start", e))?;
 
-    let sample_res = tokio::time::timeout(
-        Duration::from_secs(10),
-        tap.next_sample(),
-    )
-    .await
-    .map_err(|_| IosError::Timeout("sysmontap next_sample timed out".to_string()))?;
+    // 3. Bound total sampling wait across retries; fall back to the last received sample if all
+    // received rows remain baseline-only or a subsequent retry times out.
+    let total_budget = Duration::from_secs(10)
+        .max(Duration::from_millis(u64::from(effective_interval_ms).saturating_mul(4)));
+    let deadline = tokio::time::Instant::now() + total_budget;
+    let mut last_snapshot: Option<DvtSysmonSnapshot> = None;
+    let mut last_error: Option<IosError> = None;
+
+    for _ in 0..MAX_SYSMON_SAMPLE_ATTEMPTS {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        match tokio::time::timeout(remaining, tap.next_sample()).await {
+            Ok(Ok(sample)) => {
+                let snapshot = extract_sysmon_snapshot(&sample, &process_attributes, process_filter);
+                let is_baseline = is_baseline_only_sample(&snapshot);
+                last_snapshot = Some(snapshot);
+                if !is_baseline {
+                    break;
+                }
+            }
+            Ok(Err(e)) => {
+                last_error = Some(IosError::from_idevice("sysmontap next_sample", e));
+                break;
+            }
+            Err(_) => {
+                last_error = Some(IosError::Timeout(
+                    "sysmontap next_sample timed out".to_string(),
+                ));
+                break;
+            }
+        }
+    }
     let _ = tap.stop().await;
 
-    let sample = sample_res.map_err(|e| IosError::from_idevice("sysmontap next_sample", e))?;
-    Ok(extract_sysmon_snapshot(
-        &sample,
-        &process_attributes,
-        process_filter,
-    ))
+    if let Some(snapshot) = last_snapshot {
+        return Ok(snapshot);
+    }
+    Err(last_error.unwrap_or_else(|| {
+        IosError::Timeout("sysmontap next_sample timed out".to_string())
+    }))
 }
 
 #[cfg(feature = "idevice-host")]
@@ -378,14 +434,40 @@ pub async fn read_os_trace_logs(
     {
         use idevice::IdeviceService as _;
 
-        let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
-        let client = idevice::os_trace_relay::OsTraceRelayClient::connect(&provider)
-            .await
-            .map_err(|e| IosError::from_idevice("os_trace_relay connect", e))?;
-        let mut receiver = client
-            .start_trace(filter.pid)
-            .await
-            .map_err(|e| IosError::from_idevice("os_trace_relay start_trace", e))?;
+        // 1. Bound provider lookup, connect, and start_trace so a wedged usbmuxd never hangs.
+        let connect_timeout = os_trace_connect_timeout(duration);
+        let connect_deadline = tokio::time::Instant::now() + connect_timeout;
+        let remaining_connect = |stage: &str| -> Result<Duration, IosError> {
+            connect_deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| IosError::Timeout(format!("{stage} timed out")))
+        };
+
+        let (provider, _) = tokio::time::timeout(
+            remaining_connect("os_trace_relay provider lookup")?,
+            crate::host::build_usbmuxd_provider(udid, config),
+        )
+        .await
+        .map_err(|_| IosError::Timeout("os_trace_relay provider lookup timed out".to_string()))??;
+
+        let client = tokio::time::timeout(
+            remaining_connect("os_trace_relay connect")?,
+            idevice::os_trace_relay::OsTraceRelayClient::connect(&provider),
+        )
+        .await
+        .map_err(|_| IosError::Timeout("os_trace_relay connect timed out".to_string()))?
+        .map_err(|e| IosError::from_idevice("os_trace_relay connect", e))?;
+
+        let mut receiver = tokio::time::timeout(
+            remaining_connect("os_trace_relay start_trace")?,
+            client.start_trace(filter.pid),
+        )
+        .await
+        .map_err(|_| IosError::Timeout("os_trace_relay start_trace timed out".to_string()))?
+        .map_err(|e| IosError::from_idevice("os_trace_relay start_trace", e))?;
+
+        // 2. Collect filtered log entries up to cap or caller duration.
 
         let cap = filter.max_entries.max(1);
         let mut collected = Vec::with_capacity(cap.min(256));
@@ -500,5 +582,97 @@ mod tests {
         assert!(is_png_signature(&valid));
         assert!(!is_png_signature(&[0xFF, 0xD8, 0xFF, 0xE0]));
         assert!(!is_png_signature(&[]));
+    }
+
+    #[test]
+    fn is_baseline_only_sample_detects_empty_and_negative_cpu_rows() {
+        // Real iPadOS 17.7.12 first sysmontap row: negative sentinel CPU + 0 processes.
+        let ipados_baseline = DvtSysmonSnapshot {
+            cpu_total_percent: Some(100.0),
+            cpu_user_percent: Some(-1.0),
+            cpu_system_percent: Some(-1.0),
+            memory_used_bytes: None,
+            process_count: 0,
+            matched_process_pid: None,
+            matched_process_memory_bytes: None,
+        };
+        assert!(is_baseline_only_sample(&ipados_baseline));
+        assert!(is_baseline_only_sample(&DvtSysmonSnapshot::default()));
+
+        // Negative CPU sentinel even when process list is already populated.
+        let neg_cpu_with_procs = DvtSysmonSnapshot {
+            cpu_total_percent: Some(50.0),
+            cpu_user_percent: Some(-1.0),
+            cpu_system_percent: Some(5.0),
+            memory_used_bytes: Some(256 * 1024 * 1024),
+            process_count: 110,
+            matched_process_pid: None,
+            matched_process_memory_bytes: None,
+        };
+        assert!(is_baseline_only_sample(&neg_cpu_with_procs));
+
+        // Empty process table & no memory even with non-negative CPU.
+        let empty_procs = DvtSysmonSnapshot {
+            cpu_total_percent: Some(15.0),
+            cpu_user_percent: Some(10.0),
+            cpu_system_percent: Some(5.0),
+            memory_used_bytes: None,
+            process_count: 0,
+            matched_process_pid: None,
+            matched_process_memory_bytes: None,
+        };
+        assert!(is_baseline_only_sample(&empty_procs));
+
+        // Live populated sample.
+        let live = DvtSysmonSnapshot {
+            cpu_total_percent: Some(22.5),
+            cpu_user_percent: Some(14.5),
+            cpu_system_percent: Some(8.0),
+            memory_used_bytes: Some(512 * 1024 * 1024),
+            process_count: 142,
+            matched_process_pid: Some(420),
+            matched_process_memory_bytes: Some(64 * 1024 * 1024),
+        };
+        assert!(!is_baseline_only_sample(&live));
+
+        // Idle live sample (0.0 CPU is valid, not negative).
+        let idle_live = DvtSysmonSnapshot {
+            cpu_total_percent: Some(0.0),
+            cpu_user_percent: Some(0.0),
+            cpu_system_percent: Some(0.0),
+            memory_used_bytes: Some(128 * 1024 * 1024),
+            process_count: 85,
+            matched_process_pid: None,
+            matched_process_memory_bytes: None,
+        };
+        assert!(!is_baseline_only_sample(&idle_live));
+
+        // Live process sample with omitted CPU metrics.
+        let procs_without_cpu = DvtSysmonSnapshot {
+            cpu_total_percent: None,
+            cpu_user_percent: None,
+            cpu_system_percent: None,
+            memory_used_bytes: Some(128 * 1024 * 1024),
+            process_count: 75,
+            matched_process_pid: None,
+            matched_process_memory_bytes: None,
+        };
+        assert!(!is_baseline_only_sample(&procs_without_cpu));
+    }
+
+    #[test]
+    fn os_trace_connect_timeout_enforces_minimum_and_respects_longer_duration() {
+        assert_eq!(
+            os_trace_connect_timeout(Duration::ZERO),
+            MIN_OS_TRACE_CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            os_trace_connect_timeout(Duration::from_secs(2)),
+            MIN_OS_TRACE_CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            os_trace_connect_timeout(Duration::from_secs(25)),
+            Duration::from_secs(25)
+        );
     }
 }

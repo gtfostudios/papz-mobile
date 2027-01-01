@@ -3,13 +3,41 @@
 
 use crate::error::IosError;
 use crate::host::HostProviderConfig;
-use crate::rsd::ddi_cache_dir;
+use crate::rsd::{ddi_cache_dir, RsdHandshake};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Expected image type string for Personalized Developer Disk Images (iOS 17+).
 pub const PERSONALIZED_IMAGE_TYPE: &str = "Personalized";
+/// RSD service whose advertisement confirms Developer Disk Image services are already active.
+pub const DTSERVICEHUB_RSD_SERVICE: &str = "com.apple.instruments.dtservicehub";
+
+/// Returns `true` when `rsd` already advertises `com.apple.instruments.dtservicehub`.
+///
+/// On iPadOS 17.7+, `dtservicehub` can already be live over RSD even when `LookupImage` returns
+/// empty; skipping the 19.5+ MiB Personalized DDI upload avoids both wasted transfer time and
+/// `usbip`/`usbmuxd 1.1.1` bulk mux desyncs over `jktcp`.
+#[must_use]
+pub fn rsd_has_dtservicehub(rsd: &RsdHandshake) -> bool {
+    rsd.has_service(DTSERVICEHUB_RSD_SERVICE)
+}
+
+/// Pure predicate deciding whether a Personalized DDI is already mounted/active on the device.
+///
+/// Combines:
+/// - `LookupImage("Personalized")` non-empty signature
+/// - `CopyDevices` non-empty list (iOS 27.0 quirk where `LookupImage` can return empty)
+/// - RSD `com.apple.instruments.dtservicehub` advertisement (iPadOS 17.7+ quirk where developer
+///   services are already active without needing a bulk Personalized DDI upload)
+#[must_use]
+pub const fn is_ddi_already_mounted(
+    lookup_present: bool,
+    devices_present: bool,
+    dtservicehub_advertised: bool,
+) -> bool {
+    lookup_present || devices_present || dtservicehub_advertised
+}
 
 /// Resolved on-disk Personalized DDI bundle (`Image.dmg`, `BuildManifest.plist`, `*.trustcache`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,8 +255,17 @@ pub async fn query_developer_mode_status_rsd(
 /// Mounts a Personalized Developer Disk Image (`Image.dmg` + `BuildManifest.plist` + `*.trustcache`)
 /// over an active RSD userspace tunnel using `mobile_image_mounter::mount_personalized_rsd` + TSS.
 ///
-/// Checks both `LookupImage("Personalized")` and `CopyDevices` before uploading so already-mounted
-/// devices (including iOS 27.0 where `LookupImage` may return empty) are handled idempotently.
+/// Checks RSD `com.apple.instruments.dtservicehub` advertisement, `LookupImage("Personalized")`,
+/// and `CopyDevices` before uploading so already-mounted devices (including iPadOS 17.7+ where
+/// `dtservicehub` is already active and iOS 27.0 where `LookupImage` may return empty) are handled
+/// idempotently without uploading a ~19.5 MiB image.
+///
+/// # `usbip` + `usbmuxd 1.1.1` bulk-transfer quirk
+/// Streaming a ~19.5 MiB Personalized DDI through the `jktcp` RSD tunnel (`mtu=16000`) over
+/// `usbip` + `usbmuxd 1.1.1` can trigger a `usbmuxd` 49152-byte bulk mux desync
+/// (`handleMuxInput expected 49152 bytes, received 49398`) that wedges `usbmuxd`. Prefer
+/// [`mount_personalized_ddi_usb`] (plain USB Lockdown `ImageMounter::connect`) when mounting a
+/// fresh DDI over `usbip` + `usbmuxd 1.1.1`.
 #[cfg(feature = "idevice-host")]
 pub async fn mount_personalized_ddi_rsd(
     session: &mut crate::host::tunnel::UserspaceTunnelSession,
@@ -245,7 +282,19 @@ pub async fn mount_personalized_ddi_rsd(
         )
     })?;
 
-    // 2. Connect mobile_image_mounter over RSD and check whether a DDI is already mounted.
+    // 2. Fast-path: if dtservicehub is already advertised over RSD, developer services are live
+    // and we avoid opening ImageMounter or uploading ~19.5 MiB over jktcp.
+    if is_ddi_already_mounted(false, false, rsd_has_dtservicehub(session.rsd())) {
+        return Ok(DdiMountReport {
+            already_mounted: true,
+            mounted_via_rsd: true,
+            image_type: PERSONALIZED_IMAGE_TYPE.to_string(),
+            unique_chip_id,
+            assets,
+        });
+    }
+
+    // 3. Connect mobile_image_mounter over RSD and check whether a DDI is already mounted.
     let (adapter, handshake) = session.adapter_and_handshake_mut();
     let mut mounter = idevice::mobile_image_mounter::ImageMounter::connect_rsd(adapter, handshake)
         .await
@@ -266,7 +315,7 @@ pub async fn mount_personalized_ddi_rsd(
             .map(|entries| !entries.is_empty())
             .unwrap_or(false)
     };
-    if devices_present {
+    if is_ddi_already_mounted(lookup_present, devices_present, false) {
         return Ok(DdiMountReport {
             already_mounted: true,
             mounted_via_rsd: true,
@@ -276,7 +325,10 @@ pub async fn mount_personalized_ddi_rsd(
         });
     }
 
-    // 3. Load DDI artifacts and run Personalized TSS mount over RSD.
+    // 4. Load DDI artifacts and run Personalized TSS mount over RSD.
+    // Note: over usbip + usbmuxd 1.1.1, this ~19.5 MiB upload across jktcp (mtu=16000) can hit
+    // `handleMuxInput expected 49152 bytes, received 49398`; callers on usbip should prefer
+    // `mount_personalized_ddi_usb` to stream directly over plain USB Lockdown.
     let image = tokio::fs::read(&assets.image_dmg).await?;
     let trustcache = tokio::fs::read(&assets.trustcache).await?;
     let build_manifest = tokio::fs::read(&assets.build_manifest).await?;
@@ -303,8 +355,142 @@ pub async fn mount_personalized_ddi_rsd(
     })
 }
 
+/// Internal plain-USB Lockdown Personalized DDI mounter reusing an existing `UsbmuxdProvider`
+/// and optional ECID hint (avoiding a redundant Lockdown query when RSD already supplied ECID).
+#[cfg(feature = "idevice-host")]
+async fn mount_personalized_ddi_with_provider(
+    provider: &idevice::provider::UsbmuxdProvider,
+    assets: PersonalizedDdiAssets,
+    unique_chip_id_hint: Option<u64>,
+) -> Result<DdiMountReport, IosError> {
+    use idevice::provider::IdeviceProvider as _;
+    use idevice::IdeviceService as _;
+
+    // 1. Resolve UniqueChipID (ECID) via paired USB Lockdown when not provided by caller.
+    let unique_chip_id = match unique_chip_id_hint {
+        Some(ecid) => ecid,
+        None => {
+            let mut lockdown = idevice::lockdown::LockdownClient::connect(provider)
+                .await
+                .map_err(|e| IosError::from_idevice("Lockdown connect", e))?;
+            let pairing_file = provider
+                .get_pairing_file()
+                .await
+                .map_err(|e| IosError::from_idevice("usbmuxd get_pairing_file", e))?;
+            lockdown
+                .start_session(&pairing_file)
+                .await
+                .map_err(|e| IosError::from_idevice("Lockdown start_session", e))?;
+            lockdown
+                .get_value(Some("UniqueChipID"), None)
+                .await
+                .map_err(|e| IosError::from_idevice("Lockdown GetValue(UniqueChipID)", e))?
+                .as_unsigned_integer()
+                .ok_or_else(|| {
+                    IosError::Protocol(
+                        "Lockdown GetValue(UniqueChipID) did not return an unsigned integer"
+                            .to_string(),
+                    )
+                })?
+        }
+    };
+
+    // 2. Connect mobile_image_mounter directly over plain USB Lockdown (no jktcp tunnel).
+    let mut mounter = idevice::mobile_image_mounter::ImageMounter::connect(provider)
+        .await
+        .map_err(|e| IosError::from_idevice("ImageMounter USB Lockdown connect", e))?;
+
+    let lookup_present = mounter
+        .lookup_image(PERSONALIZED_IMAGE_TYPE)
+        .await
+        .map(|sig| !sig.is_empty())
+        .unwrap_or(false);
+    let devices_present = if lookup_present {
+        true
+    } else {
+        mounter
+            .copy_devices()
+            .await
+            .map(|entries| !entries.is_empty())
+            .unwrap_or(false)
+    };
+    if is_ddi_already_mounted(lookup_present, devices_present, false) {
+        return Ok(DdiMountReport {
+            already_mounted: true,
+            mounted_via_rsd: false,
+            image_type: PERSONALIZED_IMAGE_TYPE.to_string(),
+            unique_chip_id,
+            assets,
+        });
+    }
+
+    // 3. Stream Personalized DDI directly over USB Lockdown to avoid jktcp bulk mux desyncs.
+    let image = tokio::fs::read(&assets.image_dmg).await?;
+    let trustcache = tokio::fs::read(&assets.trustcache).await?;
+    let build_manifest = tokio::fs::read(&assets.build_manifest).await?;
+
+    mounter
+        .mount_personalized(
+            provider,
+            image,
+            trustcache,
+            &build_manifest,
+            None,
+            unique_chip_id,
+        )
+        .await
+        .map_err(|e| IosError::from_idevice("mount_personalized (USB Lockdown)", e))?;
+
+    Ok(DdiMountReport {
+        already_mounted: false,
+        mounted_via_rsd: false,
+        image_type: PERSONALIZED_IMAGE_TYPE.to_string(),
+        unique_chip_id,
+        assets,
+    })
+}
+
+/// Mounts a Personalized Developer Disk Image (`Image.dmg` + `BuildManifest.plist` + `*.trustcache`)
+/// directly over plain USB Lockdown (`com.apple.mobile.mobile_image_mounter`) via `UsbmuxdProvider`,
+/// bypassing the `CoreDeviceProxy` + `jktcp` userspace tunnel.
+///
+/// # Why a plain-USB Lockdown path exists (`usbip` / `usbmuxd 1.1.1` quirk)
+/// On iPadOS 17.7.12 over `usbip` + `usbmuxd 1.1.1`, uploading a ~19.5 MiB Personalized DDI
+/// through the `jktcp` RSD tunnel (`mtu=16000`) triggered a `usbmuxd` 49152-byte bulk mux desync
+/// (`handleMuxInput expected 49152 bytes, received 49398`) that wedged `usbmuxd`. Connecting
+/// `ImageMounter::connect` directly over USB Lockdown avoids the `jktcp` tunnel for the bulk
+/// write.
+///
+/// # Errors
+/// Returns [`IosError::Protocol`] if local DDI files are missing or `UniqueChipID` cannot be read,
+/// or [`IosError::Unsupported`] when compiled without `--features idevice-host`.
+pub async fn mount_personalized_ddi_usb(
+    udid: Option<&str>,
+    ddi_dir: &Path,
+    config: &HostProviderConfig,
+) -> Result<DdiMountReport, IosError> {
+    let assets = locate_personalized_ddi_assets(ddi_dir)?;
+    #[cfg(feature = "idevice-host")]
+    {
+        let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
+        mount_personalized_ddi_with_provider(&provider, assets, None).await
+    }
+    #[cfg(not(feature = "idevice-host"))]
+    {
+        let _ = (udid, config, assets);
+        Err(IosError::idevice_host_disabled(
+            "Personalized DDI USB Lockdown mounting (mobile_image_mounter + TSS)",
+        ))
+    }
+}
+
 /// Convenience wrapper that opens a userspace tunnel and ensures a Personalized DDI is mounted
 /// from `ddi_dir` (defaulting to [`crate::rsd::ddi_cache_dir()`]).
+///
+/// Returns immediately without uploading if `com.apple.instruments.dtservicehub` is already
+/// advertised over RSD. When a fresh upload is required, prefers plain USB Lockdown
+/// (`mount_personalized_ddi_usb` path) to avoid `usbip`/`usbmuxd 1.1.1` `jktcp` 49152-byte bulk
+/// mux desyncs, falling back to [`mount_personalized_ddi_rsd`] if plain USB Lockdown fails.
 ///
 /// # Errors
 /// Returns [`IosError::Protocol`] if local DDI files are missing, or [`IosError::Unsupported`]
@@ -317,9 +503,30 @@ pub async fn ensure_personalized_ddi_mounted(
     let resolved_dir = ddi_dir.map_or_else(ddi_cache_dir, Path::to_path_buf);
     #[cfg(feature = "idevice-host")]
     {
+        let assets = locate_personalized_ddi_assets(&resolved_dir)?;
         let (provider, _) = crate::host::build_usbmuxd_provider(udid, config).await?;
         let mut session = crate::host::tunnel::UserspaceTunnelSession::establish(&provider).await?;
-        mount_personalized_ddi_rsd(&mut session, &resolved_dir).await
+
+        // Fast-path: dtservicehub is already live over RSD — skip bulk DDI upload completely.
+        if is_ddi_already_mounted(false, false, rsd_has_dtservicehub(session.rsd())) {
+            let unique_chip_id = session.unique_chip_id().unwrap_or_default();
+            return Ok(DdiMountReport {
+                already_mounted: true,
+                mounted_via_rsd: true,
+                image_type: PERSONALIZED_IMAGE_TYPE.to_string(),
+                unique_chip_id,
+                assets,
+            });
+        }
+
+        // Prefer plain USB Lockdown for the ~19.5 MiB upload (avoids jktcp + usbmuxd 1.1.1 mux
+        // desync on usbip), falling back to RSD mounter if Lockdown image mounter is unavailable.
+        match mount_personalized_ddi_with_provider(&provider, assets, session.unique_chip_id())
+            .await
+        {
+            Ok(report) => Ok(report),
+            Err(_) => mount_personalized_ddi_rsd(&mut session, &resolved_dir).await,
+        }
     }
     #[cfg(not(feature = "idevice-host"))]
     {
@@ -371,5 +578,59 @@ mod tests {
         assert!(msg.contains("trustcache"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_ddi_already_mounted_combines_lookup_devices_and_dtservicehub() {
+        assert!(!is_ddi_already_mounted(false, false, false));
+        assert!(is_ddi_already_mounted(true, false, false));
+        assert!(is_ddi_already_mounted(false, true, false));
+        assert!(is_ddi_already_mounted(false, false, true));
+        assert!(is_ddi_already_mounted(true, true, true));
+    }
+
+    #[test]
+    fn rsd_has_dtservicehub_detects_advertised_instruments_service() {
+        use crate::host::tunnel::{
+            convert_discovery_to_rsd_handshake, RawRsdDiscovery, RawRsdServiceEntry,
+        };
+
+        let with_dvt = convert_discovery_to_rsd_handshake(&RawRsdDiscovery {
+            udid: "366f289a64655dcecf87a71e64602831350095b1".to_string(),
+            product_version: "17.7.12".to_string(),
+            build_version: Some("21H472".to_string()),
+            product_type: Some("iPad7,6".to_string()),
+            unique_chip_id: Some(7_425_629_299_015_718),
+            protocol_version: 3,
+            peer_uuid: "peer".to_string(),
+            services: vec![RawRsdServiceEntry {
+                name: DTSERVICEHUB_RSD_SERVICE.to_string(),
+                entitlement: None,
+                port: 49216,
+                uses_remote_xpc: false,
+                features: vec![],
+                service_version: None,
+            }],
+        });
+        assert!(rsd_has_dtservicehub(&with_dvt));
+
+        let without_dvt = convert_discovery_to_rsd_handshake(&RawRsdDiscovery {
+            udid: "366f289a64655dcecf87a71e64602831350095b1".to_string(),
+            product_version: "17.7.12".to_string(),
+            build_version: Some("21H472".to_string()),
+            product_type: Some("iPad7,6".to_string()),
+            unique_chip_id: Some(7_425_629_299_015_718),
+            protocol_version: 3,
+            peer_uuid: "peer".to_string(),
+            services: vec![RawRsdServiceEntry {
+                name: "com.apple.coredevice.appservice".to_string(),
+                entitlement: None,
+                port: 51001,
+                uses_remote_xpc: true,
+                features: vec![],
+                service_version: None,
+            }],
+        });
+        assert!(!rsd_has_dtservicehub(&without_dvt));
     }
 }
