@@ -10,7 +10,6 @@ description = "Pure-Rust #![forbid(unsafe_code)] iOS automation backend: usbmuxd
 default = []
 idevice-host = [
     "dep:idevice",
-    "dep:futures-util",
     "dep:plist",
     "dep:uuid",
 ]
@@ -18,14 +17,16 @@ idevice-host = [
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
+miniz_oxide = "0.9"
 papz-mobile-core.workspace = true
 roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 
-futures-util = { workspace = true, optional = true }
 plist = { version = "1.8", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 idevice = { version = "=0.1.69", optional = true, default-features = false, features = [

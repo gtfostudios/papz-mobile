@@ -1571,6 +1571,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "idevice",
+ "miniz_oxide 0.9.1",
  "papz-mobile-core",
  "plist",
  "roxmltree",
@@ -1578,6 +1579,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.28",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
 ]
 

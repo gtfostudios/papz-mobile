@@ -10,12 +10,15 @@ use crate::plist::PlistValue;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 #[cfg(unix)]
@@ -556,6 +559,169 @@ pub async fn read_pair_record(udid: &str) -> Result<PlistValue, IosError> {
     UsbmuxClient::from_env().read_pair_record(udid).await
 }
 
+/// Active loopback TCP port forwarder bridging `127.0.0.1:<local_port>` -> iOS USB
+/// `<device_port>` via `usbmuxd` (analogous to `adb forward`).
+///
+/// Ideal for forwarding an iOS Flutter Dart VM Service port, companion runner port, or any other
+/// device-local TCP server over USB. Dropping this handle or calling
+/// [`UsbmuxTcpForwardHandle::shutdown`] stops accepting new connections cleanly.
+#[derive(Debug)]
+pub struct UsbmuxTcpForwardHandle {
+    local_addr: SocketAddr,
+    device_id: u32,
+    device_port: u16,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl UsbmuxTcpForwardHandle {
+    /// Bound loopback socket address (`127.0.0.1:<port>`).
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Bound localhost TCP port.
+    #[must_use]
+    pub const fn local_port(&self) -> u16 {
+        self.local_addr.port()
+    }
+
+    /// Target `usbmuxd` `DeviceID` being forwarded.
+    #[must_use]
+    pub const fn device_id(&self) -> u32 {
+        self.device_id
+    }
+
+    /// Target on-device TCP port being forwarded.
+    #[must_use]
+    pub const fn device_port(&self) -> u16 {
+        self.device_port
+    }
+
+    /// Unwraps the handle into `(local_addr, shutdown_tx, accept_loop_handle)` for callers that
+    /// manage task lifetimes directly.
+    #[must_use]
+    pub fn into_parts(mut self) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+        let local_addr = self.local_addr;
+        let shutdown_tx = self
+            .shutdown_tx
+            .take()
+            .expect("UsbmuxTcpForwardHandle shutdown channel present until consumed");
+        let task = self
+            .task
+            .take()
+            .expect("UsbmuxTcpForwardHandle task present until consumed");
+        (local_addr, shutdown_tx, task)
+    }
+
+    /// Signals the accept loop to stop and waits for it to exit.
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.task.take() {
+            let _ = timeout(Duration::from_secs(2), handle).await;
+        }
+    }
+}
+
+impl Drop for UsbmuxTcpForwardHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Starts a loopback TCP port forwarder (`127.0.0.1:<local_port>` -> `device_id:<device_port>`)
+/// using the default `usbmuxd` endpoint from the environment.
+///
+/// Pass `local_port = 0` to bind an OS-assigned ephemeral free port on `127.0.0.1`.
+///
+/// # Errors
+/// Returns [`IosError::Protocol`] if `device_port == 0`, or [`IosError::Io`] if binding the local
+/// loopback TCP listener fails.
+pub async fn start_tcp_port_forward(
+    device_id: u32,
+    device_port: u16,
+    local_port: u16,
+) -> Result<UsbmuxTcpForwardHandle, IosError> {
+    start_tcp_port_forward_with_client(UsbmuxClient::from_env(), device_id, device_port, local_port)
+        .await
+}
+
+/// Starts a loopback TCP port forwarder using an explicit [`UsbmuxClient`].
+///
+/// # Errors
+/// Returns [`IosError::Protocol`] if `device_port == 0`, or [`IosError::Io`] if binding the local
+/// loopback TCP listener fails.
+pub async fn start_tcp_port_forward_with_client(
+    client: UsbmuxClient,
+    device_id: u32,
+    device_port: u16,
+    local_port: u16,
+) -> Result<UsbmuxTcpForwardHandle, IosError> {
+    if device_port == 0 {
+        return Err(IosError::Protocol(
+            "usbmuxd TCP port forward requires a non-zero device_port".to_string(),
+        ));
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", local_port)).await?;
+    let local_addr = listener.local_addr()?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut local_stream, _peer)) = accepted else {
+                        break;
+                    };
+                    let client_clone = client.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut usb_stream) = client_clone
+                            .connect_device_port(device_id, device_port)
+                            .await
+                        {
+                            let _ = copy_bidirectional(&mut local_stream, &mut usb_stream).await;
+                            let _ = usb_stream.shutdown().await;
+                        }
+                        let _ = local_stream.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(UsbmuxTcpForwardHandle {
+        local_addr,
+        device_id,
+        device_port,
+        shutdown_tx: Some(shutdown_tx),
+        task: Some(task),
+    })
+}
+
+/// Convenience wrapper around [`start_tcp_port_forward`] returning the raw
+/// `(local_addr, shutdown_tx, accept_loop_handle)` tuple.
+///
+/// # Errors
+/// Returns [`IosError::Protocol`] if `device_port == 0`, or [`IosError::Io`] if binding fails.
+pub async fn bind_usbmux_tcp_forward(
+    device_id: u32,
+    device_port: u16,
+    local_port: u16,
+) -> Result<(SocketAddr, oneshot::Sender<()>, JoinHandle<()>), IosError> {
+    let handle = start_tcp_port_forward(device_id, device_port, local_port).await?;
+    Ok(handle.into_parts())
+}
+
 fn base_request_map(message_type: &str) -> BTreeMap<String, PlistValue> {
     let mut map = BTreeMap::new();
     map.insert(
@@ -837,5 +1003,68 @@ mod tests {
             format_usbmuxd_socket_address(&UsbmuxEndpoint::Auto),
             USBMUXD_TCP_ADDR
         );
+    }
+
+    #[tokio::test]
+    async fn tcp_port_forward_bridges_bytes_through_mock_usbmuxd() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+
+        let mock_usbmuxd = tokio::spawn(async move {
+            let (mut stream, _) = mock_listener.accept().await.unwrap();
+            let mut hdr_buf = [0u8; USBMUX_HEADER_LEN];
+            stream.read_exact(&mut hdr_buf).await.unwrap();
+            let hdr = UsbmuxHeader::decode(&hdr_buf);
+            let mut body = vec![0u8; hdr.length as usize - USBMUX_HEADER_LEN];
+            stream.read_exact(&mut body).await.unwrap();
+            let req = PlistValue::from_xml_bytes(&body).unwrap();
+            assert_eq!(req.get_str("MessageType"), Some("Connect"));
+            assert_eq!(req.get_i64("DeviceID"), Some(77));
+            assert_eq!(
+                req.get_i64("PortNumber"),
+                Some(i64::from(encode_usbmux_port(54321)))
+            );
+
+            let mut reply = BTreeMap::new();
+            reply.insert(
+                "MessageType".to_string(),
+                PlistValue::String("Result".to_string()),
+            );
+            reply.insert("Number".to_string(), PlistValue::Integer(0));
+            let pkt = frame_plist_packet(&PlistValue::Dict(reply), hdr.tag).unwrap();
+            stream.write_all(&pkt).await.unwrap();
+            stream.flush().await.unwrap();
+
+            // After Connect succeeds, echo raw forwarded bytes back to the local client.
+            let mut echo_buf = [0u8; 16];
+            let n = stream.read(&mut echo_buf).await.unwrap();
+            stream.write_all(&echo_buf[..n]).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let client = UsbmuxClient::with_endpoint(UsbmuxEndpoint::Tcp(mock_addr.to_string()));
+        let forward = start_tcp_port_forward_with_client(client, 77, 54321, 0)
+            .await
+            .unwrap();
+        assert_eq!(forward.device_id(), 77);
+        assert_eq!(forward.device_port(), 54321);
+        assert_ne!(forward.local_port(), 0);
+
+        let mut local_conn = TcpStream::connect(forward.local_addr()).await.unwrap();
+        local_conn.write_all(b"dart-vm-ping").await.unwrap();
+        local_conn.flush().await.unwrap();
+        let mut echoed = [0u8; 12];
+        local_conn.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"dart-vm-ping");
+
+        drop(local_conn);
+        forward.shutdown().await;
+        mock_usbmuxd.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_port_forward_rejects_zero_device_port() {
+        let err = start_tcp_port_forward(1, 0, 0).await.unwrap_err();
+        assert!(matches!(err, IosError::Protocol(_)));
     }
 }

@@ -16,8 +16,10 @@ pub mod host;
 pub mod lockdown;
 pub mod plist;
 pub mod rsd;
+pub mod signing;
 pub mod simctl;
 pub mod usbmux;
+pub mod webinspector;
 pub mod xctest;
 
 pub use driver::{
@@ -53,6 +55,13 @@ pub use rsd::{
     DDI_TRAIN_IOS17_18_BUILD, DDI_TRAIN_IOS26_PLUS_BUILD, DISPLAYSERVICE_HEVC_TRAILER,
     DVT_DTX_CHANNELS, PAPZ_IOS_DDI_DIR_ENV,
 };
+pub use signing::{
+    build_signing_guidance, detect_signing_tools, detect_signing_tools_in_dirs,
+    detect_signing_tools_with_overrides, extract_mobileprovision_from_ipa_bytes,
+    extract_mobileprovision_from_ipa_bytes_at, extract_mobileprovision_from_ipa_file,
+    extract_mobileprovision_raw_from_ipa_bytes, DetectedSigningTool, IosSigningGuidance,
+    IosSigningToolOverrides, IosSigningToolStatus, ProvisioningHealth, MAX_MOBILEPROVISION_BYTES,
+};
 pub use simctl::{
     add_media, boot, clear_status_bar, install_app, launch_app, list_simulators, open_url,
     parse_simctl_devices_json, pbcopy, pbpaste, screenshot_png, send_push, set_appearance,
@@ -60,10 +69,30 @@ pub use simctl::{
     IosSimulator, PrivacyAction, SimAppearance,
 };
 pub use usbmux::{
-    connect_device_port, decode_usbmux_port, encode_usbmux_port, frame_plist_packet,
-    list_usb_devices, parse_device_list_plist, parse_plist_packet, read_buid, read_pair_record,
-    UsbmuxClient, UsbmuxDevice, UsbmuxEndpoint, UsbmuxHeader, UsbmuxStream, USBMUXD_ADDR_ENV,
-    USBMUXD_TCP_ADDR, USBMUXD_UNIX_SOCKET,
+    bind_usbmux_tcp_forward, connect_device_port, decode_usbmux_port, encode_usbmux_port,
+    frame_plist_packet, list_usb_devices, parse_device_list_plist, parse_plist_packet, read_buid,
+    read_pair_record, start_tcp_port_forward, start_tcp_port_forward_with_client, UsbmuxClient,
+    UsbmuxDevice, UsbmuxEndpoint, UsbmuxHeader, UsbmuxStream, UsbmuxTcpForwardHandle,
+    USBMUXD_ADDR_ENV, USBMUXD_TCP_ADDR, USBMUXD_UNIX_SOCKET,
+};
+pub use webinspector::{
+    build_rpc_forward_get_listing, build_rpc_forward_socket_data, build_rpc_forward_socket_setup,
+    build_rpc_report_identifier, decode_wir_frame_bytes, decode_wir_plist_bytes,
+    encode_wir_chunked_frames, encode_wir_frame_bytes, encode_wir_plist_bytes,
+    extract_webkit_target_created_id, format_cdp_json_list, format_cdp_json_version,
+    list_webinspector_targets_from_stream, list_webinspector_targets_usb, parse_wir_rpc_message,
+    read_wir_raw_frame, read_wir_rpc, split_wir_payload_chunks,
+    start_webinspector_cdp_bridge_usb, start_webinspector_cdp_bridge_with_transport,
+    translate_cdp_to_webkit, translate_webkit_to_cdp, unwrap_webkit_target_message,
+    wrap_webkit_target_message, write_wir_raw_frame, write_wir_rpc, WebInspectorApp,
+    WebInspectorCdpBridge, WebInspectorPage, WebInspectorPageType, WebInspectorTarget,
+    WirChunkReassembler, WirReassembledPayload, WirRpcMessage, MAX_WIR_FRAME_LEN,
+    MAX_WIR_REASSEMBLED_LEN, WEBINSPECTOR_ENABLE_HINT, WEBINSPECTOR_SERVICE_NAME,
+    WIR_DEFAULT_CHUNK_SIZE, WIR_FINAL_MESSAGE_KEY, WIR_PARTIAL_MESSAGE_KEY,
+    WIR_RPC_APPLICATION_CONNECTED, WIR_RPC_APPLICATION_DISCONNECTED,
+    WIR_RPC_APPLICATION_SENT_DATA, WIR_RPC_APPLICATION_SENT_LISTING,
+    WIR_RPC_APPLICATION_UPDATED, WIR_RPC_FORWARD_GET_LISTING, WIR_RPC_FORWARD_SOCKET_DATA,
+    WIR_RPC_FORWARD_SOCKET_SETUP, WIR_RPC_REPORT_CONNECTED_APP_LIST, WIR_RPC_REPORT_IDENTIFIER,
 };
 pub use xctest::{
     parse_ios_ax_tree_json, AlertAction, AlertResponse, IosVoiceSttRequest, IosVoiceSttResponse,
