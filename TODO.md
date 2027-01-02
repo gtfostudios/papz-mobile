@@ -82,6 +82,10 @@
   - *Recommended approach:* Reuse `papz-mobile-adb` and `papz-mobile-ios` directly so Windows, macOS, and Linux users get identical provisioning and drift checks without needing `bash` or external `adb` shell wrappers.
 - [ ] **Cut Next Release (`v0.1.9` or `v0.2.0`):** Rebuild the unsigned `PapzIosRunner` `.ipa` via macOS CI (picking up `/key wake` and `visible_first_ax`), cut the GitHub Release, and publish updated binaries.
   - *Recommended approach:* Cut `v0.1.9` for additive pre-1.0 fixes (auto-reconnect, auto-wake, inventory aliases, `tunnel`, Companion battery/thermal telemetry, `PortraitUpsideDown` + visible-first AX) or promote to `v0.2.0` once iOS 17+ RSD WebKit CDP and modern hardware soak are signed off.
+- [ ] **Multi-Vendor Hardware Compatibility Lab and Open-Source Device Program:** Expand real-device hardware verification across Snapdragon, Exynos, MediaTek, Tensor, and Apple silicon:
+  - Sign up for Samsung Remote Test Lab to test real Snapdragon, Exynos, and MediaTek Galaxy phones, tablets, and foldables over remote ADB for free.
+  - Build a clean opt-in hardware diagnostic command (for example `papz-mobile doctor --hw-report`) and a public `COMPATIBILITY.md` hardware/encoder matrix capturing SoC, Android/iOS version, `MediaCodec` alignment, UHID support, and pass/fail telemetry.
+  - Apply for BrowserStack and LambdaTest Open Source device-cloud sponsorships plus Google Android DevRel hardware seeding once `papz-mobile` builds visible public adoption and GitHub star momentum.
 - [ ] **Google Play Internal Testing Release:** Build and sign the `play` flavor `.aab` (`com.gtfostudios.papzmobile`, zero updater bytecode) with the release upload key and publish to the Google Play Internal Testing track.
 
 ### Suggested Execution Order
