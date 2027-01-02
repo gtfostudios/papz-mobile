@@ -3,6 +3,11 @@
 All notable changes to `papz-mobile` are documented here.
 Versioning follows SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments throughout alpha/beta; `1.0.0` requires explicit graduation).
 
+## [Unreleased]
+
+### Added
+- **Shared Hardware Session Lease v2 (`dinkydesk-lease-v2`):** Added `ApproverCrypto.canonicalLeaseV2String(...)` synced with central `gtfo-android-core::GtfoLeaseSigner`, enabling Android StrongBox/TEE `BiometricPrompt.CryptoObject` approval of `mobile`, `desktop` (`papz-desktop`), and `remote` (`dinkydesk`) leases alongside backwards-compatible `papz-lease-v1`.
+
 ## [0.1.9] - 2027-01-01 (Alpha)
 
 ### Added

@@ -262,6 +262,46 @@ object ApproverCrypto {
     }
 
     /**
+     * Deterministic `dinkydesk-lease-v2` canonical signing string (matches Rust
+     * `dinkydesk_trust::LeaseClaimsV2::canonical_signing_string()` and central `GtfoLeaseSigner`).
+     * Supports `mobile`, `desktop`, and `remote` target kinds plus optional `window_filter`.
+     */
+    fun canonicalLeaseV2String(
+        leaseId: String,
+        approverId: String,
+        targetKind: String,
+        targetId: String,
+        hostId: String,
+        scope: String,
+        windowFilterWire: String = "*",
+        allowedPackages: List<String> = emptyList(),
+        authLevel: String,
+        issuedAt: Long,
+        expiresAt: Long,
+        nonce: String,
+    ): String {
+        val sortedPkgs = allowedPackages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+        val pkgStr = if (sortedPkgs.isEmpty()) "*" else sortedPkgs.joinToString(",")
+        val host = hostId.trim().ifEmpty { "*" }
+        val wf = windowFilterWire.trim().ifEmpty { "*" }
+        return listOf(
+            "dinkydesk-lease-v2",
+            "lease_id=${leaseId.trim()}",
+            "approver_id=${approverId.trim()}",
+            "target_kind=${targetKind.trim()}",
+            "target_id=${targetId.trim()}",
+            "host_id=$host",
+            "scope=${scope.trim()}",
+            "window_filter=$wf",
+            "packages=$pkgStr",
+            "auth_level=${authLevel.trim()}",
+            "issued_at=$issuedAt",
+            "expires_at=$expiresAt",
+            "nonce=${nonce.trim()}",
+        ).joinToString("\n")
+    }
+
+    /**
      * Deterministic `papz-lease-v1` canonical signing string (matches Rust `SessionLeaseClaims::canonical_signing_string`).
      */
     fun canonicalLeaseString(
