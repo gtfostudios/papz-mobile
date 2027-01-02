@@ -2522,6 +2522,64 @@ let decoder = null;
 let decoderCodec = null;
 let latestCodecConfig = null;
 let awaitingKeyframe = true;
+let pendingVideoFrame = null;
+let videoRenderRaf = false;
+let decodeMs = null;
+let droppedFrames = 0;
+let consecDrops = 0;
+let decodeErrors = 0;
+let decodeTimes = new Map();
+let fpsWinStart = performance.now();
+let fpsFrames = 0;
+let liveFps = 0;
+let activeCodecLabel = 'H.264';
+let tabHiddenPaused = false;
+
+function closePendingVideoFrame() {
+  if (pendingVideoFrame) {
+    try { pendingVideoFrame.close(); } catch (_) {}
+    pendingVideoFrame = null;
+  }
+}
+
+function scheduleLatestVideoRender() {
+  if (videoRenderRaf) return;
+  videoRenderRaf = true;
+  requestAnimationFrame(() => {
+    videoRenderRaf = false;
+    const frame = pendingVideoFrame;
+    pendingVideoFrame = null;
+    if (!frame) return;
+    try {
+      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+        canvas.width = frame.displayWidth;
+        canvas.height = frame.displayHeight;
+      }
+      ctx.drawImage(frame, 0, 0);
+      if (!usingH264) {
+        usingH264 = true;
+        img.style.display = 'none';
+        canvas.style.display = 'block';
+      }
+      frames++;
+      fpsFrames++;
+      const now = performance.now();
+      if (now - fpsWinStart >= 1000) {
+        liveFps = Math.round((fpsFrames * 1000) / (now - fpsWinStart));
+        fpsFrames = 0;
+        fpsWinStart = now;
+      }
+      const dispPrefix = activeDisplayId === null ? '' : `vd:${activeDisplayId} · `;
+      const fpsStr = liveFps ? `${liveFps} FPS` : `#${frames}`;
+      const dStr = decodeMs !== null ? ` · D:${decodeMs.toFixed(1)}ms` : '';
+      const nStr = droppedFrames > 0 ? ` · drop:${droppedFrames}` : '';
+      statusEl.textContent = `live (${activeCodecLabel} · ${dispPrefix}${fpsStr}${dStr}${nStr})`;
+      statusEl.style.color = ((decodeMs !== null && decodeMs > 25) || droppedFrames > 0) ? '#f59e0b' : '';
+    } finally {
+      frame.close();
+    }
+  });
+}
 
 function hex2(b) { return b.toString(16).padStart(2, '0'); }
 
@@ -2553,6 +2611,7 @@ function extractSpsFromAnnexB(buf) {
 function fallbackToWebp() {
   webcodecsFailed = true;
   usingH264 = false;
+  closePendingVideoFrame();
   if (decoder) {
     try { decoder.close(); } catch (_) {}
     decoder = null;
@@ -2573,33 +2632,37 @@ function codecLabel(codecId) {
 function configureDecoder(codecStr, codecId) {
   if (decoder && decoder.state === 'configured' && decoderCodec === codecStr) return true;
   try {
+    closePendingVideoFrame();
     if (decoder) {
       try { decoder.close(); } catch (_) {}
     }
-    const label = codecLabel(codecId);
+    activeCodecLabel = codecLabel(codecId);
     decoder = new VideoDecoder({
       output: (frame) => {
-        try {
-          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-            canvas.width = frame.displayWidth;
-            canvas.height = frame.displayHeight;
-          }
-          ctx.drawImage(frame, 0, 0);
-          if (!usingH264) {
-            usingH264 = true;
-            img.style.display = 'none';
-            canvas.style.display = 'block';
-          }
-          frames++;
-          const dispPrefix = activeDisplayId === null ? '' : `vd:${activeDisplayId} · `;
-          statusEl.textContent = `live (${label} · ${dispPrefix}#${frames})`;
-        } finally {
-          frame.close();
+        const t0 = decodeTimes.get(frame.timestamp);
+        if (t0 !== undefined) {
+          decodeTimes.delete(frame.timestamp);
+          const sample = performance.now() - t0;
+          decodeMs = decodeMs === null ? sample : (decodeMs * 0.8 + sample * 0.2);
         }
+        closePendingVideoFrame();
+        pendingVideoFrame = frame;
+        scheduleLatestVideoRender();
       },
-      error: () => { fallbackToWebp(); }
+      error: () => {
+        closePendingVideoFrame();
+        try { decoder?.close(); } catch (_) {}
+        decoder = null;
+        decoderCodec = null;
+        awaitingKeyframe = true;
+        decodeErrors++;
+        droppedFrames++;
+        if (decodeErrors >= 3) {
+          fallbackToWebp();
+        }
+      }
     });
-    decoder.configure({ codec: codecStr, optimizeForLatency: true });
+    decoder.configure({ codec: codecStr, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true });
     decoderCodec = codecStr;
     awaitingKeyframe = true;
     return true;
@@ -2634,7 +2697,7 @@ function handlePmv1Packet(arrayBuf) {
     return;
   }
 
-  if (webcodecsFailed || paused) return;
+  if (webcodecsFailed || paused || tabHiddenPaused) return;
   if (codec !== 1 && codec !== 2 && codec !== 3) { fallbackToWebp(); return; }
 
   if ((flags & 0x01) !== 0) {
@@ -2663,6 +2726,21 @@ function handlePmv1Packet(arrayBuf) {
   }
   if (awaitingKeyframe && !isKey) return;
 
+  // Moonlight-style queue cap: shed stale delta frames when WebCodecs lags behind live.
+  if (decoder && decoder.decodeQueueSize > 2) {
+    if (!isKey) {
+      droppedFrames++;
+      consecDrops++;
+      return;
+    }
+    try { decoder.close(); } catch (_) {}
+    decoder = null;
+    decoderCodec = null;
+    awaitingKeyframe = true;
+    return handlePmv1Packet(arrayBuf);
+  }
+  consecDrops = 0;
+
   let chunkBytes = payload;
   if (isKey && latestCodecConfig && (codec === 1 ? !extractSpsFromAnnexB(payload) : codec === 2)) {
     const merged = new Uint8Array(latestCodecConfig.length + payload.length);
@@ -2670,15 +2748,26 @@ function handlePmv1Packet(arrayBuf) {
     merged.set(payload, latestCodecConfig.length);
     chunkBytes = merged;
   }
+  if (decodeTimes.size > 32) decodeTimes.clear();
+  decodeTimes.set(ptsUs, performance.now());
   try {
     decoder.decode(new EncodedVideoChunk({
       type: isKey ? 'key' : 'delta',
       timestamp: ptsUs,
       data: chunkBytes,
     }));
-    if (isKey) awaitingKeyframe = false;
+    if (isKey) {
+      awaitingKeyframe = false;
+      decodeErrors = 0;
+    }
   } catch (_) {
-    fallbackToWebp();
+    closePendingVideoFrame();
+    try { decoder?.close(); } catch (_2) {}
+    decoder = null;
+    decoderCodec = null;
+    awaitingKeyframe = true;
+    decodeErrors++;
+    if (decodeErrors >= 3) fallbackToWebp();
   }
 }
 
@@ -3056,7 +3145,20 @@ chToggle.onclick = () => {
 };
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) pollClearingHouse();
+  if (document.hidden) {
+    tabHiddenPaused = true;
+    closePendingVideoFrame();
+    if (decoder) {
+      try { decoder.close(); } catch (_) {}
+      decoder = null;
+      decoderCodec = null;
+      awaitingKeyframe = true;
+    }
+  } else {
+    tabHiddenPaused = false;
+    awaitingKeyframe = true;
+    pollClearingHouse();
+  }
 });
 
 renderDisplayTabs();
