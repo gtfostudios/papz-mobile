@@ -3,6 +3,7 @@
 //! Reference: Android `platform/packages/modules/adb/OVERVIEW.TXT` & `SERVICES.TXT`.
 //! Framing: 4-hex-digit ASCII length prefix + command bytes -> `OKAY` or `FAIL<4-hex-len><msg>`.
 
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -16,6 +17,35 @@ pub const MAX_BINARY_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TEXT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// ADB `sync:SEND` chunk limit (64 KiB per protocol spec).
 const SYNC_CHUNK_MAX: usize = 64 * 1024;
+
+/// Metadata returned by native binary ADB `sync:STAT` (zero shell fork).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStat {
+    pub mode: u32,
+    pub size: u32,
+    pub mtime: u32,
+}
+
+impl SyncStat {
+    #[must_use]
+    pub const fn is_dir(&self) -> bool {
+        (self.mode & 0o170000) == 0o040000
+    }
+
+    #[must_use]
+    pub const fn is_file(&self) -> bool {
+        (self.mode & 0o170000) == 0o100000
+    }
+}
+
+/// Directory entry returned by native binary ADB `sync:LIST` (zero shell fork).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDirEntry {
+    pub name: String,
+    pub mode: u32,
+    pub size: u32,
+    pub mtime: u32,
+}
 
 #[derive(Debug, Error)]
 pub enum AdbError {
@@ -561,6 +591,202 @@ impl AdbWire {
             let _ = tokio::fs::remove_file(&tmp_path).await;
         }
         stream_res
+    }
+
+    /// Opens a persistent stream to `localabstract:<socket_name>` on `serial` (for keep-alive pooling).
+    pub async fn device_abstract_connect(
+        &self,
+        serial: &str,
+        socket_name: &str,
+    ) -> Result<TcpStream, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, &format!("localabstract:{socket_name}")).await?;
+            read_status(&mut stream).await?;
+            Ok::<(), AdbError>(())
+        })
+        .await?;
+        Ok(stream)
+    }
+
+    /// Queries remote path metadata via native binary ADB `sync:STAT` (zero shell fork).
+    /// Returns `Ok(None)` when the path does not exist (`mode == 0 && size == 0 && mtime == 0`).
+    pub async fn sync_stat(
+        &self,
+        serial: &str,
+        remote_path: &str,
+    ) -> Result<Option<SyncStat>, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, "sync:").await?;
+            read_status(&mut stream).await?;
+
+            let pbytes = remote_path.as_bytes();
+            let mut req = Vec::with_capacity(8 + pbytes.len());
+            req.extend_from_slice(b"STAT");
+            req.extend_from_slice(&(pbytes.len() as u32).to_le_bytes());
+            req.extend_from_slice(pbytes);
+            stream.write_all(&req).await?;
+            stream.flush().await?;
+
+            let mut resp = [0u8; 16];
+            stream.read_exact(&mut resp).await?;
+            if &resp[0..4] != b"STAT" {
+                return Err(AdbError::MalformedResponse(format!(
+                    "expected sync STAT reply, got {:?}",
+                    String::from_utf8_lossy(&resp[0..4])
+                )));
+            }
+            let mode = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]);
+            let size = u32::from_le_bytes([resp[8], resp[9], resp[10], resp[11]]);
+            let mtime = u32::from_le_bytes([resp[12], resp[13], resp[14], resp[15]]);
+            if mode == 0 && size == 0 && mtime == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(SyncStat { mode, size, mtime }))
+            }
+        })
+        .await
+    }
+
+    /// Lists a remote Android directory via native binary ADB `sync:LIST` (zero shell fork).
+    pub async fn sync_list(
+        &self,
+        serial: &str,
+        remote_dir: &str,
+    ) -> Result<Vec<SyncDirEntry>, AdbError> {
+        let mut stream = self.connect_stream().await?;
+        self.with_timeout(async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, "sync:").await?;
+            read_status(&mut stream).await?;
+
+            let pbytes = remote_dir.as_bytes();
+            let mut req = Vec::with_capacity(8 + pbytes.len());
+            req.extend_from_slice(b"LIST");
+            req.extend_from_slice(&(pbytes.len() as u32).to_le_bytes());
+            req.extend_from_slice(pbytes);
+            stream.write_all(&req).await?;
+            stream.flush().await?;
+
+            let mut entries = Vec::new();
+            loop {
+                let mut hdr = [0u8; 20];
+                stream.read_exact(&mut hdr).await?;
+                match &hdr[0..4] {
+                    b"DENT" => {
+                        let mode = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                        let size = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                        let mtime = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+                        let name_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+                        if name_len > 4096 {
+                            return Err(AdbError::PayloadTooLarge { limit: 4096 });
+                        }
+                        let mut name_buf = vec![0u8; name_len];
+                        if name_len > 0 {
+                            stream.read_exact(&mut name_buf).await?;
+                        }
+                        let name = String::from_utf8_lossy(&name_buf).into_owned();
+                        if name != "." && name != ".." {
+                            entries.push(SyncDirEntry {
+                                name,
+                                mode,
+                                size,
+                                mtime,
+                            });
+                        }
+                    }
+                    b"DONE" => break,
+                    b"FAIL" => {
+                        let msg_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                        let mut extra = vec![0u8; msg_len.min(4096)];
+                        let already = 12usize.min(extra.len());
+                        extra[..already].copy_from_slice(&hdr[8..8 + already]);
+                        if extra.len() > already {
+                            stream.read_exact(&mut extra[already..]).await?;
+                        }
+                        return Err(AdbError::ProtocolFail(
+                            String::from_utf8_lossy(&extra).into_owned(),
+                        ));
+                    }
+                    other => {
+                        return Err(AdbError::MalformedResponse(format!(
+                            "unexpected sync LIST tag: {:?}",
+                            String::from_utf8_lossy(other)
+                        )));
+                    }
+                }
+            }
+            Ok(entries)
+        })
+        .await
+    }
+
+    /// Streams an APK directly from host disk into Android's `PackageInstaller` via native ADB
+    /// `exec:cmd package install -r -t [-g] -S <size>` (zero `/data/local/tmp` flash copy!).
+    pub async fn exec_stream_install_apk(
+        &self,
+        serial: &str,
+        local_apk: &Path,
+        grant_permissions: bool,
+    ) -> Result<String, AdbError> {
+        let meta = tokio::fs::metadata(local_apk)
+            .await
+            .map_err(|e| AdbError::LocalFile(format!("{}: {e}", local_apk.display())))?;
+        let apk_size = meta.len();
+        if apk_size == 0 {
+            return Err(AdbError::LocalFile("APK file is empty".to_string()));
+        }
+        let mut file = tokio::fs::File::open(local_apk)
+            .await
+            .map_err(|e| AdbError::LocalFile(format!("{}: {e}", local_apk.display())))?;
+
+        let flags = if grant_permissions { "-r -t -g" } else { "-r -t" };
+        let service = format!("exec:cmd package install {flags} -S {apk_size}");
+        let mut stream = self.connect_stream().await?;
+        let install_timeout = self
+            .command_timeout
+            .saturating_mul(6)
+            .max(Duration::from_secs(90));
+
+        timeout(install_timeout, async {
+            select_transport(&mut stream, serial).await?;
+            send_command(&mut stream, &service).await?;
+            read_status(&mut stream).await?;
+
+            // Stream APK in 64 KiB chunks directly into PackageInstaller stdin.
+            let mut buf = vec![0u8; SYNC_CHUNK_MAX];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| AdbError::LocalFile(format!("{}: {e}", local_apk.display())))?;
+                if n == 0 {
+                    break;
+                }
+                stream.write_all(&buf[..n]).await?;
+            }
+            stream.flush().await?;
+            let _ = stream.shutdown().await;
+
+            let out = read_to_end_capped(&mut stream, 64 * 1024).await?;
+            let text = String::from_utf8_lossy(&out).trim().to_string();
+            if text.contains("Success") {
+                Ok(text)
+            } else {
+                Err(AdbError::ProtocolFail(if text.is_empty() {
+                    "streaming package install returned empty output".to_string()
+                } else {
+                    text
+                }))
+            }
+        })
+        .await
+        .map_err(|_| AdbError::Timeout {
+            timeout_ms: install_timeout.as_millis() as u64,
+        })?
     }
 
     async fn with_timeout<F, T>(&self, fut: F) -> Result<T, AdbError>

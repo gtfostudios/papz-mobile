@@ -39,4 +39,6 @@ pub use telemetry::{
     parse_startup_metrics, parse_thermal_status, DetailedCrashEntry, DEFAULT_CRASH_LIMIT,
     MAX_CRASH_FRAMES,
 };
-pub use wire::{AdbError, AdbWire, MAX_BINARY_PAYLOAD_BYTES, MAX_TEXT_PAYLOAD_BYTES};
+pub use wire::{
+    AdbError, AdbWire, SyncDirEntry, SyncStat, MAX_BINARY_PAYLOAD_BYTES, MAX_TEXT_PAYLOAD_BYTES,
+};

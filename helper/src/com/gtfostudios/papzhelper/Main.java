@@ -75,16 +75,17 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class Main {
     private static final String SOCKET_NAME = "papz_mobile_helper";
     private static final String DEX_PATH = "/data/local/tmp/papz-helper.dex";
-    private static final String VERSION = "0.7.0";
+    private static final String VERSION = "0.8.0";
     private static final String PROTOCOL_BANNER = "PONG papz-helper v" + VERSION;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
-    private static final int WORKER_THREADS = 8;
+    private static final int WORKER_THREADS = 16;
     private static final int EVENT_RING_CAPACITY = 64;
     private static final int MAX_XML_DEPTH = 64;
 
     // Lock order: inputLockFor(displayId) -> CLIPBOARD_LOCK.
     // Never acquire a display input lock while holding CLIPBOARD_LOCK.
     private static final ConcurrentHashMap<Integer, Object> DISPLAY_INPUT_LOCKS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Long> LIVE_TOUCH_DOWN_MS = new ConcurrentHashMap<>();
     private static final Object CLIPBOARD_LOCK = new Object();
     private static final Object EVENT_RING_LOCK = new Object();
 
@@ -524,12 +525,33 @@ public final class Main {
     }
 
     private static void handleClient(LocalSocket client) throws Exception {
-        client.setSoTimeout(15_000);
+        // Keep-alive loop: allows persistent Rust clients to pipeline/reuse one ADB localabstract
+        // stream at 1 RTT per command while remaining 100% compatible with single-shot clients.
+        client.setSoTimeout(30_000);
         InputStream rawIn = new BufferedInputStream(client.getInputStream());
         DataOutputStream out = new DataOutputStream(client.getOutputStream());
 
-        String line = readLine(rawIn);
-        if (line == null || line.trim().isEmpty()) return;
+        while (running) {
+            String line;
+            try {
+                line = readLine(rawIn);
+            } catch (java.net.SocketTimeoutException idle) {
+                break;
+            }
+            if (line == null) break;
+            if (line.trim().isEmpty()) continue;
+            if (!dispatchCommand(client, rawIn, out, line)) {
+                break;
+            }
+        }
+    }
+
+    private static boolean dispatchCommand(
+        LocalSocket client,
+        InputStream rawIn,
+        DataOutputStream out,
+        String line
+    ) throws Exception {
         // Preserve empty middle tokens (e.g. "TYPE  1" for clear-only) while trimming outer whitespace.
         String[] parts = line.trim().split(" ", 16);
         String cmd = parts[0].toUpperCase();
@@ -672,6 +694,39 @@ public final class Main {
                     int dispId = parts.length >= 4 ? Integer.parseInt(parts[3]) : -1;
                     int rc = startAppInProcess(pkg, act, dispId);
                     writeResponse(out, true, ("OK rc=" + rc).getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "IS_SCREEN_ON": {
+                    int dispId = parts.length >= 2 ? Integer.parseInt(parts[1]) : 0;
+                    boolean on = DisplayPower.isScreenOn(dispId);
+                    writeResponse(out, true, ("OK " + (on ? 1 : 0)).getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "DISPLAY_INFO": {
+                    int dispId = parts.length >= 2 ? Integer.parseInt(parts[1]) : 0;
+                    String info = queryDisplayInfoLine(dispId);
+                    writeResponse(out, true, info.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "FORCE_STOP": {
+                    String pkg = parts[1];
+                    forceStopInProcess(pkg);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "PKG_UID": {
+                    String pkg = parts[1];
+                    int uid = resolvePackageUidInProcess(pkg);
+                    writeResponse(out, true, ("OK " + uid).getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "TOUCH_EVENT": {
+                    String action = parts[1].toLowerCase();
+                    float x = Float.parseFloat(parts[2]);
+                    float y = Float.parseFloat(parts[3]);
+                    int dispId = parts.length >= 5 ? Integer.parseInt(parts[4]) : -1;
+                    injectLiveTouchEvent(action, x, y, dispId);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "SCAN_FILE": {
@@ -1007,7 +1062,7 @@ public final class Main {
                         shutdownResources();
                         System.exit(0);
                     }, "papz-shutdown").start();
-                    break;
+                    return false;
                 }
                 default:
                     writeResponse(out, false, ("unknown cmd: " + cmd).getBytes(StandardCharsets.UTF_8));
@@ -1016,9 +1071,20 @@ public final class Main {
             String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() == null ? "" : t.getMessage());
             writeResponse(out, false, msg.getBytes(StandardCharsets.UTF_8));
         }
+        return true;
     }
 
+    private static final int INJECT_ASYNC = 0;
+
     private static void injectEvent(InputEvent ev, int displayId) throws Exception {
+        injectEventMode(ev, displayId, INJECT_WAIT_FOR_FINISH);
+    }
+
+    private static void injectEventAsync(InputEvent ev, int displayId) throws Exception {
+        injectEventMode(ev, displayId, INJECT_ASYNC);
+    }
+
+    private static void injectEventMode(InputEvent ev, int displayId, int mode) throws Exception {
         if (injectInputEventMethod == null) {
             throw new IllegalStateException("InputManager unavailable");
         }
@@ -1028,7 +1094,7 @@ public final class Main {
             } catch (Throwable ignored) {}
         }
         try {
-            injectInputEventMethod.invoke(inputManagerObj, ev, INJECT_WAIT_FOR_FINISH);
+            injectInputEventMethod.invoke(inputManagerObj, ev, mode);
         } catch (InvocationTargetException ite) {
             Throwable cause = ite.getCause();
             if (cause instanceof SecurityException) {
@@ -1095,6 +1161,111 @@ public final class Main {
                 0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
             injectEvent(up, displayId);
             up.recycle();
+        }
+    }
+
+    /**
+     * Queries {@code width height dpi rotation} directly from {@code DisplayManager} in &lt;1 ms.
+     */
+    @SuppressWarnings("deprecation")
+    private static String queryDisplayInfoLine(int displayId) {
+        if (displayId > 0) {
+            VirtualDisplayManager.ManagedDisplay managed = VirtualDisplayManager.get(displayId);
+            if (managed != null) {
+                int rot = VirtualDisplayManager.queryRotation(shellContext, displayId);
+                return "OK " + managed.width + " " + managed.height + " " + managed.dpi + " " + rot;
+            }
+        }
+        int w = 1080;
+        int h = 1920;
+        int dpi = 420;
+        int rot = 0;
+        if (shellContext != null) {
+            try {
+                DisplayManager dm = VirtualDisplayManager.getDisplayManager(shellContext);
+                Display d = dm.getDisplay(displayId >= 0 ? displayId : Display.DEFAULT_DISPLAY);
+                if (d != null) {
+                    Point p = new Point();
+                    d.getRealSize(p);
+                    if (p.x > 0 && p.y > 0) {
+                        w = p.x;
+                        h = p.y;
+                    }
+                    android.util.DisplayMetrics dmMetrics = new android.util.DisplayMetrics();
+                    d.getRealMetrics(dmMetrics);
+                    if (dmMetrics.densityDpi > 0) {
+                        dpi = dmMetrics.densityDpi;
+                    }
+                    rot = d.getRotation();
+                }
+            } catch (Throwable ignored) {}
+        }
+        return "OK " + w + " " + h + " " + dpi + " " + rot;
+    }
+
+    /**
+     * Force-stops a package directly in-process via {@code IActivityManager.forceStopPackage}.
+     */
+    private static void forceStopInProcess(String pkg) throws Exception {
+        Class<?> amnCls = Class.forName("android.app.ActivityManagerNative");
+        Object am = amnCls.getDeclaredMethod("getDefault").invoke(null);
+        Method stop = am.getClass().getMethod("forceStopPackage", String.class, int.class);
+        stop.invoke(am, pkg, -2); // UserHandle.USER_CURRENT
+    }
+
+    /**
+     * Resolves a package's numeric UID directly via {@code PackageManager.getPackageUid} in &lt;1 ms.
+     */
+    @SuppressWarnings("deprecation")
+    private static int resolvePackageUidInProcess(String pkg) throws Exception {
+        if (shellContext == null) {
+            throw new IllegalStateException("ShellContext unavailable");
+        }
+        return shellContext.getPackageManager().getPackageUid(pkg, 0);
+    }
+
+    /**
+     * Real-time single-frame touch injection ({@code down}/{@code move}/{@code up}) for 60-120 Hz
+     * live pointer tracking over a persistent keep-alive helper socket.
+     */
+    private static void injectLiveTouchEvent(String action, float x, float y, int displayId) throws Exception {
+        int normDisp = displayId < 0 ? Display.DEFAULT_DISPLAY : displayId;
+        synchronized (inputLockFor(normDisp)) {
+            if (injectEventsDenied && uhidAvailable) {
+                UhidManager.ensureAutoTouchOpen(shellContext, displayId);
+                int[] dims = queryDisplayDimensions(displayId);
+                int nx = Math.round((x / Math.max(1f, dims[0])) * 32767f);
+                int ny = Math.round((y / Math.max(1f, dims[1])) * 32767f);
+                boolean isDown = "down".equals(action) || "move".equals(action);
+                UhidManager.sendTouchFrame(UhidManager.AUTO_TOUCH_ID, isDown, nx, ny);
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            int motionAction;
+            long downTime;
+            if ("down".equals(action)) {
+                motionAction = MotionEvent.ACTION_DOWN;
+                downTime = now;
+                LIVE_TOUCH_DOWN_MS.put(normDisp, downTime);
+            } else if ("move".equals(action)) {
+                motionAction = MotionEvent.ACTION_MOVE;
+                Long prev = LIVE_TOUCH_DOWN_MS.get(normDisp);
+                downTime = prev != null ? prev : now;
+            } else if ("up".equals(action) || "cancel".equals(action)) {
+                motionAction = "cancel".equals(action) ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP;
+                Long prev = LIVE_TOUCH_DOWN_MS.remove(normDisp);
+                downTime = prev != null ? prev : now;
+            } else {
+                throw new IllegalArgumentException("unknown TOUCH_EVENT action: " + action);
+            }
+            MotionEvent ev = MotionEvent.obtain(downTime, now, motionAction, x, y, 0);
+            ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try {
+                // Async injection matches scrcpy and avoids InputDispatcher stalls at 60-120 Hz.
+                injectEventAsync(ev, displayId);
+            } finally {
+                ev.recycle();
+            }
         }
     }
 
@@ -1237,8 +1408,9 @@ public final class Main {
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         KeyEvent up = new KeyEvent(now, now + 10L, KeyEvent.ACTION_UP, keyCode, 0, metaState,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        injectEvent(down, displayId);
-        injectEvent(up, displayId);
+        // Async FIFO injection avoids blocking on SystemUI animations (e.g. volume HUD).
+        injectEventAsync(down, displayId);
+        injectEventAsync(up, displayId);
     }
 
     private static void injectTap(float x, float y, long durationMs, int displayId) throws Exception {
@@ -1295,7 +1467,7 @@ public final class Main {
         long down = SystemClock.uptimeMillis();
         MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
         evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        injectEvent(evDown, displayId);
+        injectEventAsync(evDown, displayId);
         evDown.recycle();
 
         if (durationMs > 25L) {

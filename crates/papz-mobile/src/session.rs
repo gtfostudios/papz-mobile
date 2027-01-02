@@ -1968,7 +1968,12 @@ impl MobileSession {
         }
 
         if let Some(s) = serial_override {
-            Box::pin(self.select_device(Some(s))).await?;
+            if !self.device_resolved
+                || self.active_serial.as_deref() != Some(s)
+                || (!self.broker_managed && self.active_lease.is_none())
+            {
+                Box::pin(self.select_device(Some(s))).await?;
+            }
         } else if self.active_serial.is_none()
             || !self.device_resolved
             || (!self.broker_managed && self.active_lease.is_none())

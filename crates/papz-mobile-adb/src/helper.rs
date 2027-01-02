@@ -15,9 +15,11 @@ use crate::wire::{AdbError, MAX_BINARY_PAYLOAD_BYTES, MAX_TEXT_PAYLOAD_BYTES};
 use base64::Engine;
 use papz_mobile_core::{MobileKey, VideoCodec, VideoStreamConfig, VirtualDisplaySpec};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -25,12 +27,63 @@ pub const HELPER_SOCKET_NAME: &str = "papz_mobile_helper";
 pub const VIDEO_SOCKET_NAME: &str = "papz_mobile_video";
 pub const AUDIO_SOCKET_NAME: &str = "papz_mobile_audio";
 pub const HELPER_REMOTE_PATH: &str = "/data/local/tmp/papz-helper.dex";
-pub const HELPER_EXPECTED_VERSION: &str = "0.7.0";
+pub const HELPER_EXPECTED_VERSION: &str = "0.8.0";
 pub const HELPER_VERSION: &str = HELPER_EXPECTED_VERSION;
-pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.7.0";
+pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.8.0";
 
 const MAX_NATIVE_TTS_TEXT_CHARS: usize = 4_000;
 const MAX_NATIVE_STT_PCM_BYTES: usize = 8 * 1024 * 1024;
+/// TTL for skipping redundant `PING` checks in `ensure_helper()` on warm devices.
+const HELPER_VERIFY_TTL: Duration = Duration::from_secs(15);
+/// Idle TTL for pooled keep-alive sockets (kept strictly below the 30s Java `SO_TIMEOUT`).
+const HELPER_POOL_IDLE_TTL: Duration = Duration::from_secs(22);
+const HELPER_POOL_MAX_PER_DEVICE: usize = 4;
+
+type HelperPoolKey = (String, u16, String);
+
+fn helper_conn_pool() -> &'static Mutex<HashMap<HelperPoolKey, Vec<(TcpStream, Instant)>>> {
+    static POOL: OnceLock<Mutex<HashMap<HelperPoolKey, Vec<(TcpStream, Instant)>>>> =
+        OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn helper_verified_cache() -> &'static Mutex<HashMap<HelperPoolKey, (HelperStatus, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<HelperPoolKey, (HelperStatus, Instant)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pool_pop_stream(key: &HelperPoolKey) -> Option<TcpStream> {
+    let mut map = helper_conn_pool().lock().ok()?;
+    let list = map.get_mut(key)?;
+    let now = Instant::now();
+    while let Some((stream, last_used)) = list.pop() {
+        if now.duration_since(last_used) < HELPER_POOL_IDLE_TTL {
+            return Some(stream);
+        }
+    }
+    None
+}
+
+fn pool_push_stream(key: HelperPoolKey, stream: TcpStream) {
+    if let Ok(mut map) = helper_conn_pool().lock() {
+        let list = map.entry(key).or_default();
+        let now = Instant::now();
+        list.retain(|(_, ts)| now.duration_since(*ts) < HELPER_POOL_IDLE_TTL);
+        if list.len() < HELPER_POOL_MAX_PER_DEVICE {
+            list.push((stream, now));
+        }
+    }
+}
+
+fn invalidate_helper_caches(key: &HelperPoolKey) {
+    if let Ok(mut map) = helper_conn_pool().lock() {
+        map.remove(key);
+    }
+    if let Ok(mut cache) = helper_verified_cache().lock() {
+        cache.remove(key);
+    }
+}
 
 const HELPER_DEX_BYTES: &[u8] = include_bytes!("../assets/papz-helper.dex");
 
@@ -1357,16 +1410,90 @@ impl AndroidDevice {
         HelperClient::new(self.clone())
     }
 
+    fn helper_pool_key(&self) -> HelperPoolKey {
+        (
+            self.wire().host.clone(),
+            self.wire().port,
+            self.serial().to_string(),
+        )
+    }
+
+    /// Exchanges one request/reply over a pooled keep-alive `localabstract:papz_mobile_helper`
+    /// stream (eliminating TCP + `host:transport` + `localabstract:` setup per call).
+    /// Transparently reconnects once if a pooled socket went stale or hit EOF.
+    async fn helper_exchange_pooled(
+        &self,
+        request: &[u8],
+        max_bytes: usize,
+    ) -> Result<(bool, Vec<u8>), AdbError> {
+        let key = self.helper_pool_key();
+        let timeout_dur = self.wire().command_timeout;
+
+        for attempt in 0..2 {
+            let (mut stream, reused) = if attempt == 0 {
+                if let Some(s) = pool_pop_stream(&key) {
+                    (s, true)
+                } else {
+                    (
+                        self.wire()
+                            .device_abstract_connect(self.serial(), HELPER_SOCKET_NAME)
+                            .await?,
+                        false,
+                    )
+                }
+            } else {
+                (
+                    self.wire()
+                        .device_abstract_connect(self.serial(), HELPER_SOCKET_NAME)
+                        .await?,
+                    false,
+                )
+            };
+
+            let res: Result<(bool, Vec<u8>), AdbError> = tokio::time::timeout(timeout_dur, async {
+                stream.write_all(request).await?;
+                stream.flush().await?;
+
+                let mut hdr = [0u8; 5];
+                stream.read_exact(&mut hdr).await?;
+                let ok = hdr[0] == 0;
+                let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                if len > max_bytes {
+                    return Err(AdbError::PayloadTooLarge { limit: max_bytes });
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    stream.read_exact(&mut body).await?;
+                }
+                Ok((ok, body))
+            })
+            .await
+            .map_err(|_| AdbError::Timeout {
+                timeout_ms: timeout_dur.as_millis() as u64,
+            })?;
+
+            match res {
+                Ok(pair) => {
+                    pool_push_stream(key, stream);
+                    return Ok(pair);
+                }
+                Err(_) if reused && attempt == 0 => {
+                    // Pooled socket went stale (idle timeout or helper restart); retry fresh once.
+                    continue;
+                }
+                Err(e) => {
+                    invalidate_helper_caches(&key);
+                    return Err(e);
+                }
+            }
+        }
+        unreachable!("pooled helper loop returns within 2 attempts")
+    }
+
     /// Pings a running `papz_mobile_helper` daemon on `localabstract:papz_mobile_helper`.
     pub async fn helper_ping(&self) -> Result<HelperStatus, AdbError> {
         let (ok, body) = self
-            .wire()
-            .device_abstract_exchange(
-                self.serial(),
-                HELPER_SOCKET_NAME,
-                b"PING\n",
-                MAX_TEXT_PAYLOAD_BYTES,
-            )
+            .helper_exchange_pooled(b"PING\n", MAX_TEXT_PAYLOAD_BYTES)
             .await?;
         if !ok {
             return Err(AdbError::ProtocolFail(
@@ -1377,8 +1504,9 @@ impl AndroidDevice {
             .map_err(|e| AdbError::MalformedResponse(format!("helper ping JSON: {e}")))
     }
 
-    /// Gracefully shuts down any running `papz-helper.dex` daemon.
+    /// Gracefully shuts down any running `papz-helper.dex` daemon and clears pooled sockets.
     pub async fn helper_quit(&self) -> Result<(), AdbError> {
+        invalidate_helper_caches(&self.helper_pool_key());
         let _ = self
             .wire()
             .device_abstract_exchange(self.serial(), HELPER_SOCKET_NAME, b"QUIT\n", 1024)
@@ -1387,12 +1515,29 @@ impl AndroidDevice {
     }
 
     /// Ensures the matching `papz-helper.dex` daemon is running on the device (pushes via `sync:SEND`
-    /// and starts `app_process` on cold boot or version/hash mismatch; `<3 ms` no-op when warm).
+    /// and starts `app_process` on cold boot or version/hash mismatch; `<1 µs` cached hit within
+    /// 15s TTL on warm devices).
     pub async fn ensure_helper(&self) -> Result<HelperStatus, AdbError> {
         let expected_hash = helper_dex_hash();
+        let key = self.helper_pool_key();
+        if let Ok(cache) = helper_verified_cache().lock() {
+            if let Some((st, verified_at)) = cache.get(&key) {
+                if verified_at.elapsed() < HELPER_VERIFY_TTL
+                    && st.ok
+                    && st.version == HELPER_EXPECTED_VERSION
+                    && (st.dex_hash.is_empty() || st.dex_hash == expected_hash)
+                {
+                    return Ok(st.clone());
+                }
+            }
+        }
+
         if let Ok(st) = self.helper_ping().await {
             let hash_matches = st.dex_hash.is_empty() || st.dex_hash == expected_hash;
             if st.ok && st.version == HELPER_EXPECTED_VERSION && hash_matches {
+                if let Ok(mut cache) = helper_verified_cache().lock() {
+                    cache.insert(key, (st.clone(), Instant::now()));
+                }
                 return Ok(st);
             }
             // Shut down stale helper version/build cleanly before pushing the new DEX.
@@ -1425,6 +1570,9 @@ impl AndroidDevice {
             }
             if let Ok(st) = self.helper_ping().await {
                 if st.ok && st.version == HELPER_EXPECTED_VERSION {
+                    if let Ok(mut cache) = helper_verified_cache().lock() {
+                        cache.insert(key, (st.clone(), Instant::now()));
+                    }
                     return Ok(st);
                 }
             }
@@ -1436,13 +1584,7 @@ impl AndroidDevice {
 
     async fn helper_simple_cmd(&self, req: &str) -> Result<Vec<u8>, AdbError> {
         let (ok, body) = self
-            .wire()
-            .device_abstract_exchange(
-                self.serial(),
-                HELPER_SOCKET_NAME,
-                req.as_bytes(),
-                MAX_TEXT_PAYLOAD_BYTES,
-            )
+            .helper_exchange_pooled(req.as_bytes(), MAX_TEXT_PAYLOAD_BYTES)
             .await?;
         if ok {
             Ok(body)
@@ -1451,6 +1593,108 @@ impl AndroidDevice {
                 String::from_utf8_lossy(&body).into_owned(),
             ))
         }
+    }
+
+    /// Queries whether the screen is awake via warm helper `IS_SCREEN_ON` (zero `dumpsys` fork).
+    pub async fn helper_is_screen_on(&self, display_id: Option<u32>) -> Result<bool, AdbError> {
+        let req = match display_id {
+            Some(d) => format!("IS_SCREEN_ON {d}\n"),
+            None => "IS_SCREEN_ON\n".to_string(),
+        };
+        let body = self.helper_simple_cmd(&req).await?;
+        let text = String::from_utf8_lossy(&body);
+        match text.trim().strip_prefix("OK ") {
+            Some("1") | Some("true") => Ok(true),
+            Some("0") | Some("false") => Ok(false),
+            _ => Err(AdbError::MalformedResponse(format!(
+                "unexpected IS_SCREEN_ON reply: {:?}",
+                text.trim()
+            ))),
+        }
+    }
+
+    /// Queries `(width, height, density_dpi, rotation)` via warm helper `DISPLAY_INFO` (zero `wm` fork).
+    pub async fn helper_display_info(
+        &self,
+        display_id: Option<u32>,
+    ) -> Result<(u32, u32, u32, u32), AdbError> {
+        let req = match display_id {
+            Some(d) => format!("DISPLAY_INFO {d}\n"),
+            None => "DISPLAY_INFO\n".to_string(),
+        };
+        let body = self.helper_simple_cmd(&req).await?;
+        let text = String::from_utf8_lossy(&body);
+        let cols: Vec<&str> = text.split_whitespace().collect();
+        if cols.len() >= 5 && cols[0] == "OK" {
+            let w = cols[1].parse::<u32>().map_err(|e| {
+                AdbError::MalformedResponse(format!("bad DISPLAY_INFO width: {e}"))
+            })?;
+            let h = cols[2].parse::<u32>().map_err(|e| {
+                AdbError::MalformedResponse(format!("bad DISPLAY_INFO height: {e}"))
+            })?;
+            let dpi = cols[3].parse::<u32>().map_err(|e| {
+                AdbError::MalformedResponse(format!("bad DISPLAY_INFO dpi: {e}"))
+            })?;
+            let rot = cols[4].parse::<u32>().map_err(|e| {
+                AdbError::MalformedResponse(format!("bad DISPLAY_INFO rotation: {e}"))
+            })?;
+            return Ok((w, h, dpi, rot));
+        }
+        Err(AdbError::MalformedResponse(format!(
+            "unexpected DISPLAY_INFO reply: {:?}",
+            text.trim()
+        )))
+    }
+
+    /// Force-stops an Android package in-process via `IActivityManager.forceStopPackage` (`FORCE_STOP`).
+    pub async fn helper_force_stop(&self, package: &str) -> Result<(), AdbError> {
+        validate_wire_token(package, "package")?;
+        let req = format!("FORCE_STOP {package}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Resolves numeric package UID in-process via `PackageManager.getPackageUid` (`PKG_UID`).
+    pub async fn helper_pkg_uid(&self, package: &str) -> Result<u32, AdbError> {
+        validate_wire_token(package, "package")?;
+        let req = format!("PKG_UID {package}\n");
+        let body = self.helper_simple_cmd(&req).await?;
+        let text = String::from_utf8_lossy(&body);
+        text.trim()
+            .strip_prefix("OK ")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .ok_or_else(|| {
+                AdbError::MalformedResponse(format!(
+                    "unexpected PKG_UID reply: {:?}",
+                    text.trim()
+                ))
+            })
+    }
+
+    /// Streams a real-time touch pointer event (`down`, `move`, or `up`) over keep-alive `TOUCH_EVENT`.
+    pub async fn helper_touch_event(
+        &self,
+        action: &str,
+        x: f32,
+        y: f32,
+        display_id: Option<u32>,
+    ) -> Result<(), AdbError> {
+        let act = match action.trim().to_ascii_lowercase().as_str() {
+            "down" => "down",
+            "move" => "move",
+            "up" | "cancel" => "up",
+            other => {
+                return Err(AdbError::ProtocolFail(format!(
+                    "invalid TOUCH_EVENT action {other:?}; expected down, move, or up"
+                )));
+            }
+        };
+        let req = match display_id {
+            Some(d) => format!("TOUCH_EVENT {act} {x:.1} {y:.1} {d}\n"),
+            None => format!("TOUCH_EVENT {act} {x:.1} {y:.1}\n"),
+        };
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
     }
 
     pub async fn helper_tap(&self, x: i32, y: i32, duration_ms: u32) -> Result<(), AdbError> {
@@ -1573,13 +1817,7 @@ impl AndroidDevice {
 
     pub async fn helper_screencap_png(&self) -> Result<Vec<u8>, AdbError> {
         let (ok, body) = self
-            .wire()
-            .device_abstract_exchange(
-                self.serial(),
-                HELPER_SOCKET_NAME,
-                b"SCREENCAP\n",
-                MAX_BINARY_PAYLOAD_BYTES,
-            )
+            .helper_exchange_pooled(b"SCREENCAP\n", MAX_BINARY_PAYLOAD_BYTES)
             .await?;
         if !ok {
             return Err(AdbError::ProtocolFail(
@@ -1603,13 +1841,7 @@ impl AndroidDevice {
     ) -> Result<(u32, u32, Vec<u8>), AdbError> {
         let req = format!("SCREENCAP_WEBP {} {}\n", max_dim, quality.clamp(40, 100));
         let (ok, body) = self
-            .wire()
-            .device_abstract_exchange(
-                self.serial(),
-                HELPER_SOCKET_NAME,
-                req.as_bytes(),
-                MAX_BINARY_PAYLOAD_BYTES,
-            )
+            .helper_exchange_pooled(req.as_bytes(), MAX_BINARY_PAYLOAD_BYTES)
             .await?;
         if !ok {
             return Err(AdbError::ProtocolFail(
@@ -1639,13 +1871,7 @@ impl AndroidDevice {
             None => "UI_XML\n".to_string(),
         };
         let (ok, body) = self
-            .wire()
-            .device_abstract_exchange(
-                self.serial(),
-                HELPER_SOCKET_NAME,
-                req.as_bytes(),
-                MAX_TEXT_PAYLOAD_BYTES,
-            )
+            .helper_exchange_pooled(req.as_bytes(), MAX_TEXT_PAYLOAD_BYTES)
             .await?;
         if !ok {
             return Err(AdbError::ProtocolFail(
@@ -1727,13 +1953,7 @@ impl AndroidDevice {
             None => "SCREENCAP\n".to_string(),
         };
         let (ok, body) = self
-            .wire()
-            .device_abstract_exchange(
-                self.serial(),
-                HELPER_SOCKET_NAME,
-                req.as_bytes(),
-                MAX_BINARY_PAYLOAD_BYTES,
-            )
+            .helper_exchange_pooled(req.as_bytes(), MAX_BINARY_PAYLOAD_BYTES)
             .await?;
         if !ok {
             return Err(AdbError::ProtocolFail(
@@ -1766,13 +1986,7 @@ impl AndroidDevice {
             if_newer_than_seq
         );
         let (ok, body) = self
-            .wire()
-            .device_abstract_exchange(
-                self.serial(),
-                HELPER_SOCKET_NAME,
-                req.as_bytes(),
-                MAX_BINARY_PAYLOAD_BYTES,
-            )
+            .helper_exchange_pooled(req.as_bytes(), MAX_BINARY_PAYLOAD_BYTES)
             .await?;
         if !ok {
             return Err(AdbError::ProtocolFail(
@@ -2524,10 +2738,10 @@ mod tests {
     }
 
     #[test]
-    fn helper_version_is_0_7_0() {
-        assert_eq!(HELPER_VERSION, "0.7.0");
-        assert_eq!(HELPER_EXPECTED_VERSION, "0.7.0");
-        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.7.0");
+    fn helper_version_is_0_8_0() {
+        assert_eq!(HELPER_VERSION, "0.8.0");
+        assert_eq!(HELPER_EXPECTED_VERSION, "0.8.0");
+        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.8.0");
         assert_eq!(VIDEO_SOCKET_NAME, "papz_mobile_video");
         assert_eq!(AUDIO_SOCKET_NAME, "papz_mobile_audio");
 
@@ -2601,8 +2815,8 @@ mod tests {
         assert!(!st1.video_streaming);
         assert!(st1.audio_active.is_empty());
 
-        let v07 = r#"{"ok":true,"banner":"PONG papz-helper v0.7.0","version":"0.7.0","api":38,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","uhid":true,"uhid_devices":1,"display_power":true,"screen_powered_off":false,"inject_events_denied":false,"dex_hash":"0123456789abcdef","uiauto_err":""}"#;
-        let st6: HelperStatus = serde_json::from_str(v07).expect("parse v0.7");
+        let v08 = r#"{"ok":true,"banner":"PONG papz-helper v0.8.0","version":"0.8.0","api":38,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","uhid":true,"uhid_devices":1,"display_power":true,"screen_powered_off":false,"inject_events_denied":false,"dex_hash":"0123456789abcdef","uiauto_err":""}"#;
+        let st6: HelperStatus = serde_json::from_str(v08).expect("parse v0.8");
         assert_eq!(st6.version, HELPER_EXPECTED_VERSION);
         assert_eq!(st6.banner, HELPER_PROTOCOL_BANNER);
         assert!(st6.shell_ctx && st6.clipboard && st6.events && st6.uhid && st6.display_power);

@@ -120,18 +120,17 @@ pub async fn collect_crashes(
         return Ok(Vec::new());
     }
 
-    // 1. Query dropbox for persisted crash/ANR/native tombstones.
-    let dropbox_res = match device
-        .exec_text("dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash")
-        .await
-    {
+    // 1. Query dropbox & ring-buffer crash logcat concurrently over parallel ADB streams.
+    let (dropbox_raw, logcat_raw) = tokio::join!(
+        device.exec_text("dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash"),
+        device.exec_text("logcat -b crash -d -t 80"),
+    );
+    let dropbox_res = match dropbox_raw {
         Ok(raw) => Ok(raw),
         Err(err) if is_transport_error(&err) => return Err(err),
         Err(err) => Err(err),
     };
-
-    // 2. Query ring-buffer crash logcat for very recent crashes not yet flushed to dropbox.
-    let logcat_res = match device.exec_text("logcat -b crash -d -t 80").await {
+    let logcat_res = match logcat_raw {
         Ok(raw) => Ok(raw),
         Err(err) if is_transport_error(&err) => return Err(err),
         Err(err) => Err(err),
@@ -171,23 +170,23 @@ pub async fn collect_crashes_detailed(
         return Ok(Vec::new());
     }
 
-    // 1. Query dropbox for persisted crash/ANR/native tombstones.
-    let dropbox_res = match device
-        .exec_text("dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash")
-        .await
-    {
+    // 1. Query dropbox, crash logcat, and main logcat concurrently via tokio::join!.
+    let (dropbox_raw, crash_raw, main_raw) = tokio::join!(
+        device.exec_text("dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash"),
+        device.exec_text("logcat -b crash -d -t 120"),
+        device.exec_text("logcat -b main -d -t 120"),
+    );
+    let dropbox_res = match dropbox_raw {
         Ok(raw) => Ok(raw),
         Err(err) if is_transport_error(&err) => return Err(err),
         Err(err) => Err(err),
     };
-
-    // 2. Query ring-buffer crash logcat + recent main logcat (captures Rust `panicked at` lines).
-    let crash_logcat_res = match device.exec_text("logcat -b crash -d -t 120").await {
+    let crash_logcat_res = match crash_raw {
         Ok(raw) => Ok(raw),
         Err(err) if is_transport_error(&err) => return Err(err),
         Err(err) => Err(err),
     };
-    let main_logcat_res = match device.exec_text("logcat -b main -d -t 120").await {
+    let main_logcat_res = match main_raw {
         Ok(raw) => Ok(raw),
         Err(err) if is_transport_error(&err) => return Err(err),
         Err(err) => Err(err),
@@ -2171,13 +2170,17 @@ fn extract_labeled_u64(line: &str, label: &str) -> Option<u64> {
 // 5. Battery / Thermal Health & Wireless-ADB-Safe Network Controls
 // ============================================================================
 
-/// Collects battery metrics (`dumpsys battery`) and thermal throttling status
+/// Collects battery metrics (`dumpsys battery`) and thermal throttling status concurrently
 /// (`cmd thermalservice`, falling back to `dumpsys thermalservice`).
 pub async fn collect_system_health(device: &AndroidDevice) -> Result<SystemHealth, AdbError> {
-    let battery_raw = device.exec_text("dumpsys battery").await?;
+    let (battery_res, cmd_thermal_res) = tokio::join!(
+        device.exec_text("dumpsys battery"),
+        device.exec_text("cmd thermalservice 2>&1"),
+    );
+    let battery_raw = battery_res?;
     let mut health = parse_battery_dumpsys(&battery_raw);
 
-    let cmd_thermal_raw = device.exec_text("cmd thermalservice 2>&1").await?;
+    let cmd_thermal_raw = cmd_thermal_res?;
     let mut thermal = parse_thermal_status(&cmd_thermal_raw);
     if thermal == ThermalStatus::Unknown {
         let dumpsys_thermal_raw = device.exec_text("dumpsys thermalservice").await?;

@@ -360,8 +360,33 @@ impl AndroidDevice {
         ))
     }
 
-    /// Probes Android OS version, API level, display geometry, DPI, and foreground app in one shell call.
+    /// Probes Android OS version, API level, display geometry, DPI, and foreground app.
+    /// Uses warm helper `DISPLAY_INFO` + `HW_PROBE` in parallel with foreground lookup when available.
     pub async fn probe_details(&self, info: DeviceInfo) -> Result<DeviceDetails, AdbError> {
+        if self.ensure_helper().await.is_ok() {
+            let (hw_res, disp_res, fg_res) = tokio::join!(
+                self.helper_hw_probe(),
+                self.helper_display_info(None),
+                self.foreground_app(),
+            );
+            if let (Ok(hw), Ok((w, h, dpi, _))) = (hw_res, disp_res) {
+                let (foreground_package, foreground_activity) = fg_res
+                    .ok()
+                    .flatten()
+                    .map(|(p, a)| (Some(p), Some(a)))
+                    .unwrap_or((None, None));
+                return Ok(DeviceDetails {
+                    info,
+                    os_version: (!hw.release.is_empty()).then_some(hw.release),
+                    api_level: (hw.api > 0).then_some(hw.api),
+                    screen_width: Some(w),
+                    screen_height: Some(h),
+                    density_dpi: Some(dpi),
+                    foreground_package,
+                    foreground_activity,
+                });
+            }
+        }
         let out = self
             .exec_text(
                 "getprop ro.build.version.release; echo '---'; \
@@ -417,16 +442,26 @@ impl AndroidDevice {
         Ok(parse_foreground_component(&out))
     }
 
-    /// Queries physical screen `(width, height)` via `wm size`.
+    /// Queries physical screen `(width, height)` via warm helper `DISPLAY_INFO` (<2 ms) with `wm size` fallback.
     pub async fn screen_size(&self) -> Result<(u32, u32), AdbError> {
+        if self.ensure_helper().await.is_ok() {
+            if let Ok((w, h, _, _)) = self.helper_display_info(None).await {
+                return Ok((w, h));
+            }
+        }
         let out = self.exec_text("wm size").await?;
         parse_wm_size(&out).ok_or_else(|| {
             AdbError::MalformedResponse(format!("could not parse wm size: {:?}", out.trim()))
         })
     }
 
-    /// Queries display density in DPI via `wm density`.
+    /// Queries display density in DPI via warm helper `DISPLAY_INFO` (<2 ms) with `wm density` fallback.
     pub async fn screen_density(&self) -> Result<u32, AdbError> {
+        if self.ensure_helper().await.is_ok() {
+            if let Ok((_, _, dpi, _)) = self.helper_display_info(None).await {
+                return Ok(dpi);
+            }
+        }
         let out = self.exec_text("wm density").await?;
         parse_wm_density(&out).ok_or_else(|| {
             AdbError::MalformedResponse(format!("could not parse wm density: {:?}", out.trim()))
@@ -523,15 +558,25 @@ impl AndroidDevice {
 
     pub async fn key_event(&self, key: MobileKey) -> Result<(), AdbError> {
         let code = key.to_android_keycode();
+        if self.ensure_helper().await.is_ok()
+            && self.helper_key_on_display(code, None).await.is_ok()
+        {
+            return Ok(());
+        }
         self.exec_text(&format!("input keyevent {code}")).await?;
         Ok(())
     }
 
     /// Returns `true` if the physical Android display is currently awake and interactive.
     ///
-    /// Uses fast `dumpsys deviceidle get screen` (`true`/`false`, Android 7+) with a fallback to
-    /// `dumpsys power` (`mWakefulness=Awake`) for older/minimal builds.
+    /// Fast path: warm helper `IS_SCREEN_ON` (`IPowerManager.isDisplayInteractive`, <2 ms).
+    /// Fallback: `dumpsys deviceidle get screen` -> `dumpsys power`.
     pub async fn is_screen_awake(&self) -> Result<bool, AdbError> {
+        if self.ensure_helper().await.is_ok() {
+            if let Ok(on) = self.helper_is_screen_on(None).await {
+                return Ok(on);
+            }
+        }
         if let Ok(raw) = self.exec_text("dumpsys deviceidle get screen").await {
             if let Some(awake) = parse_screen_awake_output(&raw) {
                 return Ok(awake);
@@ -659,6 +704,7 @@ impl AndroidDevice {
     }
 
     /// Launches an app by package name (or explicit `package/activity`).
+    /// Fast path: in-process `IActivityManager.startActivityAsUser` (`START_APP`, skips `am`/`monkey` fork).
     pub async fn launch_app(
         &self,
         package: &str,
@@ -667,6 +713,15 @@ impl AndroidDevice {
         validate_android_ident(package)?;
         if let Some(act) = activity {
             validate_android_component(act)?;
+        }
+        if self.ensure_helper().await.is_ok() {
+            if let Ok(rc) = self.helper_start_app(package, activity, None).await {
+                if rc >= 0 {
+                    return Ok(format!("Started {package} (rc={rc})"));
+                }
+            }
+        }
+        if let Some(act) = activity {
             self.exec_text(&format!("am start -n {package}/{act}"))
                 .await
         } else {
@@ -686,20 +741,35 @@ impl AndroidDevice {
         .await
     }
 
-    /// Force-stops an Android package (`am force-stop <package>`).
+    /// Force-stops an Android package via in-process `IActivityManager.forceStopPackage` (`FORCE_STOP`),
+    /// falling back to `am force-stop <package>`.
     pub async fn stop_app(&self, package: &str) -> Result<(), AdbError> {
         validate_android_ident(package)?;
+        if self.ensure_helper().await.is_ok() && self.helper_force_stop(package).await.is_ok() {
+            return Ok(());
+        }
         self.exec_text(&format!("am force-stop {package}")).await?;
         Ok(())
     }
 
-    /// Pushes a local APK over pure-Rust `sync:SEND` and installs it via `pm install -r -t`.
+    /// Installs a local APK using native streaming ADB `exec:cmd package install -S <size>`
+    /// (zero `/data/local/tmp` flash copy), falling back to `sync:SEND` + `pm install` + `rm`.
     pub async fn install_apk(&self, local_apk: &Path, grant_permissions: bool) -> Result<String, AdbError> {
         let filename = local_apk
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|n| n.ends_with(".apk"))
             .ok_or_else(|| AdbError::LocalFile("expected a .apk file path".to_string()))?;
+
+        // Fast path: native ADB streaming install (skips pushing a temporary APK copy to device flash).
+        if let Ok(ok_msg) = self
+            .wire
+            .exec_stream_install_apk(&self.serial, local_apk, grant_permissions)
+            .await
+        {
+            return Ok(ok_msg);
+        }
+
         let safe_name: String = filename
             .chars()
             .map(|c| {
@@ -712,13 +782,12 @@ impl AndroidDevice {
             .collect();
         let remote = format!("/data/local/tmp/papz-mobile-{safe_name}");
 
-        // 1. Transfer APK via native ADB sync:SEND (0o644).
+        // Fallback: transfer APK via native ADB sync:SEND (0o644), install, and remove temp APK.
         let _bytes = self
             .wire
             .sync_push_file(&self.serial, local_apk, &remote, 0o100644)
             .await?;
 
-        // 2. Install via PackageManager and always remove the temporary APK.
         let flags = if grant_permissions { "-r -t -g" } else { "-r -t" };
         let res = self
             .exec_text(&format!("pm install {flags} {remote}; rc=$?; rm -f {remote}; exit $rc"))
@@ -838,7 +907,12 @@ impl AndroidDevice {
     }
 
     /// Triggers Android MediaScanner on a pushed file so gallery/photo pickers index it immediately.
+    /// Triggers Android MediaScanner via warm helper `MediaScannerConnection.scanFile` (`SCAN_FILE`),
+    /// falling back to `am broadcast` when the helper is unavailable.
     pub async fn media_scan(&self, remote_path: &str) -> Result<String, AdbError> {
+        if self.ensure_helper().await.is_ok() && self.helper_scan_file(remote_path).await.is_ok() {
+            return Ok(format!("Scanned {remote_path} via MediaScannerConnection"));
+        }
         let uri = if remote_path.starts_with("file://") {
             remote_path.to_string()
         } else {
@@ -849,6 +923,22 @@ impl AndroidDevice {
             "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {quoted}"
         ))
         .await
+    }
+
+    /// Queries remote file metadata via native binary ADB `sync:STAT` (zero shell fork).
+    pub async fn sync_stat(
+        &self,
+        remote_path: &str,
+    ) -> Result<Option<crate::wire::SyncStat>, AdbError> {
+        self.wire.sync_stat(&self.serial, remote_path).await
+    }
+
+    /// Lists a remote directory via native binary ADB `sync:LIST` (zero shell fork).
+    pub async fn sync_list(
+        &self,
+        remote_dir: &str,
+    ) -> Result<Vec<crate::wire::SyncDirEntry>, AdbError> {
+        self.wire.sync_list(&self.serial, remote_dir).await
     }
 
     /// Clears all app data & caches for `package` (`pm clear`).
@@ -1459,7 +1549,8 @@ impl AndroidDevice {
         Ok(())
     }
 
-    /// Launches an app directly onto `display_id` via `am start -W --display <id>` without disturbing Display 0.
+    /// Launches an app directly onto `display_id` via warm helper `START_APP`
+    /// (`IActivityManager.startActivityAsUser` + `setLaunchDisplayId`), falling back to `am start`.
     pub async fn launch_on_display(
         &self,
         package: &str,
@@ -1469,6 +1560,18 @@ impl AndroidDevice {
         validate_android_ident(package)?;
         if let Some(act) = activity {
             validate_android_component(act)?;
+        }
+        if self.ensure_helper().await.is_ok() {
+            if let Ok(rc) = self
+                .helper_start_app(package, activity, Some(display_id))
+                .await
+            {
+                if rc >= 0 {
+                    return Ok(format!("Started {package} on display {display_id} (rc={rc})"));
+                }
+            }
+        }
+        if let Some(act) = activity {
             return self
                 .exec_text(&format!("am start -W --display {display_id} -n {package}/{act}"))
                 .await;
@@ -1825,9 +1928,15 @@ impl AndroidDevice {
         self.helper_connect_audio_stream().await
     }
 
-    /// Resolves the numeric Android UID for `package` via `dumpsys package <pkg>` (`appId=` / `userId=`).
+    /// Resolves the numeric Android UID for `package` via warm helper `PKG_UID` (<2 ms),
+    /// falling back to `dumpsys package <pkg>`.
     pub async fn resolve_package_uid(&self, package: &str) -> Result<Option<u32>, AdbError> {
         validate_android_ident(package)?;
+        if self.ensure_helper().await.is_ok() {
+            if let Ok(uid) = self.helper_pkg_uid(package).await {
+                return Ok(Some(uid));
+            }
+        }
         let out = self.exec_text(&format!("dumpsys package {package}")).await?;
         Ok(parse_package_uid(&out))
     }
