@@ -696,10 +696,11 @@ private fun ControllerHomeScreen(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(
+                            modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
@@ -711,10 +712,12 @@ private fun ControllerHomeScreen(
                             )
                             Text(
                                 text = if (target.targetKind == "desktop" || req.targetKind == "desktop") {
-                                    "Pending desktop approval"
+                                    "Desktop approval"
                                 } else {
                                     "Pending approval"
                                 },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Medium,
                                 color = ZincColors.AccentBlue,
@@ -722,6 +725,8 @@ private fun ControllerHomeScreen(
                         }
                         Text(
                             text = "${req.scope.uppercase()} · ${req.ttlSecs / 60}m",
+                            maxLines = 1,
+                            softWrap = false,
                             style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
                             color = ZincColors.TextMuted,
                         )
