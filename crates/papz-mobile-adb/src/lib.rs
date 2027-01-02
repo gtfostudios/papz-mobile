@@ -25,10 +25,10 @@ pub use helper::{
     parse_native_stt_languages_response, parse_native_stt_transcribe_response,
     parse_native_tts_synth_response, parse_native_tts_voices_response,
     parse_smart_screencap_response, AudioCapturePreset, AudioPolicyConfig, AudioUsage,
-    HardwareEncoderInfo, HelperClient, HelperEvent, HelperStatus, NativeSttInfo, NativeSttResult,
-    NativeTtsAudio, NativeTtsCatalog, NativeTtsVoice, SmartFrame, VirtualDisplayInfo,
-    AUDIO_SOCKET_NAME, HELPER_EXPECTED_VERSION, HELPER_PROTOCOL_BANNER, HELPER_SOCKET_NAME,
-    HELPER_VERSION, VIDEO_SOCKET_NAME,
+    HardwareEncoderInfo, HelperClient, HelperEvent, HelperStatus, HwProbeReport, InputMode,
+    NativeSttInfo, NativeSttResult, NativeTtsAudio, NativeTtsCatalog, NativeTtsVoice, SmartFrame,
+    UhidKind, VirtualDisplayInfo, AUDIO_SOCKET_NAME, HELPER_EXPECTED_VERSION,
+    HELPER_PROTOCOL_BANNER, HELPER_SOCKET_NAME, HELPER_VERSION, VIDEO_SOCKET_NAME,
 };
 pub use telemetry::{
     check_network_state_safety, collect_crashes_detailed, is_wireless_adb_serial,

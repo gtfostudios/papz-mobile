@@ -4170,11 +4170,16 @@ async fn dispatch_virtual_display(
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("papz-vd-{width}x{height}"));
             let bind = args.get("bind").and_then(Value::as_bool).unwrap_or(true);
+            let desktop_mode = args
+                .get("desktop_mode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let spec = VirtualDisplaySpec {
                 width,
                 height,
                 density_dpi,
                 name: name.clone(),
+                desktop_mode,
             };
             let display_id = sess.create_virtual_display(serial, &spec, bind).await?;
             Ok(vec![text_block(serde_json::to_string_pretty(&json!({

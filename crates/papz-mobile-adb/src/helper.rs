@@ -25,9 +25,9 @@ pub const HELPER_SOCKET_NAME: &str = "papz_mobile_helper";
 pub const VIDEO_SOCKET_NAME: &str = "papz_mobile_video";
 pub const AUDIO_SOCKET_NAME: &str = "papz_mobile_audio";
 pub const HELPER_REMOTE_PATH: &str = "/data/local/tmp/papz-helper.dex";
-pub const HELPER_EXPECTED_VERSION: &str = "0.5.0";
+pub const HELPER_EXPECTED_VERSION: &str = "0.6.0";
 pub const HELPER_VERSION: &str = HELPER_EXPECTED_VERSION;
-pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.5.0";
+pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.6.0";
 
 const MAX_NATIVE_TTS_TEXT_CHARS: usize = 4_000;
 const MAX_NATIVE_STT_PCM_BYTES: usize = 8 * 1024 * 1024;
@@ -77,6 +77,146 @@ pub struct HelperStatus {
     pub video_streaming: bool,
     #[serde(default)]
     pub audio_active: String,
+    #[serde(default)]
+    pub uhid: bool,
+    #[serde(default)]
+    pub uhid_devices: usize,
+    #[serde(default)]
+    pub display_power: bool,
+    #[serde(default)]
+    pub screen_powered_off: bool,
+    #[serde(default)]
+    pub inject_events_denied: bool,
+}
+
+/// Input injection backend mode for Android touch/keyboard events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    /// Prefer `InputManager.injectInputEvent`, automatically falling back to kernel `/dev/uhid`
+    /// when an OEM ROM (Xiaomi/Oppo/Vivo) rejects `INJECT_EVENTS`.
+    #[default]
+    Auto,
+    /// Strictly use Android `InputManager.injectInputEvent`.
+    Sdk,
+    /// Strictly inject through kernel `/dev/uhid` virtual USB HID devices.
+    Uhid,
+}
+
+impl fmt::Display for InputMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Sdk => f.write_str("sdk"),
+            Self::Uhid => f.write_str("uhid"),
+        }
+    }
+}
+
+impl FromStr for InputMode {
+    type Err = AdbError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "sdk" | "inject" => Ok(Self::Sdk),
+            "uhid" | "hid" => Ok(Self::Uhid),
+            other => Err(AdbError::ProtocolFail(format!(
+                "invalid input mode {other:?}; expected auto, sdk, or uhid"
+            ))),
+        }
+    }
+}
+
+/// Kernel `/dev/uhid` virtual USB HID device profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UhidKind {
+    Touch,
+    Keyboard,
+    Mouse,
+    Gamepad,
+}
+
+impl UhidKind {
+    #[must_use]
+    pub const fn as_helper_arg(self) -> &'static str {
+        match self {
+            Self::Touch => "touch",
+            Self::Keyboard => "keyboard",
+            Self::Mouse => "mouse",
+            Self::Gamepad => "gamepad",
+        }
+    }
+}
+
+impl fmt::Display for UhidKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_helper_arg())
+    }
+}
+
+/// Structured hardware, SoC, reflection-hook, and Android 18 readiness probe from `HW_PROBE`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HwProbeReport {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub helper_version: String,
+    #[serde(default)]
+    pub brand: String,
+    #[serde(default)]
+    pub manufacturer: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub hardware: String,
+    #[serde(default)]
+    pub board: String,
+    #[serde(default)]
+    pub soc_manufacturer: String,
+    #[serde(default)]
+    pub soc_model: String,
+    #[serde(default)]
+    pub abi: String,
+    #[serde(default)]
+    pub api: u32,
+    #[serde(default)]
+    pub release: String,
+    #[serde(default)]
+    pub codename: String,
+    #[serde(default)]
+    pub security_patch: String,
+    #[serde(default)]
+    pub uid: i32,
+    #[serde(default)]
+    pub shell_ctx: bool,
+    #[serde(default)]
+    pub input: bool,
+    #[serde(default)]
+    pub uiauto: bool,
+    #[serde(default)]
+    pub uhid_available: bool,
+    #[serde(default)]
+    pub display_power_available: bool,
+    #[serde(default)]
+    pub display_control_available: bool,
+    #[serde(default)]
+    pub power_manager_available: bool,
+    #[serde(default)]
+    pub display_window_listener_available: bool,
+    #[serde(default)]
+    pub desktop_mode_flag_supported: bool,
+    #[serde(default)]
+    pub audio_voice_comm_supported: bool,
+    #[serde(default)]
+    pub android18_lockfree_mq_safe: bool,
+    #[serde(default)]
+    pub inproc_codecs: Vec<String>,
+    #[serde(default)]
+    pub encoders: Vec<String>,
 }
 
 /// Android `AudioPolicy` playback capture usage selector (`MIX_ROLE_PLAYERS`).
@@ -171,7 +311,7 @@ impl FromStr for AudioCapturePreset {
     }
 }
 
-/// Configuration for `papz-helper.dex` v0.4.0 `AudioPolicy` capture, injection, or duplex sessions.
+/// Configuration for `papz-helper.dex` `AudioPolicy` capture, injection, or duplex sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioPolicyConfig {
     pub usage: AudioUsage,
@@ -180,6 +320,10 @@ pub struct AudioPolicyConfig {
     pub channels: u16,
     pub uid: Option<u32>,
     pub max_secs: u32,
+    /// When `true`, uses `ROUTE_FLAG_LOOP_BACK_RENDER` so device speakers keep playing audio
+    /// while `papz-mobile` captures it simultaneously.
+    #[serde(default)]
+    pub render: bool,
 }
 
 impl Default for AudioPolicyConfig {
@@ -191,6 +335,7 @@ impl Default for AudioPolicyConfig {
             channels: 1,
             uid: None,
             max_secs: 30,
+            render: false,
         }
     }
 }
@@ -224,6 +369,9 @@ pub struct HardwareEncoderInfo {
     pub max_width: u32,
     pub max_height: u32,
     pub low_latency: bool,
+    /// 3-tier codec classification: `"hw"`, `"inproc_sw"` (Android 18 `c2.android.inproc.*`), or `"ipc_sw"`.
+    #[serde(default)]
+    pub tier: String,
 }
 
 /// Ephemeral accessibility event captured by `papz-helper.dex` (Toasts, notifications, windows).
@@ -519,6 +667,81 @@ impl HelperClient {
         self.device.list_hardware_encoders().await
     }
 
+    pub async fn hw_probe(&self) -> Result<HwProbeReport, AdbError> {
+        self.device.hw_probe().await
+    }
+
+    pub async fn set_display_power(&self, on: bool) -> Result<(), AdbError> {
+        self.device.set_display_power(on).await
+    }
+
+    pub async fn keep_active(&self, display_id: Option<u32>) -> Result<(), AdbError> {
+        self.device.keep_active(display_id).await
+    }
+
+    pub async fn uhid_probe(&self) -> Result<(bool, usize), AdbError> {
+        self.device.uhid_probe().await
+    }
+
+    pub async fn uhid_open(
+        &self,
+        id: u32,
+        kind: UhidKind,
+        display_id: Option<u32>,
+    ) -> Result<(), AdbError> {
+        self.device.uhid_open(id, kind, display_id).await
+    }
+
+    pub async fn uhid_touch_tap(
+        &self,
+        id: u32,
+        norm_x: u16,
+        norm_y: u16,
+        duration_ms: u32,
+    ) -> Result<(), AdbError> {
+        self.device
+            .uhid_touch_tap(id, norm_x, norm_y, duration_ms)
+            .await
+    }
+
+    pub async fn uhid_key(
+        &self,
+        id: u32,
+        hid_usage: u8,
+        modifiers: u8,
+    ) -> Result<(), AdbError> {
+        self.device.uhid_key(id, hid_usage, modifiers).await
+    }
+
+    pub async fn uhid_leds(&self, id: u32) -> Result<u8, AdbError> {
+        self.device.uhid_leds(id).await
+    }
+
+    pub async fn uhid_close(&self, id: u32) -> Result<(), AdbError> {
+        self.device.uhid_close(id).await
+    }
+
+    pub async fn mouse_click(
+        &self,
+        x: i32,
+        y: i32,
+        button: u32,
+        display_id: Option<u32>,
+    ) -> Result<(), AdbError> {
+        self.device.mouse_click(x, y, button, display_id).await
+    }
+
+    pub async fn start_app_fast(
+        &self,
+        package: &str,
+        activity: Option<&str>,
+        display_id: Option<u32>,
+    ) -> Result<i32, AdbError> {
+        self.device
+            .start_app_fast(package, activity, display_id)
+            .await
+    }
+
     pub async fn stop_video_stream(&self) -> Result<(), AdbError> {
         self.device.stop_video_stream().await
     }
@@ -651,6 +874,7 @@ pub fn parse_encoders_response(raw: &str) -> Vec<HardwareEncoderInfo> {
         let mut max_width = 1920u32;
         let mut max_height = 1920u32;
         let mut low_latency = false;
+        let mut tier = String::new();
         for field in cols.iter().skip(2) {
             if let Some(v) = field.strip_prefix("hw=") {
                 hardware = v == "1" || v.eq_ignore_ascii_case("true");
@@ -670,7 +894,18 @@ pub fn parse_encoders_response(raw: &str) -> Vec<HardwareEncoderInfo> {
                 }
             } else if let Some(v) = field.strip_prefix("low_latency=") {
                 low_latency = v == "1" || v.eq_ignore_ascii_case("true");
+            } else if let Some(v) = field.strip_prefix("tier=") {
+                tier = v.trim().to_string();
             }
+        }
+        if tier.is_empty() {
+            tier = if hardware {
+                "hw".to_string()
+            } else if name.to_ascii_lowercase().starts_with("c2.android.inproc.") {
+                "inproc_sw".to_string()
+            } else {
+                "ipc_sw".to_string()
+            };
         }
         out.push(HardwareEncoderInfo {
             mime,
@@ -681,6 +916,7 @@ pub fn parse_encoders_response(raw: &str) -> Vec<HardwareEncoderInfo> {
             max_width,
             max_height,
             low_latency,
+            tier,
         });
     }
     out
@@ -1368,10 +1604,17 @@ impl AndroidDevice {
         } else {
             &clean_name
         };
-        let req = format!(
-            "DISPLAY_CREATE {} {} {} {label}\n",
-            spec.width, spec.height, spec.density_dpi
-        );
+        let req = if spec.desktop_mode {
+            format!(
+                "DISPLAY_CREATE {} {} {} {label} 1\n",
+                spec.width, spec.height, spec.density_dpi
+            )
+        } else {
+            format!(
+                "DISPLAY_CREATE {} {} {} {label}\n",
+                spec.width, spec.height, spec.density_dpi
+            )
+        };
         let body = self.helper_simple_cmd(&req).await?;
         let text = String::from_utf8_lossy(&body);
         parse_display_create_response(&text)
@@ -1553,6 +1796,197 @@ impl AndroidDevice {
         Ok(parse_encoders_response(&text))
     }
 
+    /// Queries structured hardware, SoC, reflection-hook, and Android 18 readiness info (`HW_PROBE`).
+    pub async fn helper_hw_probe(&self) -> Result<HwProbeReport, AdbError> {
+        let body = self.helper_simple_cmd("HW_PROBE\n").await?;
+        serde_json::from_slice::<HwProbeReport>(&body).map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid HW_PROBE JSON payload: {e}"))
+        })
+    }
+
+    /// Toggles physical display panel power (`SET_DISPLAY_POWER 0|1`) with crash-proof `CleanUp` restore.
+    pub async fn helper_set_display_power(&self, on: bool) -> Result<(), AdbError> {
+        let req = format!("SET_DISPLAY_POWER {}\n", if on { 1 } else { 0 });
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Resets Android display sleep timer via `IPowerManager.userActivity` (`KEEP_ACTIVE`).
+    pub async fn helper_keep_active(&self, display_id: Option<u32>) -> Result<(), AdbError> {
+        let req = match display_id {
+            Some(id) => format!("KEEP_ACTIVE {id}\n"),
+            None => "KEEP_ACTIVE\n".to_string(),
+        };
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Probes `/dev/uhid` availability and active virtual HID device count (`UHID_PROBE`).
+    pub async fn helper_uhid_probe(&self) -> Result<(bool, usize), AdbError> {
+        let body = self.helper_simple_cmd("UHID_PROBE\n").await?;
+        let text = String::from_utf8_lossy(&body);
+        let mut avail = false;
+        let mut count = 0usize;
+        for tok in text.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("available=") {
+                avail = v == "1" || v.eq_ignore_ascii_case("true");
+            } else if let Some(v) = tok.strip_prefix("devices=") {
+                if let Ok(n) = v.parse::<usize>() {
+                    count = n;
+                }
+            }
+        }
+        Ok((avail, count))
+    }
+
+    /// Opens a kernel `/dev/uhid` virtual USB HID device (`UHID_OPEN`).
+    pub async fn helper_uhid_open(
+        &self,
+        id: u32,
+        kind: UhidKind,
+        display_id: Option<u32>,
+    ) -> Result<(), AdbError> {
+        let req = match display_id {
+            Some(d) => format!("UHID_OPEN {id} {} {d}\n", kind.as_helper_arg()),
+            None => format!("UHID_OPEN {id} {}\n", kind.as_helper_arg()),
+        };
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Emits a normalized (`0..=32767`) multi-touch tap via an open `/dev/uhid` digitizer.
+    pub async fn helper_uhid_touch_tap(
+        &self,
+        id: u32,
+        norm_x: u16,
+        norm_y: u16,
+        duration_ms: u32,
+    ) -> Result<(), AdbError> {
+        let nx = norm_x.min(32_767);
+        let ny = norm_y.min(32_767);
+        let req = format!("UHID_TOUCH {id} tap {nx} {ny} {duration_ms}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Emits a normalized (`0..=32767`) multi-touch swipe via an open `/dev/uhid` digitizer.
+    pub async fn helper_uhid_touch_swipe(
+        &self,
+        id: u32,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+        duration_ms: u32,
+    ) -> Result<(), AdbError> {
+        let req = format!(
+            "UHID_TOUCH {id} swipe {} {} {} {} {duration_ms}\n",
+            x1.min(32_767),
+            y1.min(32_767),
+            x2.min(32_767),
+            y2.min(32_767)
+        );
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Emits a raw USB HID input report (`UHID_INPUT <id> <base64>`).
+    pub async fn helper_uhid_input_raw(&self, id: u32, report: &[u8]) -> Result<(), AdbError> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(report);
+        let req = format!("UHID_INPUT {id} {b64}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Sends a USB Boot Keyboard press+release pair via `/dev/uhid` (`UHID_KEY`).
+    pub async fn helper_uhid_key(
+        &self,
+        id: u32,
+        hid_usage: u8,
+        modifiers: u8,
+    ) -> Result<(), AdbError> {
+        let req = format!("UHID_KEY {id} {hid_usage} {modifiers}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Sends a relative USB Mouse HID report via `/dev/uhid` (`UHID_MOUSE`).
+    pub async fn helper_uhid_mouse(
+        &self,
+        id: u32,
+        buttons: u8,
+        dx: i8,
+        dy: i8,
+        wheel: i8,
+    ) -> Result<(), AdbError> {
+        let req = format!("UHID_MOUSE {id} {buttons} {dx} {dy} {wheel}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Reads the latest keyboard LED bitmask (`UHID_OUTPUT`: bit0=Num, bit1=Caps, bit2=Scroll).
+    pub async fn helper_uhid_leds(&self, id: u32) -> Result<u8, AdbError> {
+        let body = self.helper_simple_cmd(&format!("UHID_LEDS {id}\n")).await?;
+        let text = String::from_utf8_lossy(&body);
+        let mask_str = text.trim().strip_prefix("OK ").ok_or_else(|| {
+            AdbError::MalformedResponse(format!("unexpected UHID_LEDS reply: {text:?}"))
+        })?;
+        mask_str.trim().parse::<u8>().map_err(|e| {
+            AdbError::MalformedResponse(format!("invalid UHID_LEDS mask {mask_str:?}: {e}"))
+        })
+    }
+
+    /// Closes an open `/dev/uhid` virtual device (`UHID_CLOSE`).
+    pub async fn helper_uhid_close(&self, id: u32) -> Result<(), AdbError> {
+        self.helper_simple_cmd(&format!("UHID_CLOSE {id}\n")).await?;
+        Ok(())
+    }
+
+    /// Injects a Chrome API 23+ `ACTION_BUTTON_PRESS`/`RELEASE` mouse click (`MOUSE_CLICK`).
+    pub async fn helper_mouse_click(
+        &self,
+        x: i32,
+        y: i32,
+        button: u32,
+        display_id: Option<u32>,
+    ) -> Result<(), AdbError> {
+        let req = match display_id {
+            Some(d) => format!("MOUSE_CLICK {x} {y} {button} {d}\n"),
+            None => format!("MOUSE_CLICK {x} {y} {button}\n"),
+        };
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Launches an app in-process via `IActivityManager.startActivityAsUser` (`START_APP`).
+    pub async fn helper_start_app(
+        &self,
+        package: &str,
+        activity: Option<&str>,
+        display_id: Option<u32>,
+    ) -> Result<i32, AdbError> {
+        validate_wire_token(package, "package")?;
+        let act = match activity.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(a) => {
+                validate_wire_token(a, "activity")?;
+                a
+            }
+            None => "-",
+        };
+        let req = match display_id {
+            Some(d) => format!("START_APP {package} {act} {d}\n"),
+            None => format!("START_APP {package} {act}\n"),
+        };
+        let body = self.helper_simple_cmd(&req).await?;
+        let text = String::from_utf8_lossy(&body);
+        if let Some(rc_str) = text.trim().strip_prefix("OK rc=") {
+            if let Ok(rc) = rc_str.trim().parse::<i32>() {
+                return Ok(rc);
+            }
+        }
+        Ok(0)
+    }
+
     pub async fn helper_video_stop(&self) -> Result<(), AdbError> {
         self.helper_simple_cmd("VIDEO_STOP\n").await?;
         Ok(())
@@ -1572,12 +2006,26 @@ impl AndroidDevice {
         uid: Option<u32>,
         max_secs: u32,
     ) -> Result<(), AdbError> {
+        self.helper_audio_capture_start_ex(usage, sample_rate, channels, uid, max_secs, false)
+            .await
+    }
+
+    pub async fn helper_audio_capture_start_ex(
+        &self,
+        usage: AudioUsage,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+        render: bool,
+    ) -> Result<(), AdbError> {
         let sr = sample_rate.clamp(8_000, 48_000);
         let ch = channels.clamp(1, 2);
         let uid_val = uid.unwrap_or(0);
         let ttl = max_secs.clamp(1, 60);
+        let render_flag = if render { 1 } else { 0 };
         let req = format!(
-            "AUDIO_CAPTURE_START usage={} sample_rate={sr} channels={ch} uid={uid_val} max_secs={ttl}\n",
+            "AUDIO_CAPTURE_START usage={} sample_rate={sr} channels={ch} uid={uid_val} max_secs={ttl} render={render_flag}\n",
             usage.as_helper_arg()
         );
         self.helper_simple_cmd(&req).await?;
@@ -1910,10 +2358,10 @@ mod tests {
     }
 
     #[test]
-    fn helper_version_is_0_5_0() {
-        assert_eq!(HELPER_VERSION, "0.5.0");
-        assert_eq!(HELPER_EXPECTED_VERSION, "0.5.0");
-        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.5.0");
+    fn helper_version_is_0_6_0() {
+        assert_eq!(HELPER_VERSION, "0.6.0");
+        assert_eq!(HELPER_EXPECTED_VERSION, "0.6.0");
+        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.6.0");
         assert_eq!(VIDEO_SOCKET_NAME, "papz_mobile_video");
         assert_eq!(AUDIO_SOCKET_NAME, "papz_mobile_audio");
     }
@@ -1959,6 +2407,10 @@ mod tests {
         assert_eq!(cfg.channels, 1);
         assert_eq!(cfg.uid, None);
         assert_eq!(cfg.max_secs, 30);
+        assert!(!cfg.render);
+        assert_eq!("auto".parse::<InputMode>().unwrap(), InputMode::Auto);
+        assert_eq!("uhid".parse::<InputMode>().unwrap(), InputMode::Uhid);
+        assert_eq!("sdk".parse::<InputMode>().unwrap(), InputMode::Sdk);
     }
 
     #[test]
@@ -1972,15 +2424,16 @@ mod tests {
         assert!(!st1.video_streaming);
         assert!(st1.audio_active.is_empty());
 
-        let v05 = r#"{"ok":true,"banner":"PONG papz-helper v0.5.0","version":"0.5.0","api":37,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","dex_hash":"0123456789abcdef","uiauto_err":""}"#;
-        let st5: HelperStatus = serde_json::from_str(v05).expect("parse v0.5");
-        assert_eq!(st5.version, HELPER_EXPECTED_VERSION);
-        assert_eq!(st5.banner, HELPER_PROTOCOL_BANNER);
-        assert!(st5.shell_ctx && st5.clipboard && st5.events);
-        assert_eq!(st5.vdisplays, 2);
-        assert!(st5.video_streaming);
-        assert_eq!(st5.audio_active, "duplex");
-        assert_eq!(st5.dex_hash, "0123456789abcdef");
+        let v06 = r#"{"ok":true,"banner":"PONG papz-helper v0.6.0","version":"0.6.0","api":38,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","uhid":true,"uhid_devices":1,"display_power":true,"screen_powered_off":false,"inject_events_denied":false,"dex_hash":"0123456789abcdef","uiauto_err":""}"#;
+        let st6: HelperStatus = serde_json::from_str(v06).expect("parse v0.6");
+        assert_eq!(st6.version, HELPER_EXPECTED_VERSION);
+        assert_eq!(st6.banner, HELPER_PROTOCOL_BANNER);
+        assert!(st6.shell_ctx && st6.clipboard && st6.events && st6.uhid && st6.display_power);
+        assert_eq!(st6.uhid_devices, 1);
+        assert_eq!(st6.vdisplays, 2);
+        assert!(st6.video_streaming);
+        assert_eq!(st6.audio_active, "duplex");
+        assert_eq!(st6.dex_hash, "0123456789abcdef");
     }
 
     #[test]
@@ -2499,18 +2952,24 @@ mod tests {
 
     #[test]
     fn parse_encoders_response_parses_hw_alignment_and_low_latency() {
-        let raw = "video/avc|c2.exynos.h264.encoder|hw=1|align=16x16|max=3840x2160|low_latency=1\n\
+        let raw = "video/avc|c2.exynos.h264.encoder|hw=1|align=16x16|max=3840x2160|low_latency=1|tier=hw\n\
                    video/hevc|c2.mtk.hevc.encoder|hw=1|align=64x32|max=7680x4320|low_latency=0\n\
-                   video/avc|c2.android.avc.encoder|hw=0|align=2x2|max=1920x1080|low_latency=0\n";
+                   video/avc|c2.android.inproc.avc.encoder|hw=0|align=2x2|max=1920x1080|low_latency=0|tier=inproc_sw\n\
+                   video/avc|c2.android.avc.encoder|hw=0|align=2x2|max=1920x1080|low_latency=0|tier=ipc_sw\n";
         let encs = parse_encoders_response(raw);
-        assert_eq!(encs.len(), 3);
+        assert_eq!(encs.len(), 4);
         assert_eq!(encs[0].name, "c2.exynos.h264.encoder");
         assert!(encs[0].hardware);
         assert!(encs[0].low_latency);
+        assert_eq!(encs[0].tier, "hw");
         assert_eq!((encs[0].width_align, encs[0].height_align), (16, 16));
         assert_eq!((encs[0].max_width, encs[0].max_height), (3840, 2160));
         assert_eq!(encs[1].name, "c2.mtk.hevc.encoder");
+        assert_eq!(encs[1].tier, "hw");
         assert_eq!((encs[1].width_align, encs[1].height_align), (64, 32));
         assert!(!encs[2].hardware);
+        assert_eq!(encs[2].tier, "inproc_sw");
+        assert!(!encs[3].hardware);
+        assert_eq!(encs[3].tier, "ipc_sw");
     }
 }

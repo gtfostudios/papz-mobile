@@ -28,6 +28,10 @@ pub struct VirtualDisplaySpec {
     pub height: u32,
     pub density_dpi: u32,
     pub name: String,
+    /// Enable Android 17+ (API 37+) freeform Desktop Windowing mode (`1 << 17`, omitting
+    /// `OWN_CONTENT_ONLY` and `SHOULD_SHOW_SYSTEM_DECORATIONS`).
+    #[serde(default)]
+    pub desktop_mode: bool,
 }
 
 /// Encoding and display parameters for a hardware-accelerated live video stream.

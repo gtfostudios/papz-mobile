@@ -13,8 +13,9 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use mcp::{run_stdio_server, McpCapabilities, McpMode};
 use papz_mobile_adb::{
-    audit_artifact, AdbClient, ApkAuditReport, ArtifactKind, AuditSeverity, AudioUsage,
-    DetailedCrashEntry,
+    audit_artifact, parse_encoders_response, AdbClient, ApkAuditReport, ArtifactKind,
+    AuditSeverity, AudioUsage, DetailedCrashEntry, HardwareEncoderInfo, HwProbeReport, InputMode,
+    UhidKind,
 };
 use papz_mobile_core::clearinghouse::validate_tab_name;
 use papz_mobile_core::{
@@ -205,8 +206,12 @@ enum Commands {
         #[arg(long, default_value = "core")]
         caps: String,
     },
-    /// Verify ADB daemon connectivity, active config, and attached dev devices
-    Doctor,
+    /// Verify ADB daemon connectivity, active config, and attached dev devices (pass `--hw-report` for hardware/SoC/Android 18 diagnostics)
+    Doctor {
+        /// Probe attached Android/iOS hardware encoders, /dev/uhid, OLED power, Android 18 hooks, and emit a privacy-safe COMPATIBILITY.md row
+        #[arg(long)]
+        hw_report: bool,
+    },
     /// List connected Android (USB, Wireless ADB, Emulator) and iOS (Simulator, USB) devices
     Devices,
     /// Manage `adb reverse` TCP dev-server tunnels (`device 127.0.0.1:<port> -> host 127.0.0.1:<local>`)
@@ -433,6 +438,9 @@ enum Commands {
         test_tag: Option<String>,
         #[arg(long)]
         long_press_ms: Option<u32>,
+        /// Input injection mode: `auto` (SDK with automatic /dev/uhid fallback), `sdk`, or `uhid`
+        #[arg(long, default_value = "auto")]
+        input_mode: String,
         /// Target Android package for Clearing House virtual display slot isolation
         #[arg(long)]
         package: Option<String>,
@@ -850,6 +858,22 @@ enum Commands {
         #[command(subcommand)]
         action: VdisplayAction,
     },
+    /// Toggle physical OLED/LCD panel power (`off` keeps streaming active with crash-proof restore)
+    ScreenPower {
+        /// Target display panel power state: `off` or `on`
+        state: String,
+    },
+    /// Reset Android display idle sleep timer without injecting synthetic touch or key events
+    KeepActive {
+        /// Optional Android display ID (defaults to Display 0)
+        #[arg(long)]
+        display_id: Option<u32>,
+    },
+    /// Kernel `/dev/uhid` virtual USB HID input control (`probe`, `tap`, `key`, `leds`)
+    Uhid {
+        #[command(subcommand)]
+        action: UhidAction,
+    },
     /// Capture a hardware MediaCodec H.264 instant replay (`.mp4` or `--trace` `.papztrace` bundle)
     Replay {
         /// Capture duration in seconds (default 5)
@@ -1251,6 +1275,9 @@ enum VdisplayAction {
         /// Optional display name label
         #[arg(long)]
         name: Option<String>,
+        /// Enable Android 17+ (API 37+) freeform Desktop Windowing mode (`1 << 17`)
+        #[arg(long)]
+        desktop_mode: bool,
     },
     /// Resize an existing virtual display to a new `WxH@DPI` geometry
     Resize {
@@ -1266,6 +1293,38 @@ enum VdisplayAction {
     },
     /// List active helper-managed virtual displays
     List,
+}
+
+#[derive(Debug, Subcommand)]
+enum UhidAction {
+    /// Probe whether kernel `/dev/uhid` is accessible under ADB shell UID
+    Probe,
+    /// Inject a multi-touch tap via `/dev/uhid` digitizer (bypasses OEM INJECT_EVENTS blocks)
+    Tap {
+        /// X coordinate in device pixels
+        x: i32,
+        /// Y coordinate in device pixels
+        y: i32,
+        /// Press duration in milliseconds
+        #[arg(long, default_value_t = 25)]
+        duration_ms: u32,
+        /// Optional Android display ID (API 35+ port-to-display association)
+        #[arg(long)]
+        display_id: Option<u32>,
+    },
+    /// Send a USB HID boot keyboard usage code via `/dev/uhid` (e.g. `4` for 'a', `40` for Enter)
+    Key {
+        /// USB HID Keyboard Usage ID (0..=101)
+        usage: u8,
+        /// USB HID modifier bitmask (bit0=LCtrl, bit1=LShift, bit2=LAlt, bit3=LGui)
+        #[arg(long, default_value_t = 0)]
+        mods: u8,
+        /// Optional Android display ID (API 35+ port-to-display association)
+        #[arg(long)]
+        display_id: Option<u32>,
+    },
+    /// Read current virtual keyboard LED state (`UHID_OUTPUT`: NumLock/CapsLock/ScrollLock)
+    Leds,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2264,7 +2323,7 @@ async fn run_cli_command(
     config_source_path: Option<&PathBuf>,
 ) -> Result<()> {
     match command {
-        Commands::Doctor => {
+        Commands::Doctor { hw_report } => {
             let ver = sess.adb.server_version().await.ok();
             let ios_report = sess.diagnose_ios().await;
             let devices = sess.list_all_devices().await.unwrap_or_default();
@@ -2272,39 +2331,80 @@ async fn run_cli_command(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "defaults".to_string());
             let adb_addr = sess.adb.addr();
-            match mode {
-                OutputMode::Json => println!(
-                    "{}",
-                    serde_json::to_string_pretty(&build_doctor_json(
-                        &adb_addr,
-                        ver,
-                        &ios_report,
-                        &cfg_src,
-                        sess.policy.read_only,
-                        &devices,
-                    ))?
-                ),
-                OutputMode::Ai => print!(
-                    "{}",
-                    format_doctor_ai(
-                        &adb_addr,
-                        ver,
-                        &ios_report,
-                        sess.policy.read_only,
-                        &devices,
-                    )
-                ),
-                OutputMode::Human => print!(
-                    "{}",
-                    format_doctor_human(
-                        &adb_addr,
-                        ver,
-                        &ios_report,
-                        &cfg_src,
-                        sess.policy.read_only,
-                        &devices,
-                    )
-                ),
+            if hw_report {
+                let hw_entries = collect_android_hw_reports(sess, &devices).await;
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&build_doctor_hw_json(
+                            &adb_addr,
+                            ver,
+                            &ios_report,
+                            &cfg_src,
+                            sess.policy.read_only,
+                            &devices,
+                            &hw_entries,
+                        ))?
+                    ),
+                    OutputMode::Ai => print!(
+                        "{}",
+                        format_doctor_hw_ai(
+                            &adb_addr,
+                            ver,
+                            &ios_report,
+                            sess.policy.read_only,
+                            &devices,
+                            &hw_entries,
+                        )
+                    ),
+                    OutputMode::Human => print!(
+                        "{}",
+                        format_doctor_hw_human(
+                            &adb_addr,
+                            ver,
+                            &ios_report,
+                            &cfg_src,
+                            sess.policy.read_only,
+                            &devices,
+                            &hw_entries,
+                        )
+                    ),
+                }
+            } else {
+                match mode {
+                    OutputMode::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&build_doctor_json(
+                            &adb_addr,
+                            ver,
+                            &ios_report,
+                            &cfg_src,
+                            sess.policy.read_only,
+                            &devices,
+                        ))?
+                    ),
+                    OutputMode::Ai => print!(
+                        "{}",
+                        format_doctor_ai(
+                            &adb_addr,
+                            ver,
+                            &ios_report,
+                            sess.policy.read_only,
+                            &devices,
+                        )
+                    ),
+                    OutputMode::Human => print!(
+                        "{}",
+                        format_doctor_human(
+                            &adb_addr,
+                            ver,
+                            &ios_report,
+                            &cfg_src,
+                            sess.policy.read_only,
+                            &devices,
+                        )
+                    ),
+                }
             }
         }
         Commands::Devices => {
@@ -2649,44 +2749,79 @@ async fn run_cli_command(
             y,
             test_tag,
             long_press_ms,
+            input_mode,
             package: _,
         } => {
-            let (target_label, (tx, ty)) = if let Some(tag) = test_tag {
-                if target.is_some() || y.is_some() {
-                    bail!("cannot combine --test-tag with positional target/coordinates");
-                }
-                let sel = UiSelector {
-                    test_tag: Some(tag.clone()),
-                    ..UiSelector::default()
-                };
-                let coords = sess
-                    .tap_ex(None, None, Some(&sel), None, false, long_press_ms)
-                    .await?;
-                (format!("test_tag:{tag}"), coords)
-            } else {
+            let parsed_input_mode = InputMode::from_str(&input_mode)?;
+            if parsed_input_mode == InputMode::Uhid {
                 let target_str = target.ok_or_else(|| {
-                    anyhow::anyhow!("tap requires a target ref, (x, y) coordinates, or --test-tag")
+                    anyhow::anyhow!("tap --input-mode uhid requires numeric X and Y coordinates")
                 })?;
-                let coords = if let Some(y_coord) = y {
-                    let x_coord = target_str.parse::<i32>().map_err(|_| {
+                let y_coord = y.ok_or_else(|| {
+                    anyhow::anyhow!("tap --input-mode uhid requires numeric Y coordinate")
+                })?;
+                let x_coord = target_str.parse::<i32>().map_err(|_| {
+                    anyhow::anyhow!("expected numeric X coordinate, got {target_str:?}")
+                })?;
+                let dev = sess.active_device(None).await?;
+                let (w, h) = dev.screen_size().await.unwrap_or((1080, 1920));
+                let nx = ((x_coord.max(0) as f64 / w.max(1) as f64) * 32_767.0)
+                    .round()
+                    .clamp(0.0, 32_767.0) as u16;
+                let ny = ((y_coord.max(0) as f64 / h.max(1) as f64) * 32_767.0)
+                    .round()
+                    .clamp(0.0, 32_767.0) as u16;
+                let disp = sess.active_display_id();
+                dev.uhid_open(9001, UhidKind::Touch, disp).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                dev.uhid_touch_tap(9001, nx, ny, long_press_ms.unwrap_or(25))
+                    .await?;
+                print_simple(
+                    mode,
+                    "tap",
+                    &format!("tapped ({x_coord},{y_coord}) via /dev/uhid"),
+                    json!({ "target": target_str, "x": x_coord, "y": y_coord, "input_mode": "uhid" }),
+                )?;
+            } else {
+                let (target_label, (tx, ty)) = if let Some(tag) = test_tag {
+                    if target.is_some() || y.is_some() {
+                        bail!("cannot combine --test-tag with positional target/coordinates");
+                    }
+                    let sel = UiSelector {
+                        test_tag: Some(tag.clone()),
+                        ..UiSelector::default()
+                    };
+                    let coords = sess
+                        .tap_ex(None, None, Some(&sel), None, false, long_press_ms)
+                        .await?;
+                    (format!("test_tag:{tag}"), coords)
+                } else {
+                    let target_str = target.ok_or_else(|| {
                         anyhow::anyhow!(
-                            "expected numeric X coordinate before Y ({y_coord}), got {target_str:?}"
+                            "tap requires a target ref, (x, y) coordinates, or --test-tag"
                         )
                     })?;
-                    sess.tap(None, None, Some((x_coord, y_coord)), long_press_ms)
-                        .await?
-                } else {
-                    sess.tap(None, Some(&target_str), None, long_press_ms)
-                        .await?
+                    let coords = if let Some(y_coord) = y {
+                        let x_coord = target_str.parse::<i32>().map_err(|_| {
+                            anyhow::anyhow!(
+                                "expected numeric X coordinate before Y ({y_coord}), got {target_str:?}"
+                            )
+                        })?;
+                        sess.tap(None, None, Some((x_coord, y_coord)), long_press_ms)
+                            .await?
+                    } else {
+                        sess.tap(None, Some(&target_str), None, long_press_ms)
+                            .await?
+                    };
+                    (target_str, coords)
                 };
-                (target_str, coords)
-            };
-            print_simple(
-                mode,
-                "tap",
-                &format!("tapped ({tx},{ty})"),
-                json!({ "target": target_label, "x": tx, "y": ty }),
-            )?;
+                print_simple(
+                    mode,
+                    "tap",
+                    &format!("tapped ({tx},{ty})"),
+                    json!({ "target": target_label, "x": tx, "y": ty, "input_mode": parsed_input_mode.to_string() }),
+                )?;
+            }
         }
         Commands::Type {
             text,
@@ -4513,12 +4648,121 @@ async fn run_cli_command(
                 }
             }
         },
+        Commands::ScreenPower { state } => {
+            let on = match state.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" => true,
+                "off" | "0" | "false" => false,
+                other => bail!("invalid screen-power state {other:?}; expected `on` or `off`"),
+            };
+            let dev = sess.active_device(None).await?;
+            dev.set_display_power(on).await?;
+            print_simple(
+                mode,
+                "screen-power",
+                &format!(
+                    "physical display power set to {}",
+                    if on { "on" } else { "off" }
+                ),
+                json!({ "ok": true, "power_on": on }),
+            )?;
+        }
+        Commands::KeepActive { display_id } => {
+            let dev = sess.active_device(None).await?;
+            dev.keep_active(display_id).await?;
+            print_simple(
+                mode,
+                "keep-active",
+                &format!(
+                    "display {} activity timer refreshed",
+                    display_id.unwrap_or(0)
+                ),
+                json!({ "ok": true, "display_id": display_id.unwrap_or(0) }),
+            )?;
+        }
+        Commands::Uhid { action } => {
+            let dev = sess.active_device(None).await?;
+            match action {
+                UhidAction::Probe => {
+                    let (avail, count) = dev.uhid_probe().await?;
+                    print_simple(
+                        mode,
+                        "uhid-probe",
+                        &format!("/dev/uhid available={avail} active_devices={count}"),
+                        json!({ "ok": true, "available": avail, "active_devices": count }),
+                    )?;
+                }
+                UhidAction::Tap {
+                    x,
+                    y,
+                    duration_ms,
+                    display_id,
+                } => {
+                    let (w, h) = dev.screen_size().await.unwrap_or((1080, 1920));
+                    let nx = ((x.max(0) as f64 / w.max(1) as f64) * 32_767.0)
+                        .round()
+                        .clamp(0.0, 32_767.0) as u16;
+                    let ny = ((y.max(0) as f64 / h.max(1) as f64) * 32_767.0)
+                        .round()
+                        .clamp(0.0, 32_767.0) as u16;
+                    dev.uhid_open(9001, UhidKind::Touch, display_id).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    dev.uhid_touch_tap(9001, nx, ny, duration_ms).await?;
+                    print_simple(
+                        mode,
+                        "uhid-tap",
+                        &format!("tapped ({x},{y}) [norm {nx},{ny}] via /dev/uhid"),
+                        json!({ "ok": true, "x": x, "y": y, "norm_x": nx, "norm_y": ny }),
+                    )?;
+                }
+                UhidAction::Key {
+                    usage,
+                    mods,
+                    display_id,
+                } => {
+                    dev.uhid_open(9002, UhidKind::Keyboard, display_id).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    dev.uhid_key(9002, usage, mods).await?;
+                    let leds = dev.uhid_leds(9002).await.unwrap_or(0);
+                    print_simple(
+                        mode,
+                        "uhid-key",
+                        &format!("sent HID usage={usage} mods={mods} (leds=0x{leds:02x})"),
+                        json!({ "ok": true, "usage": usage, "mods": mods, "leds": leds }),
+                    )?;
+                }
+                UhidAction::Leds => {
+                    let leds = dev.uhid_leds(9002).await.unwrap_or(0);
+                    print_simple(
+                        mode,
+                        "uhid-leds",
+                        &format!(
+                            "leds=0x{leds:02x} (num={} caps={} scroll={})",
+                            (leds & 1) != 0,
+                            (leds & 2) != 0,
+                            (leds & 4) != 0
+                        ),
+                        json!({
+                            "ok": true,
+                            "mask": leds,
+                            "num_lock": (leds & 1) != 0,
+                            "caps_lock": (leds & 2) != 0,
+                            "scroll_lock": (leds & 4) != 0
+                        }),
+                    )?;
+                }
+            }
+        }
         Commands::Vdisplay { action } => match action {
-            VdisplayAction::Create { spec, name } => {
+            VdisplayAction::Create {
+                spec,
+                name,
+                desktop_mode,
+            } => {
                 let mut parsed = parse_virtual_display_spec(&spec)?;
                 if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
                     parsed.name = n;
                 }
+                parsed.desktop_mode = desktop_mode;
                 let id = sess.create_virtual_display(None, &parsed, true).await?;
                 match mode {
                     OutputMode::Json => println!(
@@ -4529,20 +4773,22 @@ async fn run_cli_command(
                             "width": parsed.width,
                             "height": parsed.height,
                             "density_dpi": parsed.density_dpi,
-                            "name": parsed.name
+                            "name": parsed.name,
+                            "desktop_mode": parsed.desktop_mode
                         }))?
                     ),
                     OutputMode::Ai => println!(
-                        "@papz-mobile cmd=vdisplay-create ok=true id={} w={} h={} dpi={} name={}",
+                        "@papz-mobile cmd=vdisplay-create ok=true id={} w={} h={} dpi={} desktop_mode={} name={}",
                         id,
                         parsed.width,
                         parsed.height,
                         parsed.density_dpi,
+                        parsed.desktop_mode,
                         sanitize_field(&parsed.name)
                     ),
                     OutputMode::Human => println!(
-                        "Created virtual display id={} ({}x{}@{} dpi, name={})",
-                        id, parsed.width, parsed.height, parsed.density_dpi, parsed.name
+                        "Created virtual display id={} ({}x{}@{} dpi, desktop_mode={}, name={})",
+                        id, parsed.width, parsed.height, parsed.density_dpi, parsed.desktop_mode, parsed.name
                     ),
                 }
             }
@@ -5760,7 +6006,7 @@ fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)
         | Commands::DumpConfig
         | Commands::ApkAudit { .. }
         | Commands::ServeApk { .. }
-        | Commands::Doctor
+        | Commands::Doctor { .. }
         | Commands::Devices
         | Commands::Discover { .. }
         | Commands::PairApp { .. }
@@ -5882,7 +6128,10 @@ fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)
         | Commands::Camera { .. }
         | Commands::Simulate { .. }
         | Commands::Network { .. }
-        | Commands::Vdisplay { .. } => Some(("settings", None)),
+        | Commands::Vdisplay { .. }
+        | Commands::ScreenPower { .. }
+        | Commands::KeepActive { .. }
+        | Commands::Uhid { .. } => Some(("settings", None)),
     }
 }
 
@@ -10170,6 +10419,336 @@ fn sanitize_field(raw: &str) -> String {
         .to_string()
 }
 
+#[derive(Debug, Clone)]
+struct AndroidHwReportEntry {
+    serial: String,
+    transport: String,
+    probe: Option<HwProbeReport>,
+    encoders: Vec<HardwareEncoderInfo>,
+    memory_limiter_status: Option<String>,
+    error: Option<String>,
+}
+
+async fn collect_android_hw_reports(
+    sess: &MobileSession,
+    devices: &[papz_mobile_core::DeviceInfo],
+) -> Vec<AndroidHwReportEntry> {
+    let mut out = Vec::new();
+    for d in devices {
+        if d.platform != Platform::Android || d.state != DeviceState::Online {
+            continue;
+        }
+        let dev = sess.adb.device(&d.serial);
+        match dev.hw_probe().await {
+            Ok(probe) => {
+                let raw_enc = probe.encoders.join("\n");
+                let encoders = parse_encoders_response(&raw_enc);
+                // On Android 18+ (API 38+), also probe cgroup v2 background memory limiter status.
+                let memory_limiter_status = if probe.api >= 38 {
+                    dev.exec_text("am memory-limiter status")
+                        .await
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                out.push(AndroidHwReportEntry {
+                    serial: d.serial.clone(),
+                    transport: d.transport.to_string(),
+                    probe: Some(probe),
+                    encoders,
+                    memory_limiter_status,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                out.push(AndroidHwReportEntry {
+                    serial: d.serial.clone(),
+                    transport: d.transport.to_string(),
+                    probe: None,
+                    encoders: Vec::new(),
+                    memory_limiter_status: None,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn summarize_hw_codecs(encoders: &[HardwareEncoderInfo]) -> String {
+    let has_hw = |mime: &str| {
+        encoders
+            .iter()
+            .any(|e| e.hardware && e.mime.eq_ignore_ascii_case(mime))
+    };
+    let mut codecs = Vec::new();
+    if has_hw("video/avc") {
+        codecs.push("H.264");
+    }
+    if has_hw("video/hevc") {
+        codecs.push("HEVC");
+    }
+    if has_hw("video/av01") {
+        codecs.push("AV1");
+    }
+    if has_hw("video/vvc") {
+        codecs.push("VVC");
+    }
+    if codecs.is_empty() {
+        "SW only".to_string()
+    } else {
+        codecs.join(", ")
+    }
+}
+
+/// Formats a privacy-safe Markdown row suitable for pasting directly into `COMPATIBILITY.md`
+/// (contains zero serial numbers, LAN IPs, or personal identifiers).
+fn format_android_compat_row(probe: &HwProbeReport, encoders: &[HardwareEncoderInfo]) -> String {
+    let device_label = format!("{} {}", probe.brand.trim(), probe.model.trim())
+        .trim()
+        .to_string();
+    let soc_label = if !probe.soc_model.is_empty() {
+        if !probe.soc_manufacturer.is_empty() {
+            format!("{} {}", probe.soc_manufacturer.trim(), probe.soc_model.trim())
+        } else {
+            probe.soc_model.trim().to_string()
+        }
+    } else if !probe.hardware.is_empty() {
+        probe.hardware.trim().to_string()
+    } else {
+        probe.board.trim().to_string()
+    };
+    let os_label = format!("Android {} (API {})", probe.release.trim(), probe.api);
+    let codecs = summarize_hw_codecs(encoders);
+    let yn = |b: bool| if b { "Yes" } else { "No" };
+    format!(
+        "| {device_label} | {soc_label} | {os_label} | {codecs} | {} | {} | {} | {} |",
+        yn(probe.uhid_available),
+        yn(probe.display_power_available),
+        yn(probe.display_window_listener_available),
+        yn(probe.android18_lockfree_mq_safe)
+    )
+}
+
+fn format_ios_compat_row(ios: &IosDoctorReport) -> Option<String> {
+    let h = &ios.layer4_runner_health;
+    if !h.reachable {
+        return None;
+    }
+    let model = h.product_type.as_deref().unwrap_or("iOS Device");
+    let os = h
+        .os_version
+        .as_deref()
+        .map(|v| format!("iOS/iPadOS {v}"))
+        .unwrap_or_else(|| "iOS/iPadOS".to_string());
+    let mem_note = if h.memory_constrained {
+        "Constrained (<3 GiB)"
+    } else {
+        "Standard"
+    };
+    Some(format!(
+        "| Apple {model} | Apple Silicon / A-series | {os} | Hardware JPEG/HEIC | N/A | N/A | N/A | {mem_note} |"
+    ))
+}
+
+fn build_doctor_hw_json(
+    adb_addr: &str,
+    adb_proto: Option<u32>,
+    ios: &IosDoctorReport,
+    cfg_src: &str,
+    read_only: bool,
+    devices: &[papz_mobile_core::DeviceInfo],
+    hw_entries: &[AndroidHwReportEntry],
+) -> serde_json::Value {
+    let mut base = build_doctor_json(adb_addr, adb_proto, ios, cfg_src, read_only, devices);
+    let mut compat_rows = Vec::new();
+    let android_reports: Vec<serde_json::Value> = hw_entries
+        .iter()
+        .map(|e| {
+            let row = e
+                .probe
+                .as_ref()
+                .map(|p| format_android_compat_row(p, &e.encoders));
+            if let Some(r) = row.clone() {
+                compat_rows.push(r);
+            }
+            json!({
+                "serial": e.serial,
+                "transport": e.transport,
+                "probe": e.probe,
+                "encoders": e.encoders,
+                "hw_codecs_summary": summarize_hw_codecs(&e.encoders),
+                "memory_limiter_status": e.memory_limiter_status,
+                "compatibility_markdown_row": row,
+                "error": e.error
+            })
+        })
+        .collect();
+    if let Some(ios_row) = format_ios_compat_row(ios) {
+        compat_rows.push(ios_row);
+    }
+    if let Some(map) = base.as_object_mut() {
+        map.insert(
+            "hw_report".to_string(),
+            json!({
+                "android": android_reports,
+                "compatibility_markdown_header": "| Device | SoC | OS | HW Video Codecs | /dev/uhid | OLED Power | DisplayWinMon | API 38 Ready |",
+                "compatibility_markdown_rows": compat_rows
+            }),
+        );
+    }
+    base
+}
+
+fn format_doctor_hw_ai(
+    adb_addr: &str,
+    adb_proto: Option<u32>,
+    ios: &IosDoctorReport,
+    read_only: bool,
+    devices: &[papz_mobile_core::DeviceInfo],
+    hw_entries: &[AndroidHwReportEntry],
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = format_doctor_ai(adb_addr, adb_proto, ios, read_only, devices);
+    let _ = writeln!(
+        out,
+        "#hw_report[{}/{}]\tserial\tdevice\tsoc\tapi\thw_codecs\tuhid\toled_power\tdisp_mon\tdesktop_mode\tinproc_codecs",
+        hw_entries.len(),
+        hw_entries.len()
+    );
+    for e in hw_entries {
+        if let Some(p) = e.probe.as_ref() {
+            let dev_name = format!("{} {}", p.brand, p.model);
+            let soc = if !p.soc_model.is_empty() {
+                p.soc_model.as_str()
+            } else {
+                p.hardware.as_str()
+            };
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                sanitize_field(&e.serial),
+                sanitize_field(&dev_name),
+                sanitize_field(soc),
+                p.api,
+                sanitize_field(&summarize_hw_codecs(&e.encoders)),
+                p.uhid_available,
+                p.display_power_available,
+                p.display_window_listener_available,
+                p.desktop_mode_flag_supported,
+                p.inproc_codecs.len()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{}\tERROR\t{}\t-\t-\tfalse\tfalse\tfalse\tfalse\t0",
+                sanitize_field(&e.serial),
+                sanitize_field(e.error.as_deref().unwrap_or("probe_failed"))
+            );
+        }
+    }
+    out
+}
+
+fn format_doctor_hw_human(
+    adb_addr: &str,
+    adb_proto: Option<u32>,
+    ios: &IosDoctorReport,
+    cfg_src: &str,
+    read_only: bool,
+    devices: &[papz_mobile_core::DeviceInfo],
+    hw_entries: &[AndroidHwReportEntry],
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = format_doctor_human(adb_addr, adb_proto, ios, cfg_src, read_only, devices);
+    let _ = writeln!(out, "\n  hardware diagnostic report (--hw-report):");
+    if hw_entries.is_empty() {
+        let _ = writeln!(out, "    (no online Android devices probed)");
+    }
+    let mut rows = Vec::new();
+    for e in hw_entries {
+        if let Some(p) = e.probe.as_ref() {
+            let soc = if !p.soc_model.is_empty() {
+                format!("{} {}", p.soc_manufacturer, p.soc_model)
+            } else {
+                p.hardware.clone()
+            };
+            let _ = writeln!(
+                out,
+                "    - {} ({} {}, SoC={}, Android {} / API {}, ABI={}, uid={}, helper=v{})",
+                e.serial, p.brand, p.model, soc.trim(), p.release, p.api, p.abi, p.uid, p.helper_version
+            );
+            let _ = writeln!(
+                out,
+                "      hooks: uhid={} oled_power={} display_control={} power_mgr={} display_win_mon={} desktop_mode={} voice_comm={}",
+                p.uhid_available,
+                p.display_power_available,
+                p.display_control_available,
+                p.power_manager_available,
+                p.display_window_listener_available,
+                p.desktop_mode_flag_supported,
+                p.audio_voice_comm_supported
+            );
+            let _ = writeln!(
+                out,
+                "      codecs: {} (total encoders={}, android18_inproc={})",
+                summarize_hw_codecs(&e.encoders),
+                e.encoders.len(),
+                p.inproc_codecs.len()
+            );
+            for enc in &e.encoders {
+                if enc.hardware || enc.tier == "inproc_sw" {
+                    let _ = writeln!(
+                        out,
+                        "        * [{}] {} ({}) align={}x{} max={}x{} low_latency={}",
+                        enc.tier,
+                        enc.name,
+                        enc.mime,
+                        enc.width_align,
+                        enc.height_align,
+                        enc.max_width,
+                        enc.max_height,
+                        enc.low_latency
+                    );
+                }
+            }
+            if let Some(ml) = e.memory_limiter_status.as_deref() {
+                let _ = writeln!(out, "      android18_memory_limiter: {ml}");
+            }
+            rows.push(format_android_compat_row(p, &e.encoders));
+        } else {
+            let _ = writeln!(
+                out,
+                "    - {}: probe error: {}",
+                e.serial,
+                e.error.as_deref().unwrap_or("unknown")
+            );
+        }
+    }
+    if let Some(ios_row) = format_ios_compat_row(ios) {
+        rows.push(ios_row);
+    }
+    if !rows.is_empty() {
+        let _ = writeln!(out, "\n  COMPATIBILITY.md rows (privacy-safe, copy-paste ready):");
+        let _ = writeln!(
+            out,
+            "    | Device | SoC | OS | HW Video Codecs | /dev/uhid | OLED Power | DisplayWinMon | API 38 Ready |"
+        );
+        let _ = writeln!(
+            out,
+            "    | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+        );
+        for r in rows {
+            let _ = writeln!(out, "    {r}");
+        }
+    }
+    out
+}
+
 fn build_doctor_json(
     adb_addr: &str,
     adb_proto: Option<u32>,
@@ -11304,14 +11883,61 @@ mod tests {
                 target,
                 y,
                 test_tag,
+                input_mode,
                 ..
             } => {
                 assert!(target.is_none());
                 assert!(y.is_none());
                 assert_eq!(test_tag.as_deref(), Some("login_submit"));
+                assert_eq!(input_mode, "auto");
             }
             other => panic!("unexpected tap --test-tag parse: {other:?}"),
         }
+
+        match parse_cli_on_large_stack(&["papz-mobile", "doctor", "--hw-report"]) {
+            Commands::Doctor { hw_report } => assert!(hw_report),
+            other => panic!("unexpected doctor --hw-report parse: {other:?}"),
+        }
+
+        match parse_cli_on_large_stack(&[
+            "papz-mobile",
+            "vdisplay",
+            "create",
+            "1280x800@240",
+            "--desktop-mode",
+        ]) {
+            Commands::Vdisplay {
+                action: VdisplayAction::Create { desktop_mode, .. },
+            } => assert!(desktop_mode),
+            other => panic!("unexpected vdisplay create --desktop-mode parse: {other:?}"),
+        }
+
+        let probe = HwProbeReport {
+            ok: true,
+            helper_version: "0.6.0".to_string(),
+            brand: "google".to_string(),
+            model: "Pixel 8a".to_string(),
+            soc_manufacturer: "Google".to_string(),
+            soc_model: "Tensor G3".to_string(),
+            api: 38,
+            release: "18".to_string(),
+            uhid_available: true,
+            display_power_available: true,
+            display_window_listener_available: true,
+            android18_lockfree_mq_safe: true,
+            encoders: vec![
+                "video/avc|c2.exynos.h264.encoder|hw=1|align=16x16|max=3840x2160|low_latency=1|tier=hw".to_string(),
+                "video/hevc|c2.exynos.hevc.encoder|hw=1|align=16x16|max=3840x2160|low_latency=1|tier=hw".to_string(),
+            ],
+            ..HwProbeReport::default()
+        };
+        let encs = parse_encoders_response(&probe.encoders.join("\n"));
+        let row = format_android_compat_row(&probe, &encs);
+        assert!(row.contains("google Pixel 8a"));
+        assert!(row.contains("Google Tensor G3"));
+        assert!(row.contains("Android 18 (API 38)"));
+        assert!(row.contains("H.264, HEVC"));
+        assert!(row.contains("| Yes | Yes | Yes | Yes |"));
 
         match parse_cli_on_large_stack(&[
             "papz-mobile",

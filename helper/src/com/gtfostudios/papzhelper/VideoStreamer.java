@@ -15,18 +15,31 @@ import android.media.MediaFormat;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.Parcel;
+import android.os.RemoteException;
+import android.system.Os;
 import android.view.Display;
 import android.view.Surface;
 
 import java.io.ByteArrayOutputStream;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Hardware {@link MediaCodec} H.264 Annex-B video streaming server listening on
@@ -57,9 +70,14 @@ final class VideoStreamer {
     private static final byte FLAG_STREAM_INFO  = 0x04;
     private static final byte CODEC_H264_ANNEXB = 0x01;
     private static final byte CODEC_HEVC_ANNEXB = 0x02;
+    private static final byte CODEC_AV1         = 0x03;
 
-    private static final float[] DOWNSIZE_LADDER = new float[] { 1.0f, 0.75f, 0.5f };
-    private static final int MAX_RECONFIGURE_RETRIES = 3;
+    private static final String TIER_HW = "hw";
+    private static final String TIER_INPROC_SW = "inproc_sw";
+    private static final String TIER_IPC_SW = "ipc_sw";
+
+    private static final int[] DOWNSIZE_WIDTH_LADDER = new int[] { 2560, 1920, 1600, 1280, 1024, 800, 640 };
+    private static final int MAX_RECONFIGURE_RETRIES = 6;
 
     private static final Object STATE_LOCK = new Object();
     private static volatile boolean serverRunning;
@@ -86,10 +104,22 @@ final class VideoStreamer {
         int bitrateBps,
         String codecReq
     ) throws Exception {
+        start(ctx, displayId, maxWidth, maxFps, bitrateBps, codecReq, null);
+    }
+
+    static void start(
+        Context ctx,
+        int displayId,
+        int maxWidth,
+        int maxFps,
+        int bitrateBps,
+        String codecReq,
+        String codecOptions
+    ) throws Exception {
         synchronized (STATE_LOCK) {
             stopLocked();
             ensureServerSocketLocked();
-            Session session = new Session(ctx, displayId, maxWidth, maxFps, bitrateBps, codecReq);
+            Session session = new Session(ctx, displayId, maxWidth, maxFps, bitrateBps, codecReq, codecOptions);
             session.start();
             activeSession = session;
         }
@@ -105,9 +135,9 @@ final class VideoStreamer {
     }
 
     /**
-     * Enumerates available video encoders (hardware-first) with exact alignment, max bounds,
-     * and API 30+ low-latency capability flags so host auto-tuners can pick optimal settings.
-     * Format per line: {@code mime|name|hw=1/0|align=WxH|max=WxH|low_latency=1/0}
+     * Enumerates available video encoders (hardware-first, 3-tier classified for Android 18
+     * in-process codecs) with exact alignment, max bounds, and API 30+ low-latency capability flags.
+     * Format per line: {@code mime|name|hw=1/0|align=WxH|max=WxH|low_latency=1/0|tier=hw|inproc_sw|ipc_sw}
      */
     static String listHardwareEncoders() {
         StringBuilder sb = new StringBuilder();
@@ -116,12 +146,14 @@ final class VideoStreamer {
             String[] targetMimes = new String[] {
                 MediaFormat.MIMETYPE_VIDEO_AVC,
                 MediaFormat.MIMETYPE_VIDEO_HEVC,
-                "video/av01"
+                "video/av01",
+                "video/vvc"
             };
             for (MediaCodecInfo info : list.getCodecInfos()) {
                 if (!info.isEncoder()) continue;
                 String name = info.getName();
-                boolean hw = isHardwareCodec(info);
+                String tier = classifyCodecTier(info);
+                boolean hw = TIER_HW.equals(tier);
                 for (String mime : targetMimes) {
                     if (!supportsMime(info, mime)) continue;
                     int alignW = 16;
@@ -152,11 +184,47 @@ final class VideoStreamer {
                         .append("|hw=").append(hw ? 1 : 0)
                         .append("|align=").append(alignW).append('x').append(alignH)
                         .append("|max=").append(maxW).append('x').append(maxH)
-                        .append("|low_latency=").append(lowLat ? 1 : 0);
+                        .append("|low_latency=").append(lowLat ? 1 : 0)
+                        .append("|tier=").append(tier);
                 }
             }
         } catch (Throwable ignored) {}
         return sb.toString();
+    }
+
+    /**
+     * Returns all Android 18+ in-process sandboxed Codec 2.0 names ({@code c2.android.inproc.*})
+     * present on the device (audio or video, encoders or decoders) for {@code HW_PROBE}.
+     */
+    static List<String> listInprocCodecs() {
+        List<String> out = new ArrayList<>();
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                String name = info.getName();
+                if (name != null && name.toLowerCase().startsWith("c2.android.inproc.")) {
+                    out.add(name);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    static boolean probeDisplayWindowListener() {
+        try {
+            Class.forName("android.view.IDisplayWindowListener");
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "window");
+            if (binder == null) return false;
+            Class<?> stubCls = Class.forName("android.view.IWindowManager$Stub");
+            Object iwm = stubCls.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            if (iwm == null) return false;
+            Class<?> iface = Class.forName("android.view.IDisplayWindowListener");
+            iwm.getClass().getMethod("registerDisplayWindowListener", iface);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static void stop() {
@@ -237,17 +305,64 @@ final class VideoStreamer {
     }
 
     private static final class ClientSink {
+        private final Object writeLock = new Object();
         final LocalSocket socket;
+        final FileDescriptor fd;
         final OutputStream out;
+        private final ByteBuffer headerBuf = ByteBuffer.allocateDirect(20);
 
         ClientSink(LocalSocket socket) throws IOException {
             this.socket = socket;
+            this.fd = socket.getFileDescriptor();
             this.out = socket.getOutputStream();
         }
 
-        synchronized void send(byte[] packet) throws IOException {
-            out.write(packet);
-            out.flush();
+        void send(byte[] packet) throws IOException {
+            synchronized (writeLock) {
+                out.write(packet);
+                out.flush();
+            }
+        }
+
+        /**
+         * Zero-copy packet emission directly from a {@link MediaCodec} output {@link ByteBuffer}
+         * via {@link Os#write(FileDescriptor, ByteBuffer)} without allocating a per-frame {@code byte[]}.
+         */
+        void sendZeroCopy(byte flags, byte codecId, long ptsUs, ByteBuffer payloadSlice) throws IOException {
+            int length = payloadSlice.remaining();
+            synchronized (writeLock) {
+                if (fd != null) {
+                    try {
+                        headerBuf.clear();
+                        headerBuf.put((byte) 'P').put((byte) 'M').put((byte) 'V').put((byte) '1');
+                        headerBuf.put(flags).put(codecId).put((byte) 0).put((byte) 0);
+                        headerBuf.putLong(ptsUs);
+                        headerBuf.putInt(length);
+                        headerBuf.flip();
+                        writeAllFd(fd, headerBuf);
+                        if (length > 0) {
+                            ByteBuffer dup = payloadSlice.slice();
+                            writeAllFd(fd, dup);
+                        }
+                        return;
+                    } catch (Throwable fdErr) {
+                        throw new IOException("Os.write PMV1 failed: " + fdErr.getMessage(), fdErr);
+                    }
+                }
+                byte[] copy = new byte[length];
+                payloadSlice.slice().get(copy);
+                out.write(buildPmv1Packet(flags, codecId, ptsUs, copy, 0, length));
+                out.flush();
+            }
+        }
+
+        private static void writeAllFd(FileDescriptor fd, ByteBuffer buf) throws Exception {
+            while (buf.hasRemaining()) {
+                int w = Os.write(fd, buf);
+                if (w <= 0) {
+                    throw new IOException("short write to video socket (0 bytes)");
+                }
+            }
         }
 
         void closeQuietly() {
@@ -259,33 +374,213 @@ final class VideoStreamer {
         final String name;
         final String mime;
         final byte codecId;
+        final String tier;
         final boolean isHardware;
         final int widthAlign;
         final int heightAlign;
         final int maxWidth;
         final int maxHeight;
         final boolean supportsLowLatency;
+        final MediaCodecInfo.VideoCapabilities videoCaps;
 
         EncoderSelection(
             String name,
             String mime,
             byte codecId,
-            boolean isHardware,
+            String tier,
             int widthAlign,
             int heightAlign,
             int maxWidth,
             int maxHeight,
-            boolean supportsLowLatency
+            boolean supportsLowLatency,
+            MediaCodecInfo.VideoCapabilities videoCaps
         ) {
             this.name = name;
             this.mime = mime;
             this.codecId = codecId;
-            this.isHardware = isHardware;
+            this.tier = tier;
+            this.isHardware = TIER_HW.equals(tier);
             this.widthAlign = widthAlign;
             this.heightAlign = heightAlign;
             this.maxWidth = maxWidth;
             this.maxHeight = maxHeight;
             this.supportsLowLatency = supportsLowLatency;
+            this.videoCaps = videoCaps;
+        }
+    }
+
+    /**
+     * Proactive display-change monitor: uses dynamic {@code IDisplayWindowListener} Binder proxy
+     * on API 34+ (working around broken {@code DisplayListener} callbacks on Android 14–18 without
+     * compile-time AIDL stubs or {@code AbstractMethodError}), falling back to
+     * {@code DisplayManagerGlobal.registerDisplayListener} on API 26–33.
+     */
+    private static final class DisplayMonitor {
+        interface Listener {
+            void onDisplayChanged(int displayId);
+        }
+
+        private static final String IDWL_DESCRIPTOR = "android.view.IDisplayWindowListener";
+        private static final long EVENT_FLAG_DISPLAY_CHANGED = 1L << 2;
+
+        private Object iwm;
+        private Object idwlProxy;
+        private Object dmg;
+        private Object dmgProxy;
+        private HandlerThread dmgThread;
+
+        static DisplayMonitor register(int watchDisplayId, Listener listener) {
+            DisplayMonitor mon = new DisplayMonitor();
+            if (Build.VERSION.SDK_INT >= 34 && mon.tryRegisterWindowListener(watchDisplayId, listener)) {
+                return mon;
+            }
+            mon.tryRegisterDisplayListener(watchDisplayId, listener);
+            return mon;
+        }
+
+        private boolean tryRegisterWindowListener(int watchDisplayId, Listener listener) {
+            try {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                IBinder binder = (IBinder) smCls.getMethod("getService", String.class).invoke(null, "window");
+                if (binder == null) return false;
+                Class<?> stubCls = Class.forName("android.view.IWindowManager$Stub");
+                Object wm = stubCls.getMethod("asInterface", IBinder.class).invoke(null, binder);
+                if (wm == null) return false;
+
+                Class<?> iface = Class.forName(IDWL_DESCRIPTOR);
+                Class<?> idwlStub = Class.forName(IDWL_DESCRIPTOR + "$Stub");
+                final int txAdded = reflectTxCode(idwlStub, "TRANSACTION_onDisplayAdded", IBinder.FIRST_CALL_TRANSACTION);
+                final int txConfig = reflectTxCode(idwlStub, "TRANSACTION_onDisplayConfigurationChanged", IBinder.FIRST_CALL_TRANSACTION + 1);
+                final int txRemoved = reflectTxCode(idwlStub, "TRANSACTION_onDisplayRemoved", IBinder.FIRST_CALL_TRANSACTION + 2);
+
+                final int target = Math.max(0, watchDisplayId);
+                final Binder listenerBinder = new Binder() {
+                    @Override
+                    protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                        if (code == INTERFACE_TRANSACTION) {
+                            if (reply != null) reply.writeString(IDWL_DESCRIPTOR);
+                            return true;
+                        }
+                        if (code == txConfig || code == txRemoved || code == txAdded) {
+                            try {
+                                data.enforceInterface(IDWL_DESCRIPTOR);
+                                int dispId = data.readInt();
+                                if (dispId == target && code == txConfig) {
+                                    listener.onDisplayChanged(dispId);
+                                }
+                            } catch (Throwable ignored) {}
+                            if (reply != null) {
+                                reply.writeNoException();
+                            }
+                            return true;
+                        }
+                        // Gracefully ignore any newer Android 16/17/18 AIDL transaction codes.
+                        if (reply != null) {
+                            reply.writeNoException();
+                        }
+                        return true;
+                    }
+                };
+
+                Object proxy = Proxy.newProxyInstance(
+                    iface.getClassLoader(),
+                    new Class<?>[] { iface },
+                    (p, method, args) -> {
+                        String m = method.getName();
+                        if ("asBinder".equals(m)) return listenerBinder;
+                        if ("toString".equals(m)) return "PapzDisplayWindowListener";
+                        if ("hashCode".equals(m)) return System.identityHashCode(p);
+                        if ("equals".equals(m)) return p == (args != null && args.length > 0 ? args[0] : null);
+                        return null;
+                    }
+                );
+
+                wm.getClass().getMethod("registerDisplayWindowListener", iface).invoke(wm, proxy);
+                this.iwm = wm;
+                this.idwlProxy = proxy;
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        private void tryRegisterDisplayListener(int watchDisplayId, Listener listener) {
+            try {
+                Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+                Object inst = dmgCls.getDeclaredMethod("getInstance").invoke(null);
+                if (inst == null) return;
+                Class<?> dlCls = Class.forName("android.hardware.display.DisplayManager$DisplayListener");
+                final int target = Math.max(0, watchDisplayId);
+                Object proxy = Proxy.newProxyInstance(
+                    ClassLoader.getSystemClassLoader(),
+                    new Class<?>[] { dlCls },
+                    (p, method, args) -> {
+                        if ("onDisplayChanged".equals(method.getName()) && args != null && args.length >= 1) {
+                            int dispId = (Integer) args[0];
+                            if (dispId == target) {
+                                listener.onDisplayChanged(dispId);
+                            }
+                        } else if ("toString".equals(method.getName())) {
+                            return "PapzDisplayListener";
+                        }
+                        return null;
+                    }
+                );
+
+                HandlerThread ht = new HandlerThread("papz-display-mon");
+                ht.setDaemon(true);
+                ht.start();
+                Handler handler = new Handler(ht.getLooper());
+
+                try {
+                    dmgCls.getMethod("registerDisplayListener", dlCls, Handler.class, long.class, String.class)
+                        .invoke(inst, proxy, handler, EVENT_FLAG_DISPLAY_CHANGED, ShellContext.SHELL_PACKAGE);
+                } catch (NoSuchMethodException e1) {
+                    try {
+                        dmgCls.getMethod("registerDisplayListener", dlCls, Handler.class, long.class)
+                            .invoke(inst, proxy, handler, EVENT_FLAG_DISPLAY_CHANGED);
+                    } catch (NoSuchMethodException e2) {
+                        dmgCls.getMethod("registerDisplayListener", dlCls, Handler.class)
+                            .invoke(inst, proxy, handler);
+                    }
+                }
+                this.dmg = inst;
+                this.dmgProxy = proxy;
+                this.dmgThread = ht;
+            } catch (Throwable ignored) {}
+        }
+
+        void unregister() {
+            if (iwm != null && idwlProxy != null) {
+                try {
+                    Class<?> iface = Class.forName(IDWL_DESCRIPTOR);
+                    iwm.getClass().getMethod("unregisterDisplayWindowListener", iface).invoke(iwm, idwlProxy);
+                } catch (Throwable ignored) {}
+                iwm = null;
+                idwlProxy = null;
+            }
+            if (dmg != null && dmgProxy != null) {
+                try {
+                    Class<?> dlCls = Class.forName("android.hardware.display.DisplayManager$DisplayListener");
+                    dmg.getClass().getMethod("unregisterDisplayListener", dlCls).invoke(dmg, dmgProxy);
+                } catch (Throwable ignored) {}
+                dmg = null;
+                dmgProxy = null;
+            }
+            if (dmgThread != null) {
+                try { dmgThread.quitSafely(); } catch (Throwable ignored) {}
+                dmgThread = null;
+            }
+        }
+
+        private static int reflectTxCode(Class<?> stubCls, String fieldName, int fallback) {
+            try {
+                Field f = stubCls.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                return f.getInt(null);
+            } catch (Throwable ignored) {
+                return fallback;
+            }
         }
     }
 
@@ -295,9 +590,11 @@ final class VideoStreamer {
         private final int maxWidth;
         private final int maxFps;
         private final String codecReq;
+        private final String codecOptions;
         private volatile int bitrateBps;
 
         private final CopyOnWriteArrayList<ClientSink> clients = new CopyOnWriteArrayList<>();
+        private final AtomicBoolean pendingDisplayReset = new AtomicBoolean(false);
 
         private volatile boolean running;
         private volatile byte[] cachedCodecConfig;
@@ -311,31 +608,51 @@ final class VideoStreamer {
         private Surface inputSurface;
         private VirtualDisplay mirrorDisplay;
         private IBinder surfaceControlDisplay;
+        private DisplayMonitor displayMonitor;
         private Thread encodeThread;
         private Thread pumpThread;
 
-        Session(Context ctx, int targetDisplayId, int maxWidth, int maxFps, int bitrateBps, String codecReq) {
+        Session(
+            Context ctx,
+            int targetDisplayId,
+            int maxWidth,
+            int maxFps,
+            int bitrateBps,
+            String codecReq,
+            String codecOptions
+        ) {
             this.ctx = ctx;
             this.targetDisplayId = targetDisplayId;
-            this.maxWidth = clamp(maxWidth > 0 ? maxWidth : 720, 64, 2160);
+            this.maxWidth = clamp(maxWidth > 0 ? maxWidth : 720, 64, 2560);
             this.maxFps = clamp(maxFps > 0 ? maxFps : 30, 1, 60);
             this.bitrateBps = clamp(bitrateBps > 0 ? bitrateBps : 2_000_000, 300_000, 20_000_000);
             this.codecReq = codecReq != null ? codecReq.trim().toLowerCase() : "h264";
+            this.codecOptions = codecOptions;
         }
 
         void start() throws Exception {
             try {
-                // 1. Probe hardware MediaCodec encoder and vendor alignment requirements.
-                String mime = ("hevc".equals(codecReq) || "h265".equals(codecReq))
-                    ? MediaFormat.MIMETYPE_VIDEO_HEVC
-                    : MediaFormat.MIMETYPE_VIDEO_AVC;
-                byte codecId = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime)
-                    ? CODEC_HEVC_ANNEXB
-                    : CODEC_H264_ANNEXB;
+                // Meizu Flyme requires a prepared Looper before creating MediaCodec on non-UI threads.
+                if (Looper.myLooper() == null) {
+                    Looper.prepare();
+                }
+
+                // 1. Probe hardware/in-proc MediaCodec encoder and vendor alignment requirements.
+                String mime;
+                byte codecId;
+                if ("hevc".equals(codecReq) || "h265".equals(codecReq)) {
+                    mime = MediaFormat.MIMETYPE_VIDEO_HEVC;
+                    codecId = CODEC_HEVC_ANNEXB;
+                } else if ("av1".equals(codecReq) || "av01".equals(codecReq)) {
+                    mime = "video/av01";
+                    codecId = CODEC_AV1;
+                } else {
+                    mime = MediaFormat.MIMETYPE_VIDEO_AVC;
+                    codecId = CODEC_H264_ANNEXB;
+                }
                 selectedEncoder = selectBestEncoder(mime, codecId);
 
-                // 2. Resolve display geometry and configure hardware MediaCodec with downsize-on-error ladder.
-                resolveGeometry(1.0f);
+                // 2. Resolve display geometry and configure MediaCodec with lazy VideoCapabilities ladder.
                 codec = configureWithDownsizeLadder();
                 inputSurface = codec.createInputSurface();
                 codec.start();
@@ -343,7 +660,20 @@ final class VideoStreamer {
                 // 3. Bind inputSurface to a mirroring VirtualDisplay (or fallback pump / SurfaceControl).
                 boolean needsManualPump = attachDisplaySource();
 
-                // 4. Launch encoder (and optional managed-VD pump) threads.
+                // 4. Register proactive DisplayMonitor for instant rotation/fold reconfiguration.
+                displayMonitor = DisplayMonitor.register(
+                    targetDisplayId >= 0 ? targetDisplayId : Display.DEFAULT_DISPLAY,
+                    changedId -> {
+                        if (running && pendingDisplayReset.compareAndSet(false, true)) {
+                            MediaCodec c = codec;
+                            if (c != null) {
+                                try { c.signalEndOfInputStream(); } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                );
+
+                // 5. Launch encoder (and optional managed-VD pump) threads.
                 running = true;
 
                 encodeThread = new Thread(this::encodeLoop, "papz-video-encode");
@@ -379,16 +709,36 @@ final class VideoStreamer {
 
         private MediaCodec configureWithDownsizeLadder() throws Exception {
             Throwable lastErr = null;
-            for (float scale : DOWNSIZE_LADDER) {
-                resolveGeometry(scale);
+            List<Integer> capCandidates = new ArrayList<>();
+            capCandidates.add(maxWidth);
+            for (int step : DOWNSIZE_WIDTH_LADDER) {
+                if (step < maxWidth) {
+                    capCandidates.add(step);
+                }
+            }
+            if (capCandidates.get(capCandidates.size() - 1) > 480) {
+                capCandidates.add(480);
+            }
+
+            int lastTriedW = -1;
+            int lastTriedH = -1;
+            for (int capW : capCandidates) {
+                resolveGeometryForCap(capW);
+                if (encWidth == lastTriedW && encHeight == lastTriedH) {
+                    continue;
+                }
+                lastTriedW = encWidth;
+                lastTriedH = encHeight;
                 try {
-                    return createAndConfigureCodec(selectedEncoder, encWidth, encHeight, maxFps, bitrateBps);
+                    return createAndConfigureCodec(
+                        selectedEncoder, encWidth, encHeight, maxFps, bitrateBps, codecOptions
+                    );
                 } catch (Throwable t) {
                     lastErr = t;
                 }
             }
-            // Final fallback: generic createEncoderByType at 50% scale with minimal mandatory keys.
-            resolveGeometry(0.5f);
+            // Final fallback: generic createEncoderByType at 480px cap with minimal mandatory keys.
+            resolveGeometryForCap(Math.min(maxWidth, 480));
             try {
                 return createMinimalCodec(selectedEncoder.mime, encWidth, encHeight, maxFps, bitrateBps);
             } catch (Throwable t) {
@@ -425,6 +775,10 @@ final class VideoStreamer {
 
         void stop() {
             running = false;
+            if (displayMonitor != null) {
+                displayMonitor.unregister();
+                displayMonitor = null;
+            }
             for (ClientSink client : clients) {
                 client.closeQuietly();
             }
@@ -463,7 +817,7 @@ final class VideoStreamer {
         }
 
         @SuppressWarnings("deprecation")
-        private void resolveGeometry(float downsizeFactor) {
+        private void resolveGeometryForCap(int requestedCapW) {
             int srcW = 1080;
             int srcH = 1920;
             int dpi = 320;
@@ -491,11 +845,13 @@ final class VideoStreamer {
                 } catch (Throwable ignored) {}
             }
 
-            int capW = Math.round(maxWidth * downsizeFactor);
+            int alignW = Math.max(16, selectedEncoder != null ? selectedEncoder.widthAlign : 16);
+            int alignH = Math.max(16, selectedEncoder != null ? selectedEncoder.heightAlign : 16);
+
+            int capW = Math.max(64, requestedCapW);
             if (selectedEncoder != null && selectedEncoder.maxWidth > 0) {
                 capW = Math.min(capW, selectedEncoder.maxWidth);
             }
-            capW = Math.max(64, capW);
 
             int outW = srcW;
             int outH = srcH;
@@ -510,13 +866,43 @@ final class VideoStreamer {
                 outW = Math.round(outW * scale);
             }
 
-            // Enforce safe vendor macroblock alignment (minimum 16px for MediaTek c2.mtk.*,
-            // Exynos c2.exynos.*, and QTI c2.qti.* hardware encoders; or higher if advertised).
-            int alignW = Math.max(16, selectedEncoder != null ? selectedEncoder.widthAlign : 16);
-            int alignH = Math.max(16, selectedEncoder != null ? selectedEncoder.heightAlign : 16);
-            encWidth = alignDown(outW, alignW, 64);
-            encHeight = alignDown(outH, alignH, 64);
+            outW = alignDown(outW, alignW, 64);
+            outH = alignDown(outH, alignH, 64);
+
+            // Lazy VideoCapabilities binary search: if the encoder explicitly rejects (outW, outH),
+            // binary-search the largest aspect-preserving aligned size supported by hardware.
+            MediaCodecInfo.VideoCapabilities vc = selectedEncoder != null ? selectedEncoder.videoCaps : null;
+            if (vc != null && !isSizeSupportedSafe(vc, outW, outH)) {
+                int lo = 64;
+                int hi = outW;
+                int bestW = outW;
+                int bestH = outH;
+                while (lo <= hi) {
+                    int mid = alignDown((lo + hi) >>> 1, alignW, 64);
+                    int candH = alignDown(Math.round((float) srcH * ((float) mid / (float) srcW)), alignH, 64);
+                    if (isSizeSupportedSafe(vc, mid, candH)) {
+                        bestW = mid;
+                        bestH = candH;
+                        lo = mid + alignW;
+                    } else {
+                        hi = mid - alignW;
+                    }
+                }
+                outW = bestW;
+                outH = bestH;
+            }
+
+            encWidth = outW;
+            encHeight = outH;
             encDpi = clamp(dpi, 72, 640);
+        }
+
+        private static boolean isSizeSupportedSafe(MediaCodecInfo.VideoCapabilities vc, int w, int h) {
+            try {
+                return vc.isSizeSupported(w, h);
+            } catch (Throwable ignored) {
+                return true;
+            }
         }
 
         private boolean attachDisplaySource() throws Exception {
@@ -589,11 +975,23 @@ final class VideoStreamer {
         }
 
         private void encodeLoop() {
+            if (Looper.myLooper() == null) {
+                Looper.prepare();
+            }
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             byte cid = selectedEncoder != null ? selectedEncoder.codecId : CODEC_H264_ANNEXB;
             int consecutiveErrors = 0;
 
             while (running) {
+                if (pendingDisplayReset.compareAndSet(true, false)) {
+                    if (!reconfigureStream(true)) {
+                        running = false;
+                        break;
+                    }
+                    consecutiveErrors = 0;
+                    cid = selectedEncoder != null ? selectedEncoder.codecId : CODEC_H264_ANNEXB;
+                    continue;
+                }
                 MediaCodec c = codec;
                 if (c == null) break;
                 int outIdx;
@@ -602,11 +1000,20 @@ final class VideoStreamer {
                     consecutiveErrors = 0;
                 } catch (Throwable t) {
                     if (!running) break;
+                    if (pendingDisplayReset.compareAndSet(true, false)) {
+                        if (!reconfigureStream(true)) {
+                            running = false;
+                            break;
+                        }
+                        consecutiveErrors = 0;
+                        cid = selectedEncoder != null ? selectedEncoder.codecId : CODEC_H264_ANNEXB;
+                        continue;
+                    }
                     consecutiveErrors++;
                     // Foldable hinge transition or display rotation invalidated the hardware codec:
                     // rebuild cleanly instead of busy-spinning on IllegalStateException.
                     if (consecutiveErrors >= 3) {
-                        if (!reconfigureAfterCodecFault()) {
+                        if (!reconfigureStream(false)) {
                             running = false;
                             break;
                         }
@@ -638,10 +1045,10 @@ final class VideoStreamer {
                     if (buf != null && info.size > 0) {
                         buf.position(info.offset);
                         buf.limit(info.offset + info.size);
-                        byte[] data = new byte[info.size];
-                        buf.get(data);
 
                         if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            byte[] data = new byte[info.size];
+                            buf.get(data);
                             cachedCodecConfig = data;
                             broadcast(buildPmv1Packet(FLAG_CODEC_CONFIG, cid, 0L, data, 0, data.length));
                         } else {
@@ -649,7 +1056,7 @@ final class VideoStreamer {
                                 ? FLAG_KEYFRAME
                                 : FLAG_DELTA;
                             long ptsUs = Math.max(0L, info.presentationTimeUs);
-                            broadcast(buildPmv1Packet(flags, cid, ptsUs, data, 0, data.length));
+                            broadcastZeroCopy(flags, cid, ptsUs, buf);
                         }
                     }
                 } catch (Throwable ignored) {
@@ -658,20 +1065,37 @@ final class VideoStreamer {
                 }
 
                 if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    if (pendingDisplayReset.compareAndSet(true, false)) {
+                        if (!reconfigureStream(true)) {
+                            running = false;
+                            break;
+                        }
+                        consecutiveErrors = 0;
+                        cid = selectedEncoder != null ? selectedEncoder.codecId : CODEC_H264_ANNEXB;
+                        continue;
+                    }
                     break;
                 }
             }
         }
 
         /**
-         * Tears down and recreates the hardware encoder + mirroring display after a foldable
-         * fold/unfold or rotation codec fault, emitting fresh {@code STREAM_INFO} to active clients.
+         * Tears down and recreates the hardware encoder + mirroring display after a proactive
+         * {@link DisplayMonitor} rotation/fold notification or codec fault, emitting fresh
+         * {@code STREAM_INFO} to active clients.
          */
-        private boolean reconfigureAfterCodecFault() {
-            if (!running || reconfigureAttempts >= MAX_RECONFIGURE_RETRIES) {
+        private boolean reconfigureStream(boolean proactiveDisplayChange) {
+            if (!running) {
                 return false;
             }
-            reconfigureAttempts++;
+            if (!proactiveDisplayChange) {
+                if (reconfigureAttempts >= MAX_RECONFIGURE_RETRIES) {
+                    return false;
+                }
+                reconfigureAttempts++;
+            } else {
+                reconfigureAttempts = 0;
+            }
             if (mirrorDisplay != null) {
                 try { mirrorDisplay.release(); } catch (Throwable ignored) {}
                 mirrorDisplay = null;
@@ -690,7 +1114,9 @@ final class VideoStreamer {
                 inputSurface = null;
             }
             try {
-                Thread.sleep(150L);
+                if (!proactiveDisplayChange) {
+                    Thread.sleep(120L);
+                }
                 cachedCodecConfig = null;
                 codec = configureWithDownsizeLadder();
                 inputSurface = codec.createInputSurface();
@@ -757,6 +1183,18 @@ final class VideoStreamer {
                 }
             }
         }
+
+        private void broadcastZeroCopy(byte flags, byte codecId, long ptsUs, ByteBuffer payload) {
+            if (clients.isEmpty()) return;
+            for (ClientSink client : clients) {
+                try {
+                    client.sendZeroCopy(flags, codecId, ptsUs, payload);
+                } catch (Throwable e) {
+                    clients.remove(client);
+                    client.closeQuietly();
+                }
+            }
+        }
     }
 
     private static boolean supportsMime(MediaCodecInfo info, String mime) {
@@ -766,38 +1204,52 @@ final class VideoStreamer {
         return false;
     }
 
-    private static boolean isHardwareCodec(MediaCodecInfo info) {
-        if (Build.VERSION.SDK_INT >= 29) {
-            return info.isHardwareAccelerated() && !info.isSoftwareOnly();
-        }
+    /**
+     * Classifies a codec into 3 performance tiers for Android 18 readiness:
+     * {@code hw} (dedicated DSP/VPU) &gt; {@code inproc_sw} (Android 18 {@code c2.android.inproc.*}
+     * skipping {@code mediaswcodec} Binder IPC) &gt; {@code ipc_sw}.
+     */
+    private static String classifyCodecTier(MediaCodecInfo info) {
         String lower = info.getName().toLowerCase();
-        return !lower.startsWith("c2.android.")
+        if (lower.startsWith("c2.android.inproc.")) {
+            return TIER_INPROC_SW;
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            if (info.isHardwareAccelerated() && !info.isSoftwareOnly()) {
+                return TIER_HW;
+            }
+            return TIER_IPC_SW;
+        }
+        boolean hw = !lower.startsWith("c2.android.")
             && !lower.startsWith("omx.google.")
             && !lower.contains(".sw.");
+        return hw ? TIER_HW : TIER_IPC_SW;
     }
 
     private static EncoderSelection selectBestEncoder(String mime, byte codecId) {
         EncoderSelection bestHw = null;
+        EncoderSelection bestInproc = null;
         EncoderSelection bestSw = null;
         try {
             MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
             for (MediaCodecInfo info : list.getCodecInfos()) {
                 if (!info.isEncoder() || !supportsMime(info, mime)) continue;
-                boolean hw = isHardwareCodec(info);
+                String tier = classifyCodecTier(info);
                 int alignW = 16;
                 int alignH = 16;
                 int maxW = 2160;
                 int maxH = 3840;
                 boolean lowLat = false;
+                MediaCodecInfo.VideoCapabilities videoCaps = null;
                 try {
                     MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(mime);
                     if (caps != null) {
-                        MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
-                        if (vc != null) {
-                            alignW = Math.max(16, vc.getWidthAlignment());
-                            alignH = Math.max(16, vc.getHeightAlignment());
-                            maxW = vc.getSupportedWidths().getUpper();
-                            maxH = vc.getSupportedHeights().getUpper();
+                        videoCaps = caps.getVideoCapabilities();
+                        if (videoCaps != null) {
+                            alignW = Math.max(16, videoCaps.getWidthAlignment());
+                            alignH = Math.max(16, videoCaps.getHeightAlignment());
+                            maxW = videoCaps.getSupportedWidths().getUpper();
+                            maxH = videoCaps.getSupportedHeights().getUpper();
                         }
                         if (Build.VERSION.SDK_INT >= 30) {
                             lowLat = caps.isFeatureSupported(
@@ -807,13 +1259,17 @@ final class VideoStreamer {
                     }
                 } catch (Throwable ignored) {}
                 EncoderSelection cand = new EncoderSelection(
-                    info.getName(), mime, codecId, hw, alignW, alignH, maxW, maxH, lowLat
+                    info.getName(), mime, codecId, tier, alignW, alignH, maxW, maxH, lowLat, videoCaps
                 );
-                if (hw) {
+                if (TIER_HW.equals(tier)) {
                     // Prefer low-latency hardware encoders first, then first advertised vendor HW codec
                     // (e.g. c2.qti.*, c2.exynos.*, c2.mtk.*, c2.google.*).
                     if (bestHw == null || (cand.supportsLowLatency && !bestHw.supportsLowLatency)) {
                         bestHw = cand;
+                    }
+                } else if (TIER_INPROC_SW.equals(tier)) {
+                    if (bestInproc == null) {
+                        bestInproc = cand;
                     }
                 } else if (bestSw == null) {
                     bestSw = cand;
@@ -822,8 +1278,9 @@ final class VideoStreamer {
         } catch (Throwable ignored) {}
 
         if (bestHw != null) return bestHw;
+        if (bestInproc != null) return bestInproc;
         if (bestSw != null) return bestSw;
-        return new EncoderSelection(null, mime, codecId, false, 16, 16, 2160, 3840, false);
+        return new EncoderSelection(null, mime, codecId, TIER_IPC_SW, 16, 16, 2160, 3840, false, null);
     }
 
     private static MediaCodec createAndConfigureCodec(
@@ -831,14 +1288,20 @@ final class VideoStreamer {
         int w,
         int h,
         int fps,
-        int bitrate
+        int bitrate,
+        String codecOptions
     ) throws Exception {
         MediaFormat fmt = MediaFormat.createVideoFormat(sel.mime, w, h);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        if (Build.VERSION.SDK_INT >= 26) {
+            fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             fmt.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (float) fps);
         }
@@ -847,6 +1310,7 @@ final class VideoStreamer {
         if (Build.VERSION.SDK_INT >= 30 && sel.supportsLowLatency) {
             fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
         }
+        applyCodecOptions(fmt, codecOptions);
 
         MediaCodec codec = sel.name != null
             ? MediaCodec.createByCodecName(sel.name)
@@ -856,13 +1320,14 @@ final class VideoStreamer {
             return codec;
         } catch (Throwable firstErr) {
             // Retry on the same hardware codec with minimal mandatory keys in case the vendor
-            // HAL rejects optional rate/low-latency keys.
+            // HAL rejects optional rate/priority/low-latency keys.
             try { codec.release(); } catch (Throwable ignored) {}
             MediaFormat minimal = MediaFormat.createVideoFormat(sel.mime, w, h);
             minimal.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             minimal.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             minimal.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             minimal.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            applyCodecOptions(minimal, codecOptions);
             MediaCodec retry = sel.name != null
                 ? MediaCodec.createByCodecName(sel.name)
                 : MediaCodec.createEncoderByType(sel.mime);
@@ -873,6 +1338,47 @@ final class VideoStreamer {
                 try { retry.release(); } catch (Throwable ignored) {}
                 throw (secondErr instanceof Exception) ? (Exception) secondErr : new RuntimeException(secondErr);
             }
+        }
+    }
+
+    /**
+     * Parses optional comma-separated {@code key[:type]=value} MediaFormat overrides
+     * (e.g. {@code max-bframes=0,i-frame-interval:int=5,profile:int=8}).
+     */
+    private static void applyCodecOptions(MediaFormat fmt, String raw) {
+        if (raw == null || raw.trim().isEmpty() || "-".equals(raw.trim())) {
+            return;
+        }
+        for (String entry : raw.split(",")) {
+            String tok = entry.trim();
+            int eq = tok.indexOf('=');
+            if (eq <= 0 || eq >= tok.length() - 1) continue;
+            String lhs = tok.substring(0, eq).trim();
+            String val = tok.substring(eq + 1).trim();
+            String key = lhs;
+            String type = "int";
+            int colon = lhs.indexOf(':');
+            if (colon > 0 && colon < lhs.length() - 1) {
+                key = lhs.substring(0, colon).trim();
+                type = lhs.substring(colon + 1).trim().toLowerCase();
+            }
+            try {
+                switch (type) {
+                    case "long":
+                        fmt.setLong(key, Long.parseLong(val));
+                        break;
+                    case "float":
+                        fmt.setFloat(key, Float.parseFloat(val));
+                        break;
+                    case "string":
+                        fmt.setString(key, val);
+                        break;
+                    case "int":
+                    default:
+                        fmt.setInteger(key, Integer.parseInt(val));
+                        break;
+                }
+            } catch (Throwable ignored) {}
         }
     }
 

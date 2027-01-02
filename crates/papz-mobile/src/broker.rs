@@ -324,6 +324,7 @@ pub fn default_auto_virtual_display_spec(
         height: cfg.default_vd_height,
         density_dpi: cfg.default_vd_dpi,
         name: format!("papz-ch-{sanitized}"),
+        desktop_mode: false,
     }
 }
 
@@ -382,6 +383,7 @@ pub fn build_tab_virtual_display_spec(
         height,
         density_dpi,
         name: format!("papz-tab-{sanitized}"),
+        desktop_mode: false,
     })
 }
 

@@ -1,20 +1,27 @@
 package com.gtfostudios.papzhelper;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.ActivityOptions;
 import android.app.Notification;
 import android.app.UiAutomation;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Point;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.HandlerThread;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.system.Os;
 import android.util.Base64;
 import android.util.SparseArray;
 import android.view.Display;
@@ -37,6 +44,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -66,7 +74,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class Main {
     private static final String SOCKET_NAME = "papz_mobile_helper";
     private static final String DEX_PATH = "/data/local/tmp/papz-helper.dex";
-    private static final String VERSION = "0.5.0";
+    private static final String VERSION = "0.6.0";
     private static final String PROTOCOL_BANNER = "PONG papz-helper v" + VERSION;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
     private static final int WORKER_THREADS = 8;
@@ -97,11 +105,15 @@ public final class Main {
     private static Object inputManagerObj;
     private static Method injectInputEventMethod;
     private static Method setDisplayIdMethod;
+    private static Method setActionButtonMethod;
     private static Method eventGetDisplayIdMethod;
     private static Method windowGetDisplayIdMethod;
     private static UiAutomation uiAutomation;
     private static String uiAutomationErr = "";
     private static boolean eventListenerRegistered = false;
+    private static boolean uhidAvailable = false;
+    private static boolean displayPowerAvailable = false;
+    private static volatile boolean injectEventsDenied = false;
     private static String dexHash = "";
 
     private static Object inputLockFor(int displayId) {
@@ -129,19 +141,28 @@ public final class Main {
 
     public static void main(String[] args) {
         try {
+            // Drop UID 0 -> 2000 (shell) when launched under adb root so Binder package attribution matches.
+            ShellContext.dropRootUidIfNeeded();
             if (Looper.getMainLooper() == null) {
                 Looper.prepareMainLooper();
             }
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                if (DisplayPower.isScreenPoweredOff()) {
+                    DisplayPower.setDisplayPower(true);
+                }
+                UhidManager.closeAll(shellContext);
                 NativeSpeechBridge.shutdown();
                 AudioBridge.shutdown();
                 VideoStreamer.shutdown();
                 VirtualDisplayManager.releaseAll();
+                CleanUp.shutdownClean();
             }, "papz-cleanup-hook"));
             dexHash = computeFileFnv1a64Hex(DEX_PATH);
             initShellContext();
             initInputManager();
             initUiAutomation();
+            uhidAvailable = UhidManager.probeAvailable();
+            displayPowerAvailable = DisplayPower.hasDisplayPowerSupport();
 
             AtomicInteger threadIdx = new AtomicInteger(1);
             workerPool = Executors.newFixedThreadPool(WORKER_THREADS, new ThreadFactory() {
@@ -224,10 +245,15 @@ public final class Main {
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (Throwable ignored) {}
         }
+        if (DisplayPower.isScreenPoweredOff()) {
+            DisplayPower.setDisplayPower(true);
+        }
+        UhidManager.closeAll(shellContext);
         NativeSpeechBridge.shutdown();
         AudioBridge.shutdown();
         VideoStreamer.shutdown();
         VirtualDisplayManager.releaseAll();
+        CleanUp.shutdownClean();
         if (workerPool != null) {
             try { workerPool.shutdownNow(); } catch (Throwable ignored) {}
         }
@@ -274,6 +300,11 @@ public final class Main {
             } catch (Throwable ignored2) {
                 setDisplayIdMethod = null;
             }
+        }
+        try {
+            setActionButtonMethod = MotionEvent.class.getMethod("setActionButton", int.class);
+        } catch (Throwable ignored) {
+            setActionButtonMethod = null;
         }
         String[] candidates = {
             "android.hardware.input.InputManagerGlobal",
@@ -499,9 +530,129 @@ public final class Main {
                         + ",\"vdisplays\":" + VirtualDisplayManager.activeCount()
                         + ",\"video_streaming\":" + VideoStreamer.isRunning()
                         + ",\"audio_active\":\"" + escapeJson(AudioBridge.activeMode()) + "\""
+                        + ",\"uhid\":" + uhidAvailable
+                        + ",\"uhid_devices\":" + UhidManager.activeCount()
+                        + ",\"display_power\":" + displayPowerAvailable
+                        + ",\"screen_powered_off\":" + DisplayPower.isScreenPoweredOff()
+                        + ",\"inject_events_denied\":" + injectEventsDenied
                         + ",\"dex_hash\":\"" + escapeJson(dexHash) + "\""
                         + ",\"uiauto_err\":\"" + escapeJson(uiAutomationErr) + "\"}";
                     writeResponse(out, true, json.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "HW_PROBE": {
+                    String report = buildHwProbeJson();
+                    writeResponse(out, true, report.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "SET_DISPLAY_POWER": {
+                    boolean on = parts.length < 2
+                        || ("1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]) || "on".equalsIgnoreCase(parts[1]));
+                    boolean ok = DisplayPower.setDisplayPower(on);
+                    writeResponse(out, ok, (ok ? "OK" : "display_power_unavailable").getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "KEEP_ACTIVE": {
+                    int dispId = parts.length >= 2 ? Integer.parseInt(parts[1]) : 0;
+                    boolean ok = DisplayPower.keepActive(dispId);
+                    writeResponse(out, ok, (ok ? "OK" : "power_manager_unavailable").getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "UHID_PROBE": {
+                    boolean avail = UhidManager.probeAvailable();
+                    uhidAvailable = avail;
+                    writeResponse(out, true, ("OK available=" + (avail ? 1 : 0) + " devices=" + UhidManager.activeCount()).getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "UHID_OPEN": {
+                    int id = Integer.parseInt(parts[1]);
+                    String kind = parts.length >= 3 ? parts[2] : "touch";
+                    int dispId = parts.length >= 4 ? Integer.parseInt(parts[3]) : -1;
+                    UhidManager.openPreset(shellContext, id, kind, dispId);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "UHID_INPUT": {
+                    int id = Integer.parseInt(parts[1]);
+                    byte[] report = Base64.decode(parts[2], Base64.DEFAULT);
+                    UhidManager.writeReport(id, report);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "UHID_TOUCH": {
+                    int id = Integer.parseInt(parts[1]);
+                    String action = parts[2].toLowerCase();
+                    if ("tap".equals(action)) {
+                        int nx = Integer.parseInt(parts[3]);
+                        int ny = Integer.parseInt(parts[4]);
+                        long dur = parts.length >= 6 ? Long.parseLong(parts[5]) : 25L;
+                        UhidManager.sendTouchTap(id, nx, ny, dur);
+                    } else if ("swipe".equals(action)) {
+                        int x1 = Integer.parseInt(parts[3]);
+                        int y1 = Integer.parseInt(parts[4]);
+                        int x2 = Integer.parseInt(parts[5]);
+                        int y2 = Integer.parseInt(parts[6]);
+                        long dur = parts.length >= 8 ? Long.parseLong(parts[7]) : 300L;
+                        UhidManager.sendTouchSwipe(id, x1, y1, x2, y2, dur);
+                    } else if ("down".equals(action) || "move".equals(action)) {
+                        int nx = Integer.parseInt(parts[3]);
+                        int ny = Integer.parseInt(parts[4]);
+                        UhidManager.sendTouchFrame(id, true, nx, ny);
+                    } else if ("up".equals(action)) {
+                        int nx = parts.length >= 4 ? Integer.parseInt(parts[3]) : 0;
+                        int ny = parts.length >= 5 ? Integer.parseInt(parts[4]) : 0;
+                        UhidManager.sendTouchFrame(id, false, nx, ny);
+                    } else {
+                        throw new IllegalArgumentException("unsupported UHID_TOUCH action: " + action);
+                    }
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "UHID_KEY": {
+                    int id = Integer.parseInt(parts[1]);
+                    int usage = Integer.parseInt(parts[2]);
+                    int mods = parts.length >= 4 ? Integer.parseInt(parts[3]) : 0;
+                    UhidManager.sendBootKey(id, usage, mods);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "UHID_MOUSE": {
+                    int id = Integer.parseInt(parts[1]);
+                    int buttons = Integer.parseInt(parts[2]);
+                    int dx = Integer.parseInt(parts[3]);
+                    int dy = Integer.parseInt(parts[4]);
+                    int wheel = parts.length >= 6 ? Integer.parseInt(parts[5]) : 0;
+                    UhidManager.sendMouseReport(id, buttons, dx, dy, wheel);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "UHID_LEDS": {
+                    int id = Integer.parseInt(parts[1]);
+                    int mask = UhidManager.getLedMask(id);
+                    writeResponse(out, true, ("OK " + mask).getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "UHID_CLOSE": {
+                    int id = Integer.parseInt(parts[1]);
+                    UhidManager.close(shellContext, id);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "MOUSE_CLICK": {
+                    float x = Float.parseFloat(parts[1]);
+                    float y = Float.parseFloat(parts[2]);
+                    int button = parts.length >= 4 ? Integer.parseInt(parts[3]) : MotionEvent.BUTTON_PRIMARY;
+                    int dispId = parts.length >= 5 ? Integer.parseInt(parts[4]) : -1;
+                    injectMouseClick(x, y, button, dispId);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "START_APP": {
+                    String pkg = parts[1];
+                    String act = (parts.length >= 3 && !"-".equals(parts[2])) ? parts[2] : null;
+                    int dispId = parts.length >= 4 ? Integer.parseInt(parts[3]) : -1;
+                    int rc = startAppInProcess(pkg, act, dispId);
+                    writeResponse(out, true, ("OK rc=" + rc).getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "AUDIO_CAPTURE_START": {
@@ -583,7 +734,9 @@ public final class Main {
                     int h = Integer.parseInt(parts[2]);
                     int dpi = Integer.parseInt(parts[3]);
                     String name = parts.length >= 5 ? parts[4] : "papz-vd";
-                    int id = VirtualDisplayManager.create(shellContext, w, h, dpi, name);
+                    boolean desktopMode = parts.length >= 6
+                        && ("1".equals(parts[5]) || "true".equalsIgnoreCase(parts[5]));
+                    int id = VirtualDisplayManager.create(shellContext, w, h, dpi, name, desktopMode);
                     writeResponse(out, true, ("OK " + id).getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -616,7 +769,8 @@ public final class Main {
                     int maxFps = parts.length >= 4 ? Integer.parseInt(parts[3]) : 30;
                     int bitrate = parts.length >= 5 ? Integer.parseInt(parts[4]) : 2_000_000;
                     String codecReq = parts.length >= 6 ? parts[5] : "h264";
-                    VideoStreamer.start(shellContext, dispId, maxW, maxFps, bitrate, codecReq);
+                    String codecOpts = parts.length >= 7 ? parts[6] : null;
+                    VideoStreamer.start(shellContext, dispId, maxW, maxFps, bitrate, codecReq, codecOpts);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
@@ -807,7 +961,208 @@ public final class Main {
                 setDisplayIdMethod.invoke(ev, displayId);
             } catch (Throwable ignored) {}
         }
-        injectInputEventMethod.invoke(inputManagerObj, ev, INJECT_WAIT_FOR_FINISH);
+        try {
+            injectInputEventMethod.invoke(inputManagerObj, ev, INJECT_WAIT_FOR_FINISH);
+        } catch (InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            if (cause instanceof SecurityException) {
+                String msg = cause.getMessage() != null ? cause.getMessage() : "";
+                if (msg.contains("INJECT_EVENTS")) {
+                    injectEventsDenied = true;
+                    throw new SecurityException(
+                        "INJECT_EVENTS_DENIED: " + msg
+                            + " (enable USB debugging Security Settings or use --input-mode uhid)",
+                        cause
+                    );
+                }
+            }
+            if (cause instanceof Exception) throw (Exception) cause;
+            throw ite;
+        }
+    }
+
+    /**
+     * Injects a mouse click with API 23+ {@code ACTION_BUTTON_PRESS}/{@code ACTION_BUTTON_RELEASE}
+     * and {@code setActionButton()} so Chrome/WebView and desktop-mode apps receive button clicks.
+     */
+    private static void injectMouseClick(float x, float y, int button, int displayId) throws Exception {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = 1.0f;
+        coords[0].size = 1.0f;
+
+        synchronized (inputLockFor(displayId)) {
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(
+                downTime, downTime, MotionEvent.ACTION_DOWN, 1, props, coords,
+                0, button, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+            injectEvent(down, displayId);
+            down.recycle();
+
+            if (Build.VERSION.SDK_INT >= 23 && setActionButtonMethod != null) {
+                MotionEvent press = MotionEvent.obtain(
+                    downTime, downTime, MotionEvent.ACTION_BUTTON_PRESS, 1, props, coords,
+                    0, button, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+                try { setActionButtonMethod.invoke(press, button); } catch (Throwable ignored) {}
+                injectEvent(press, displayId);
+                press.recycle();
+
+                long upTime = SystemClock.uptimeMillis();
+                MotionEvent rel = MotionEvent.obtain(
+                    downTime, upTime, MotionEvent.ACTION_BUTTON_RELEASE, 1, props, coords,
+                    0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+                try { setActionButtonMethod.invoke(rel, button); } catch (Throwable ignored) {}
+                injectEvent(rel, displayId);
+                rel.recycle();
+            }
+
+            long upTime = SystemClock.uptimeMillis();
+            MotionEvent up = MotionEvent.obtain(
+                downTime, upTime, MotionEvent.ACTION_UP, 1, props, coords,
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+            injectEvent(up, displayId);
+            up.recycle();
+        }
+    }
+
+    /**
+     * Launches an app directly in-process via {@code IActivityManager.startActivityAsUser} with
+     * optional {@code ActivityOptions.setLaunchDisplayId}, avoiding {@code am start} subprocess fork.
+     */
+    private static int startAppInProcess(String pkg, String activity, int displayId) throws Exception {
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(Intent.CATEGORY_LAUNCHER);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (activity != null && !activity.isEmpty()) {
+            String fullAct = activity.startsWith(".") ? (pkg + activity) : activity;
+            intent.setComponent(new ComponentName(pkg, fullAct));
+        } else {
+            intent.setPackage(pkg);
+            if (shellContext != null) {
+                Intent launch = shellContext.getPackageManager().getLaunchIntentForPackage(pkg);
+                if (launch != null) {
+                    intent = launch;
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+            }
+        }
+
+        Bundle opts = null;
+        if (displayId >= 0 && Build.VERSION.SDK_INT >= 26) {
+            ActivityOptions ao = ActivityOptions.makeBasic();
+            ao.setLaunchDisplayId(displayId);
+            opts = ao.toBundle();
+        }
+
+        Class<?> amnCls = Class.forName("android.app.ActivityManagerNative");
+        Object am = amnCls.getDeclaredMethod("getDefault").invoke(null);
+        Class<?> iAppThreadCls = Class.forName("android.app.IApplicationThread");
+        Class<?> profilerInfoCls = Class.forName("android.app.ProfilerInfo");
+        Method startAct = am.getClass().getMethod(
+            "startActivityAsUser",
+            iAppThreadCls, String.class, Intent.class, String.class,
+            IBinder.class, String.class, int.class, int.class,
+            profilerInfoCls, Bundle.class, int.class
+        );
+        Object res = startAct.invoke(
+            am,
+            null,
+            ShellContext.SHELL_PACKAGE,
+            intent,
+            null,
+            null,
+            null,
+            0,
+            0,
+            null,
+            opts,
+            -2 // UserHandle.USER_CURRENT
+        );
+        return (res instanceof Integer) ? (Integer) res : 0;
+    }
+
+    /**
+     * Builds the structured hardware diagnostic payload for {@code papz-mobile doctor --hw-report},
+     * verifying Android 13–18 Beta reflection hooks, 3-tier codecs, `/dev/uhid`, and OLED power.
+     */
+    private static String buildHwProbeJson() {
+        String socMfr = "";
+        String socModel = "";
+        if (Build.VERSION.SDK_INT >= 31) {
+            try { socMfr = Build.SOC_MANUFACTURER != null ? Build.SOC_MANUFACTURER : ""; } catch (Throwable ignored) {}
+            try { socModel = Build.SOC_MODEL != null ? Build.SOC_MODEL : ""; } catch (Throwable ignored) {}
+        }
+        String securityPatch = "";
+        try { securityPatch = Build.VERSION.SECURITY_PATCH != null ? Build.VERSION.SECURITY_PATCH : ""; } catch (Throwable ignored) {}
+        String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) ? Build.SUPPORTED_ABIS[0] : "";
+
+        boolean uhid = UhidManager.probeAvailable();
+        uhidAvailable = uhid;
+        boolean dispPower = DisplayPower.hasDisplayPowerSupport();
+        displayPowerAvailable = dispPower;
+        boolean dispCtrl = DisplayPower.hasDisplayControl();
+        boolean pwrMgr = DisplayPower.hasPowerManagerSupport();
+        boolean dispWinMon = VideoStreamer.probeDisplayWindowListener();
+        int uid = -1;
+        try { uid = Os.getuid(); } catch (Throwable ignored) {}
+
+        List<String> inproc = VideoStreamer.listInprocCodecs();
+        StringBuilder inprocJson = new StringBuilder("[");
+        for (int i = 0; i < inproc.size(); i++) {
+            if (i > 0) inprocJson.append(',');
+            inprocJson.append('"').append(escapeJson(inproc.get(i))).append('"');
+        }
+        inprocJson.append(']');
+
+        String encodersRaw = VideoStreamer.listHardwareEncoders();
+        StringBuilder encJson = new StringBuilder("[");
+        boolean firstEnc = true;
+        for (String line : encodersRaw.split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) continue;
+            if (!firstEnc) encJson.append(',');
+            firstEnc = false;
+            encJson.append('"').append(escapeJson(trimmed)).append('"');
+        }
+        encJson.append(']');
+
+        return "{\"ok\":true"
+            + ",\"helper_version\":\"" + VERSION + "\""
+            + ",\"brand\":\"" + escapeJson(Build.BRAND) + "\""
+            + ",\"manufacturer\":\"" + escapeJson(Build.MANUFACTURER) + "\""
+            + ",\"model\":\"" + escapeJson(Build.MODEL) + "\""
+            + ",\"device\":\"" + escapeJson(Build.DEVICE) + "\""
+            + ",\"hardware\":\"" + escapeJson(Build.HARDWARE) + "\""
+            + ",\"board\":\"" + escapeJson(Build.BOARD) + "\""
+            + ",\"soc_manufacturer\":\"" + escapeJson(socMfr) + "\""
+            + ",\"soc_model\":\"" + escapeJson(socModel) + "\""
+            + ",\"abi\":\"" + escapeJson(abi) + "\""
+            + ",\"api\":" + Build.VERSION.SDK_INT
+            + ",\"release\":\"" + escapeJson(Build.VERSION.RELEASE) + "\""
+            + ",\"codename\":\"" + escapeJson(Build.VERSION.CODENAME) + "\""
+            + ",\"security_patch\":\"" + escapeJson(securityPatch) + "\""
+            + ",\"uid\":" + uid
+            + ",\"shell_ctx\":" + (shellContext != null)
+            + ",\"input\":" + (injectInputEventMethod != null)
+            + ",\"uiauto\":" + (uiAutomation != null)
+            + ",\"uhid_available\":" + uhid
+            + ",\"display_power_available\":" + dispPower
+            + ",\"display_control_available\":" + dispCtrl
+            + ",\"power_manager_available\":" + pwrMgr
+            + ",\"display_window_listener_available\":" + dispWinMon
+            + ",\"desktop_mode_flag_supported\":" + (Build.VERSION.SDK_INT >= 37)
+            + ",\"audio_voice_comm_supported\":" + (Build.VERSION.SDK_INT >= 34)
+            + ",\"android18_lockfree_mq_safe\":true"
+            + ",\"inproc_codecs\":" + inprocJson
+            + ",\"encoders\":" + encJson
+            + "}";
     }
 
     private static void injectKey(int keyCode, int metaState, int displayId) throws Exception {
@@ -822,8 +1177,52 @@ public final class Main {
 
     private static void injectTap(float x, float y, long durationMs, int displayId) throws Exception {
         synchronized (inputLockFor(displayId)) {
-            injectTapUnlocked(x, y, durationMs, displayId);
+            if (injectEventsDenied && uhidAvailable) {
+                injectTapViaAutoUhid(x, y, durationMs, displayId);
+                return;
+            }
+            try {
+                injectTapUnlocked(x, y, durationMs, displayId);
+            } catch (SecurityException se) {
+                if (injectEventsDenied && uhidAvailable) {
+                    injectTapViaAutoUhid(x, y, durationMs, displayId);
+                    return;
+                }
+                throw se;
+            }
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int[] queryDisplayDimensions(int displayId) {
+        if (displayId > 0) {
+            VirtualDisplayManager.ManagedDisplay managed = VirtualDisplayManager.get(displayId);
+            if (managed != null) {
+                return new int[] { managed.width, managed.height };
+            }
+        }
+        if (shellContext != null) {
+            try {
+                DisplayManager dm = VirtualDisplayManager.getDisplayManager(shellContext);
+                Display d = dm.getDisplay(displayId >= 0 ? displayId : Display.DEFAULT_DISPLAY);
+                if (d != null) {
+                    Point p = new Point();
+                    d.getRealSize(p);
+                    if (p.x > 0 && p.y > 0) {
+                        return new int[] { p.x, p.y };
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return new int[] { 1080, 1920 };
+    }
+
+    private static void injectTapViaAutoUhid(float x, float y, long durationMs, int displayId) throws Exception {
+        UhidManager.ensureAutoTouchOpen(shellContext, displayId);
+        int[] dims = queryDisplayDimensions(displayId);
+        int nx = Math.round((x / Math.max(1f, dims[0])) * 32767f);
+        int ny = Math.round((y / Math.max(1f, dims[1])) * 32767f);
+        UhidManager.sendTouchTap(UhidManager.AUTO_TOUCH_ID, nx, ny, durationMs);
     }
 
     private static void injectTapUnlocked(float x, float y, long durationMs, int displayId) throws Exception {
@@ -855,29 +1254,63 @@ public final class Main {
         long dur = Math.max(50L, Math.min(durationMs, 5_000L));
         int steps = (int) Math.max(4, Math.min(30, dur / 16));
         synchronized (inputLockFor(displayId)) {
-            long down = SystemClock.uptimeMillis();
-            MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
-            evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            injectEvent(evDown, displayId);
-            evDown.recycle();
-
-            for (int i = 1; i <= steps; i++) {
-                float t = (float) i / (float) steps;
-                float cx = x1 + (x2 - x1) * t;
-                float cy = y1 + (y2 - y1) * t;
-                Thread.sleep(dur / steps);
-                long now = SystemClock.uptimeMillis();
-                MotionEvent move = MotionEvent.obtain(down, now, MotionEvent.ACTION_MOVE, cx, cy, 0);
-                move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                injectEvent(move, displayId);
-                move.recycle();
+            if (injectEventsDenied && uhidAvailable) {
+                injectSwipeViaAutoUhid(x1, y1, x2, y2, dur, displayId);
+                return;
             }
-            long up = SystemClock.uptimeMillis();
-            MotionEvent evUp = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x2, y2, 0);
-            evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            injectEvent(evUp, displayId);
-            evUp.recycle();
+            try {
+                long down = SystemClock.uptimeMillis();
+                MotionEvent evDown = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x1, y1, 0);
+                evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                injectEvent(evDown, displayId);
+                evDown.recycle();
+
+                for (int i = 1; i <= steps; i++) {
+                    float t = (float) i / (float) steps;
+                    float cx = x1 + (x2 - x1) * t;
+                    float cy = y1 + (y2 - y1) * t;
+                    Thread.sleep(dur / steps);
+                    long now = SystemClock.uptimeMillis();
+                    MotionEvent move = MotionEvent.obtain(down, now, MotionEvent.ACTION_MOVE, cx, cy, 0);
+                    move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                    injectEvent(move, displayId);
+                    move.recycle();
+                }
+                long up = SystemClock.uptimeMillis();
+                MotionEvent evUp = MotionEvent.obtain(down, up, MotionEvent.ACTION_UP, x2, y2, 0);
+                evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                injectEvent(evUp, displayId);
+                evUp.recycle();
+            } catch (SecurityException se) {
+                if (injectEventsDenied && uhidAvailable) {
+                    injectSwipeViaAutoUhid(x1, y1, x2, y2, dur, displayId);
+                    return;
+                }
+                throw se;
+            }
         }
+    }
+
+    private static void injectSwipeViaAutoUhid(
+        float x1,
+        float y1,
+        float x2,
+        float y2,
+        long durationMs,
+        int displayId
+    ) throws Exception {
+        UhidManager.ensureAutoTouchOpen(shellContext, displayId);
+        int[] dims = queryDisplayDimensions(displayId);
+        float w = Math.max(1f, dims[0]);
+        float h = Math.max(1f, dims[1]);
+        UhidManager.sendTouchSwipe(
+            UhidManager.AUTO_TOUCH_ID,
+            Math.round((x1 / w) * 32767f),
+            Math.round((y1 / h) * 32767f),
+            Math.round((x2 / w) * 32767f),
+            Math.round((y2 / h) * 32767f),
+            durationMs
+        );
     }
 
     private static void injectDrag(float x1, float y1, float x2, float y2, long durationMs, int displayId) throws Exception {

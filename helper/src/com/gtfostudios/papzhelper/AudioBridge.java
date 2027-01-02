@@ -10,6 +10,7 @@ import android.media.MediaRecorder;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
+import android.os.Build;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -744,26 +745,56 @@ final class AudioBridge {
             case "voice":
             case "voice_comm":
             case "voice_communication":
+                if (Build.VERSION.SDK_INT < 34) {
+                    throw new IllegalStateException(
+                        "USAGE_VOICE_COMMUNICATION capture requires Android 14+ (API 34+); current API="
+                            + Build.VERSION.SDK_INT
+                    );
+                }
                 usages = new int[] { AudioAttributes.USAGE_VOICE_COMMUNICATION };
                 allowVoiceComm = true;
                 break;
             case "all":
             default:
-                usages = new int[] {
-                    AudioAttributes.USAGE_MEDIA,
-                    AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY,
-                    AudioAttributes.USAGE_VOICE_COMMUNICATION,
-                    AudioAttributes.USAGE_GAME,
-                    AudioAttributes.USAGE_ASSISTANT
-                };
-                allowVoiceComm = true;
+                // API 33 (Android 13) rejects USAGE_VOICE_COMMUNICATION without API 34+ permission.
+                if (Build.VERSION.SDK_INT >= 34) {
+                    usages = new int[] {
+                        AudioAttributes.USAGE_MEDIA,
+                        AudioAttributes.USAGE_GAME,
+                        AudioAttributes.USAGE_UNKNOWN,
+                        AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY,
+                        AudioAttributes.USAGE_ASSISTANT,
+                        AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+                        AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
+                        AudioAttributes.USAGE_NOTIFICATION,
+                        AudioAttributes.USAGE_NOTIFICATION_RINGTONE,
+                        AudioAttributes.USAGE_NOTIFICATION_EVENT,
+                        AudioAttributes.USAGE_ALARM,
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    };
+                    allowVoiceComm = true;
+                } else {
+                    usages = new int[] {
+                        AudioAttributes.USAGE_MEDIA,
+                        AudioAttributes.USAGE_GAME,
+                        AudioAttributes.USAGE_UNKNOWN,
+                        AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY,
+                        AudioAttributes.USAGE_ASSISTANT,
+                        AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+                        AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
+                        AudioAttributes.USAGE_NOTIFICATION,
+                        AudioAttributes.USAGE_NOTIFICATION_RINGTONE,
+                        AudioAttributes.USAGE_NOTIFICATION_EVENT,
+                        AudioAttributes.USAGE_ALARM
+                    };
+                }
                 break;
         }
         for (int u : usages) {
             AudioAttributes attrs = new AudioAttributes.Builder().setUsage(u).build();
             addMixRule.invoke(rb, RULE_MATCH_ATTRIBUTE_USAGE, attrs);
         }
-        if (allowVoiceComm) {
+        if (allowVoiceComm && Build.VERSION.SDK_INT >= 34) {
             tryInvoke(
                 ruleBuilderCls,
                 rb,

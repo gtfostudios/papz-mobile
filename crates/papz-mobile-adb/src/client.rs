@@ -1508,6 +1508,111 @@ impl AndroidDevice {
         self.helper_list_encoders().await
     }
 
+    /// Queries full hardware, SoC, reflection-hook, and Android 18 readiness diagnostics (`HW_PROBE`).
+    pub async fn hw_probe(&self) -> Result<crate::helper::HwProbeReport, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_hw_probe().await
+    }
+
+    /// Toggles physical display panel power (`on = false` turns off OLED panel with crash-proof restore).
+    pub async fn set_display_power(&self, on: bool) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_set_display_power(on).await
+    }
+
+    /// Resets Android display sleep timer via `IPowerManager.userActivity` (`KEEP_ACTIVE`).
+    pub async fn keep_active(&self, display_id: Option<u32>) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_keep_active(display_id).await
+    }
+
+    /// Probes `/dev/uhid` availability and active virtual HID device count.
+    pub async fn uhid_probe(&self) -> Result<(bool, usize), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_uhid_probe().await
+    }
+
+    /// Opens a kernel `/dev/uhid` virtual USB HID device (touch, keyboard, mouse, or gamepad).
+    pub async fn uhid_open(
+        &self,
+        id: u32,
+        kind: crate::helper::UhidKind,
+        display_id: Option<u32>,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_uhid_open(id, kind, display_id).await
+    }
+
+    /// Emits a normalized (`0..=32767`) multi-touch tap via an open `/dev/uhid` digitizer.
+    pub async fn uhid_touch_tap(
+        &self,
+        id: u32,
+        norm_x: u16,
+        norm_y: u16,
+        duration_ms: u32,
+    ) -> Result<(), AdbError> {
+        self.helper_uhid_touch_tap(id, norm_x, norm_y, duration_ms)
+            .await
+    }
+
+    /// Sends a USB Boot Keyboard press+release pair via `/dev/uhid`.
+    pub async fn uhid_key(
+        &self,
+        id: u32,
+        hid_usage: u8,
+        modifiers: u8,
+    ) -> Result<(), AdbError> {
+        self.helper_uhid_key(id, hid_usage, modifiers).await
+    }
+
+    /// Reads the latest keyboard LED bitmask (`UHID_OUTPUT`).
+    pub async fn uhid_leds(&self, id: u32) -> Result<u8, AdbError> {
+        self.helper_uhid_leds(id).await
+    }
+
+    /// Closes an open `/dev/uhid` virtual device.
+    pub async fn uhid_close(&self, id: u32) -> Result<(), AdbError> {
+        self.helper_uhid_close(id).await
+    }
+
+    /// Injects a Chrome API 23+ `ACTION_BUTTON_PRESS`/`RELEASE` mouse click.
+    pub async fn mouse_click(
+        &self,
+        x: i32,
+        y: i32,
+        button: u32,
+        display_id: Option<u32>,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_mouse_click(x, y, button, display_id).await
+    }
+
+    /// Launches an app directly in-process via `IActivityManager.startActivityAsUser` (`START_APP`).
+    pub async fn start_app_fast(
+        &self,
+        package: &str,
+        activity: Option<&str>,
+        display_id: Option<u32>,
+    ) -> Result<i32, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_start_app(package, activity, display_id).await
+    }
+
+    /// Starts `AudioPolicy` playback capture with optional `render=true` speaker passthrough.
+    pub async fn start_audio_capture_with_render(
+        &self,
+        usage: AudioUsage,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+        render: bool,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_audio_capture_start_ex(usage, sample_rate, channels, uid, max_secs, render)
+            .await
+    }
+
     /// Stops the active hardware `MediaCodec` H.264 video stream and releases its mirror display.
     pub async fn stop_video_stream(&self) -> Result<(), AdbError> {
         self.helper_video_stop().await

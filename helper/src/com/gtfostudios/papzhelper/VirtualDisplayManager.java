@@ -41,12 +41,15 @@ final class VirtualDisplayManager {
     static final int FLAG_SUPPORTS_TOUCH             = 1 << 6;  // 0x00040
     static final int FLAG_ROTATES_WITH_CONTENT       = 1 << 7;  // 0x00080
     static final int FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 << 8;  // 0x00100
+    static final int FLAG_SHOULD_SHOW_SYSTEM_DECOR   = 1 << 9;  // 0x00200
     static final int FLAG_TRUSTED                    = 1 << 10; // 0x00400 (API 30+)
     static final int FLAG_OWN_DISPLAY_GROUP          = 1 << 11; // 0x00800 (API 31+)
     static final int FLAG_ALWAYS_UNLOCKED            = 1 << 12; // 0x01000 (API 31+)
     static final int FLAG_TOUCH_FEEDBACK_DISABLED    = 1 << 13; // 0x02000 (API 31+)
     static final int FLAG_OWN_FOCUS                  = 1 << 14; // 0x04000 (API 33+)
+    static final int FLAG_DEVICE_DISPLAY_GROUP       = 1 << 15; // 0x08000 (API 34+)
     static final int FLAG_STEAL_TOP_FOCUS_DISABLED   = 1 << 16; // 0x10000 (API 34+)
+    static final int FLAG_ALLOWS_CONTENT_MODE_SWITCH = 1 << 17; // 0x20000 (API 37+ Desktop Windowing)
     static final int RECOMMENDED_ISOLATION_FLAGS     = 0x17dc9;
 
     // IWindowManager.DISPLAY_IME_POLICY_HIDE = 2 (prevents IME from popping onto Display 0).
@@ -142,6 +145,17 @@ final class VirtualDisplayManager {
     }
 
     static int create(Context ctx, int width, int height, int dpi, String name) throws Exception {
+        return create(ctx, width, height, dpi, name, false);
+    }
+
+    static int create(
+        Context ctx,
+        int width,
+        int height,
+        int dpi,
+        String name,
+        boolean desktopMode
+    ) throws Exception {
         int w = clamp(width, 128, 4096);
         int h = clamp(height, 128, 4096);
         int d = clamp(dpi, 72, 640);
@@ -153,7 +167,7 @@ final class VirtualDisplayManager {
 
         VirtualDisplay vd = null;
         try {
-            vd = createVirtualDisplayWithFallback(dm, label, w, h, d, reader.getSurface());
+            vd = createVirtualDisplayWithFallback(dm, label, w, h, d, reader.getSurface(), desktopMode);
             if (vd == null || vd.getDisplay() == null) {
                 throw new IllegalStateException("createVirtualDisplay returned null");
             }
@@ -260,6 +274,24 @@ final class VirtualDisplayManager {
             }
         } catch (Throwable ignored) {}
         return 0;
+    }
+
+    /**
+     * Resolves {@code DisplayInfo.uniqueId} via {@code DisplayManagerGlobal} for API 35+
+     * {@code InputManager.addUniqueIdAssociationByPort} virtual HID routing.
+     */
+    static String getDisplayUniqueId(Context ctx, int displayId) {
+        try {
+            Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = dmgCls.getDeclaredMethod("getInstance").invoke(null);
+            if (dmg == null) return null;
+            Object info = dmgCls.getMethod("getDisplayInfo", int.class).invoke(dmg, displayId);
+            if (info == null) return null;
+            Object uid = info.getClass().getDeclaredField("uniqueId").get(info);
+            return uid instanceof String ? (String) uid : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /**
@@ -444,12 +476,33 @@ final class VirtualDisplayManager {
         }
     }
 
-    private static int computeIsolationFlags() {
+    private static int computeIsolationFlags(boolean desktopMode) {
         int flags = FLAG_PUBLIC
-            | FLAG_OWN_CONTENT_ONLY
             | FLAG_SUPPORTS_TOUCH
             | FLAG_ROTATES_WITH_CONTENT
             | FLAG_DESTROY_CONTENT_ON_REMOVAL;
+        // Android 17-18 Desktop Windowing requires omitting OWN_CONTENT_ONLY and
+        // SHOULD_SHOW_SYSTEM_DECORATIONS while setting ALLOWS_CONTENT_MODE_SWITCH (1 << 17).
+        if (desktopMode) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                flags |= FLAG_TRUSTED;
+            }
+            if (Build.VERSION.SDK_INT >= 31) {
+                flags |= FLAG_OWN_DISPLAY_GROUP | FLAG_ALWAYS_UNLOCKED | FLAG_TOUCH_FEEDBACK_DISABLED;
+            }
+            if (Build.VERSION.SDK_INT >= 33) {
+                flags |= FLAG_OWN_FOCUS;
+            }
+            if (Build.VERSION.SDK_INT >= 34) {
+                flags |= FLAG_STEAL_TOP_FOCUS_DISABLED;
+            }
+            if (Build.VERSION.SDK_INT >= 37) {
+                flags |= FLAG_ALLOWS_CONTENT_MODE_SWITCH;
+            }
+            return flags;
+        }
+
+        flags |= FLAG_OWN_CONTENT_ONLY;
         if (Build.VERSION.SDK_INT >= 30) {
             flags |= FLAG_TRUSTED;
         }
@@ -471,16 +524,26 @@ final class VirtualDisplayManager {
         int width,
         int height,
         int dpi,
-        Surface surface
+        Surface surface,
+        boolean desktopMode
     ) throws Exception {
-        int full = computeIsolationFlags();
-        int[] candidates = new int[] {
-            full,
-            full & ~(FLAG_STEAL_TOP_FOCUS_DISABLED | FLAG_OWN_FOCUS),
-            FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH
-                | FLAG_ROTATES_WITH_CONTENT | FLAG_DESTROY_CONTENT_ON_REMOVAL | FLAG_TRUSTED,
-            FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY
-        };
+        int full = computeIsolationFlags(desktopMode);
+        int[] candidates = desktopMode
+            ? new int[] {
+                full,
+                full & ~FLAG_ALLOWS_CONTENT_MODE_SWITCH,
+                full & ~(FLAG_ALLOWS_CONTENT_MODE_SWITCH | FLAG_STEAL_TOP_FOCUS_DISABLED | FLAG_OWN_FOCUS),
+                FLAG_PUBLIC | FLAG_SUPPORTS_TOUCH | FLAG_ROTATES_WITH_CONTENT
+                    | FLAG_DESTROY_CONTENT_ON_REMOVAL | FLAG_TRUSTED,
+                FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY
+            }
+            : new int[] {
+                full,
+                full & ~(FLAG_STEAL_TOP_FOCUS_DISABLED | FLAG_OWN_FOCUS),
+                FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY | FLAG_SUPPORTS_TOUCH
+                    | FLAG_ROTATES_WITH_CONTENT | FLAG_DESTROY_CONTENT_ON_REMOVAL | FLAG_TRUSTED,
+                FLAG_PUBLIC | FLAG_OWN_CONTENT_ONLY
+            };
         Throwable lastErr = null;
         int prevFlags = -1;
         for (int flags : candidates) {
@@ -499,7 +562,8 @@ final class VirtualDisplayManager {
 
     /**
      * Configures {@code IWindowManager.setDisplayImePolicy(displayId, 2)} directly via
-     * {@code ServiceManager.getService("window")} -> {@code IWindowManager$Stub.asInterface}.
+     * {@code ServiceManager.getService("window")} -> {@code IWindowManager$Stub.asInterface},
+     * falling back to {@code setShouldShowIme(displayId, false)} on API 29–30.
      * Never calls {@code WindowManagerGlobal.getWindowManagerService()} (breaks on API 37).
      */
     static void setDisplayImePolicyHide(int displayId) {
@@ -513,8 +577,13 @@ final class VirtualDisplayManager {
             Method asInterface = stubCls.getMethod("asInterface", binderCls);
             Object iwm = asInterface.invoke(null, binder);
             if (iwm == null) return;
-            Method setPolicy = iwm.getClass().getMethod("setDisplayImePolicy", int.class, int.class);
-            setPolicy.invoke(iwm, displayId, DISPLAY_IME_POLICY_HIDE);
+            try {
+                Method setPolicy = iwm.getClass().getMethod("setDisplayImePolicy", int.class, int.class);
+                setPolicy.invoke(iwm, displayId, DISPLAY_IME_POLICY_HIDE);
+            } catch (NoSuchMethodException olderApi) {
+                Method setShowIme = iwm.getClass().getMethod("setShouldShowIme", int.class, boolean.class);
+                setShowIme.invoke(iwm, displayId, false);
+            }
         } catch (Throwable ignored) {}
     }
 

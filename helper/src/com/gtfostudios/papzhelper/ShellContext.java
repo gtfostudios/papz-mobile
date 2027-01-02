@@ -8,6 +8,7 @@ import android.content.ContextWrapper;
 import android.content.pm.ApplicationInfo;
 import android.os.Build;
 import android.os.Process;
+import android.system.Os;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -48,6 +49,19 @@ final class ShellContext extends ContextWrapper {
             }
         }
         this.attributionSource = attr;
+    }
+
+    /**
+     * Drops UID 0 (root) down to {@code shell} (UID 2000) when launched from an {@code adb root}
+     * session so {@code com.android.shell} package attribution matches caller UID across Binder IPC.
+     */
+    static void dropRootUidIfNeeded() {
+        try {
+            if (Os.getuid() == 0) {
+                Os.setgid(Process.SHELL_UID);
+                Os.setuid(Process.SHELL_UID);
+            }
+        } catch (Throwable ignored) {}
     }
 
     /**
@@ -103,7 +117,10 @@ final class ShellContext extends ContextWrapper {
             } catch (Throwable ignored) {}
 
             ensureConfigurationController(atClass, activityThread);
-            ensureBoundApplication(atClass, activityThread);
+            // On ONYX e-ink devices, populating mBoundApplication breaks video mirroring.
+            if (!"ONYX".equalsIgnoreCase(Build.BRAND)) {
+                ensureBoundApplication(atClass, activityThread);
+            }
 
             // 5. Obtain system context and wrap with ShellContext.
             Method getSysCtx = atClass.getDeclaredMethod("getSystemContext");
@@ -232,7 +249,10 @@ final class ShellContext extends ContextWrapper {
     @Override
     public Object getSystemService(String name) {
         Object svc = super.getSystemService(name);
-        if (svc != null && ("clipboard".equals(name) || "semclipboard".equals(name))) {
+        if (svc != null
+            && ("clipboard".equals(name)
+                || "semclipboard".equals(name)
+                || Context.ACTIVITY_SERVICE.equals(name))) {
             patchContextField(svc, this);
         }
         return svc;

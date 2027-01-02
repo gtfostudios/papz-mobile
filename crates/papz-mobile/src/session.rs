@@ -7658,6 +7658,7 @@ pub fn parse_virtual_display_spec(s: &str) -> Result<VirtualDisplaySpec> {
         height,
         density_dpi,
         name: format!("papz-vd-{width}x{height}"),
+        desktop_mode: false,
     })
 }
 
