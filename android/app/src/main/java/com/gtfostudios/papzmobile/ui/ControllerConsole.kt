@@ -425,6 +425,7 @@ fun ControllerConsole(
                         OutlinedButton(
                             onClick = { targetPort = portVal },
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             border = BorderStroke(
                                 1.dp,
                                 if (selected) ZincColors.AccentBlue else ZincColors.BorderCard,
@@ -433,9 +434,18 @@ fun ControllerConsole(
                                 containerColor = if (selected) ZincColors.Control else ZincColors.Card,
                                 contentColor = if (selected) ZincColors.AccentBlue else ZincColors.TextSecondary,
                             ),
-                            modifier = Modifier.weight(1f).height(44.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp)
+                                .testTag("btn_pair_port_$portVal"),
                         ) {
-                            Text(label, maxLines = 1, softWrap = false, fontWeight = FontWeight.Medium)
+                            Text(
+                                label,
+                                maxLines = 1,
+                                softWrap = false,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                            )
                         }
                     }
                 }
@@ -886,14 +896,14 @@ private fun ControllerHomeScreen(
             }
         }
 
-        // 3. Connected Phones Section Header + QR Pair Button
+        // 3. Connected Targets Section Header + QR Pair Button
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ZincSectionHeader(
-                title = "Connected phones",
+                title = "Connected targets",
                 trailing = {
                     ZincCircleIconButton(
                         icon = Icons.Outlined.QrCode2,
-                        contentDescription = "Pair new dev phone",
+                        contentDescription = "Pair new target device",
                         onClick = onOpenPair,
                         modifier = Modifier.testTag("btn_pair_qr"),
                     )
