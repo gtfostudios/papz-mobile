@@ -351,9 +351,12 @@ final class VirtualDisplayManager {
                 target = Bitmap.createScaledBitmap(raw, newW, newH, true);
             }
             int q = clamp(quality, 40, 100);
-            Bitmap.CompressFormat fmt = Build.VERSION.SDK_INT >= 30
-                ? Bitmap.CompressFormat.WEBP_LOSSY
-                : Bitmap.CompressFormat.WEBP;
+            Bitmap.CompressFormat fmt;
+            if (Build.VERSION.SDK_INT >= 30) {
+                fmt = (q >= 100) ? Bitmap.CompressFormat.WEBP_LOSSLESS : Bitmap.CompressFormat.WEBP_LOSSY;
+            } else {
+                fmt = Bitmap.CompressFormat.WEBP;
+            }
             ByteArrayOutputStream baos = new ByteArrayOutputStream(32 * 1024);
             target.compress(fmt, q, baos);
             return baos.toByteArray();

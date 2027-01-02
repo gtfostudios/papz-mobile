@@ -213,6 +213,19 @@ pub struct SmartFrame {
     pub webp: Option<Vec<u8>>,
 }
 
+/// Hardware or software `MediaCodec` video encoder entry reported by `ENCODERS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareEncoderInfo {
+    pub mime: String,
+    pub name: String,
+    pub hardware: bool,
+    pub width_align: u32,
+    pub height_align: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub low_latency: bool,
+}
+
 /// Ephemeral accessibility event captured by `papz-helper.dex` (Toasts, notifications, windows).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelperEvent {
@@ -498,6 +511,14 @@ impl HelperClient {
         self.device.start_video_stream(config).await
     }
 
+    pub async fn set_video_bitrate(&self, bitrate_bps: u32) -> Result<(), AdbError> {
+        self.device.set_video_bitrate(bitrate_bps).await
+    }
+
+    pub async fn list_hardware_encoders(&self) -> Result<Vec<HardwareEncoderInfo>, AdbError> {
+        self.device.list_hardware_encoders().await
+    }
+
     pub async fn stop_video_stream(&self) -> Result<(), AdbError> {
         self.device.stop_video_stream().await
     }
@@ -608,6 +629,61 @@ pub fn parse_display_create_response(raw: &str) -> Result<u32, AdbError> {
             "invalid DISPLAY_CREATE display_id {id_str:?}: {e}"
         ))
     })
+}
+
+/// Parses an `ENCODERS` reply (`"mime|name|hw=1|align=16x16|max=3840x2160|low_latency=1"` per line).
+pub fn parse_encoders_response(raw: &str) -> Vec<HardwareEncoderInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "OK" {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('|').collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let mime = cols[0].trim().to_string();
+        let name = cols[1].trim().to_string();
+        let mut hardware = false;
+        let mut width_align = 16u32;
+        let mut height_align = 16u32;
+        let mut max_width = 1920u32;
+        let mut max_height = 1920u32;
+        let mut low_latency = false;
+        for field in cols.iter().skip(2) {
+            if let Some(v) = field.strip_prefix("hw=") {
+                hardware = v == "1" || v.eq_ignore_ascii_case("true");
+            } else if let Some(v) = field.strip_prefix("align=") {
+                if let Some((w, h)) = v.split_once('x') {
+                    if let (Ok(aw), Ok(ah)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                        width_align = aw.max(2);
+                        height_align = ah.max(2);
+                    }
+                }
+            } else if let Some(v) = field.strip_prefix("max=") {
+                if let Some((w, h)) = v.split_once('x') {
+                    if let (Ok(mw), Ok(mh)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                        max_width = mw;
+                        max_height = mh;
+                    }
+                }
+            } else if let Some(v) = field.strip_prefix("low_latency=") {
+                low_latency = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+        }
+        out.push(HardwareEncoderInfo {
+            mime,
+            name,
+            hardware,
+            width_align,
+            height_align,
+            max_width,
+            max_height,
+            low_latency,
+        });
+    }
+    out
 }
 
 /// Parses a `DISPLAY_LIST` reply (`"<id> <width> <height> <dpi> <frame_seq>"` per line).
@@ -1460,6 +1536,21 @@ impl AndroidDevice {
         );
         self.helper_simple_cmd(&req).await?;
         Ok(())
+    }
+
+    /// Dynamically updates the active hardware encoder bitrate in-flight (`VIDEO_BITRATE <bps>`).
+    pub async fn helper_video_set_bitrate(&self, bitrate_bps: u32) -> Result<(), AdbError> {
+        let clamped = bitrate_bps.clamp(300_000, 20_000_000);
+        let req = format!("VIDEO_BITRATE {clamped}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Lists available on-device hardware & software video encoders (`ENCODERS`).
+    pub async fn helper_list_encoders(&self) -> Result<Vec<HardwareEncoderInfo>, AdbError> {
+        let body = self.helper_simple_cmd("ENCODERS\n").await?;
+        let text = String::from_utf8_lossy(&body);
+        Ok(parse_encoders_response(&text))
     }
 
     pub async fn helper_video_stop(&self) -> Result<(), AdbError> {
@@ -2404,5 +2495,22 @@ mod tests {
         assert_eq!(i16::from_le_bytes([buf[16], buf[17]]), 1024);
         assert_eq!(i16::from_le_bytes([buf[18], buf[19]]), -1024);
         server.await.expect("server join");
+    }
+
+    #[test]
+    fn parse_encoders_response_parses_hw_alignment_and_low_latency() {
+        let raw = "video/avc|c2.exynos.h264.encoder|hw=1|align=16x16|max=3840x2160|low_latency=1\n\
+                   video/hevc|c2.mtk.hevc.encoder|hw=1|align=64x32|max=7680x4320|low_latency=0\n\
+                   video/avc|c2.android.avc.encoder|hw=0|align=2x2|max=1920x1080|low_latency=0\n";
+        let encs = parse_encoders_response(raw);
+        assert_eq!(encs.len(), 3);
+        assert_eq!(encs[0].name, "c2.exynos.h264.encoder");
+        assert!(encs[0].hardware);
+        assert!(encs[0].low_latency);
+        assert_eq!((encs[0].width_align, encs[0].height_align), (16, 16));
+        assert_eq!((encs[0].max_width, encs[0].max_height), (3840, 2160));
+        assert_eq!(encs[1].name, "c2.mtk.hevc.encoder");
+        assert_eq!((encs[1].width_align, encs[1].height_align), (64, 32));
+        assert!(!encs[2].hardware);
     }
 }

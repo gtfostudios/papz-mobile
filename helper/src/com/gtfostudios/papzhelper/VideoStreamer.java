@@ -10,6 +10,7 @@ import android.hardware.display.VirtualDisplay;
 import android.hardware.display.VirtualDisplayConfig;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
@@ -55,6 +56,10 @@ final class VideoStreamer {
     private static final byte FLAG_KEYFRAME     = 0x02;
     private static final byte FLAG_STREAM_INFO  = 0x04;
     private static final byte CODEC_H264_ANNEXB = 0x01;
+    private static final byte CODEC_HEVC_ANNEXB = 0x02;
+
+    private static final float[] DOWNSIZE_LADDER = new float[] { 1.0f, 0.75f, 0.5f };
+    private static final int MAX_RECONFIGURE_RETRIES = 3;
 
     private static final Object STATE_LOCK = new Object();
     private static volatile boolean serverRunning;
@@ -70,13 +75,88 @@ final class VideoStreamer {
     }
 
     static void start(Context ctx, int displayId, int maxWidth, int maxFps, int bitrateBps) throws Exception {
+        start(ctx, displayId, maxWidth, maxFps, bitrateBps, "h264");
+    }
+
+    static void start(
+        Context ctx,
+        int displayId,
+        int maxWidth,
+        int maxFps,
+        int bitrateBps,
+        String codecReq
+    ) throws Exception {
         synchronized (STATE_LOCK) {
             stopLocked();
             ensureServerSocketLocked();
-            Session session = new Session(ctx, displayId, maxWidth, maxFps, bitrateBps);
+            Session session = new Session(ctx, displayId, maxWidth, maxFps, bitrateBps, codecReq);
             session.start();
             activeSession = session;
         }
+    }
+
+    /**
+     * Dynamically adjusts the active hardware encoder bitrate in-flight via
+     * {@link MediaCodec#PARAMETER_KEY_VIDEO_BITRATE} without restarting the stream.
+     */
+    static boolean setBitrate(int bitrateBps) {
+        Session s = activeSession;
+        return s != null && s.running && s.updateBitrate(bitrateBps);
+    }
+
+    /**
+     * Enumerates available video encoders (hardware-first) with exact alignment, max bounds,
+     * and API 30+ low-latency capability flags so host auto-tuners can pick optimal settings.
+     * Format per line: {@code mime|name|hw=1/0|align=WxH|max=WxH|low_latency=1/0}
+     */
+    static String listHardwareEncoders() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            String[] targetMimes = new String[] {
+                MediaFormat.MIMETYPE_VIDEO_AVC,
+                MediaFormat.MIMETYPE_VIDEO_HEVC,
+                "video/av01"
+            };
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                if (!info.isEncoder()) continue;
+                String name = info.getName();
+                boolean hw = isHardwareCodec(info);
+                for (String mime : targetMimes) {
+                    if (!supportsMime(info, mime)) continue;
+                    int alignW = 16;
+                    int alignH = 16;
+                    int maxW = 1920;
+                    int maxH = 1920;
+                    boolean lowLat = false;
+                    try {
+                        MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(mime);
+                        if (caps != null) {
+                            MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+                            if (vc != null) {
+                                alignW = Math.max(2, vc.getWidthAlignment());
+                                alignH = Math.max(2, vc.getHeightAlignment());
+                                maxW = vc.getSupportedWidths().getUpper();
+                                maxH = vc.getSupportedHeights().getUpper();
+                            }
+                            if (Build.VERSION.SDK_INT >= 30) {
+                                lowLat = caps.isFeatureSupported(
+                                    MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency
+                                );
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(mime)
+                        .append('|').append(name)
+                        .append("|hw=").append(hw ? 1 : 0)
+                        .append("|align=").append(alignW).append('x').append(alignH)
+                        .append("|max=").append(maxW).append('x').append(maxH)
+                        .append("|low_latency=").append(lowLat ? 1 : 0);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return sb.toString();
     }
 
     static void stop() {
@@ -175,20 +255,57 @@ final class VideoStreamer {
         }
     }
 
+    private static final class EncoderSelection {
+        final String name;
+        final String mime;
+        final byte codecId;
+        final boolean isHardware;
+        final int widthAlign;
+        final int heightAlign;
+        final int maxWidth;
+        final int maxHeight;
+        final boolean supportsLowLatency;
+
+        EncoderSelection(
+            String name,
+            String mime,
+            byte codecId,
+            boolean isHardware,
+            int widthAlign,
+            int heightAlign,
+            int maxWidth,
+            int maxHeight,
+            boolean supportsLowLatency
+        ) {
+            this.name = name;
+            this.mime = mime;
+            this.codecId = codecId;
+            this.isHardware = isHardware;
+            this.widthAlign = widthAlign;
+            this.heightAlign = heightAlign;
+            this.maxWidth = maxWidth;
+            this.maxHeight = maxHeight;
+            this.supportsLowLatency = supportsLowLatency;
+        }
+    }
+
     private static final class Session {
         private final Context ctx;
         private final int targetDisplayId;
         private final int maxWidth;
         private final int maxFps;
-        private final int bitrateBps;
+        private final String codecReq;
+        private volatile int bitrateBps;
 
         private final CopyOnWriteArrayList<ClientSink> clients = new CopyOnWriteArrayList<>();
 
         private volatile boolean running;
         private volatile byte[] cachedCodecConfig;
+        private EncoderSelection selectedEncoder;
         private int encWidth;
         private int encHeight;
         private int encDpi = 320;
+        private int reconfigureAttempts = 0;
 
         private MediaCodec codec;
         private Surface inputSurface;
@@ -197,21 +314,29 @@ final class VideoStreamer {
         private Thread encodeThread;
         private Thread pumpThread;
 
-        Session(Context ctx, int targetDisplayId, int maxWidth, int maxFps, int bitrateBps) {
+        Session(Context ctx, int targetDisplayId, int maxWidth, int maxFps, int bitrateBps, String codecReq) {
             this.ctx = ctx;
             this.targetDisplayId = targetDisplayId;
             this.maxWidth = clamp(maxWidth > 0 ? maxWidth : 720, 64, 2160);
             this.maxFps = clamp(maxFps > 0 ? maxFps : 30, 1, 60);
-            this.bitrateBps = clamp(bitrateBps > 0 ? bitrateBps : 2_000_000, 200_000, 20_000_000);
+            this.bitrateBps = clamp(bitrateBps > 0 ? bitrateBps : 2_000_000, 300_000, 20_000_000);
+            this.codecReq = codecReq != null ? codecReq.trim().toLowerCase() : "h264";
         }
 
         void start() throws Exception {
             try {
-                // 1. Resolve target display geometry and compute even-aligned encoder dimensions.
-                resolveGeometry();
+                // 1. Probe hardware MediaCodec encoder and vendor alignment requirements.
+                String mime = ("hevc".equals(codecReq) || "h265".equals(codecReq))
+                    ? MediaFormat.MIMETYPE_VIDEO_HEVC
+                    : MediaFormat.MIMETYPE_VIDEO_AVC;
+                byte codecId = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime)
+                    ? CODEC_HEVC_ANNEXB
+                    : CODEC_H264_ANNEXB;
+                selectedEncoder = selectBestEncoder(mime, codecId);
 
-                // 2. Configure hardware H.264 MediaCodec with Surface input.
-                codec = createAndConfigureCodec(encWidth, encHeight, maxFps, bitrateBps);
+                // 2. Resolve display geometry and configure hardware MediaCodec with downsize-on-error ladder.
+                resolveGeometry(1.0f);
+                codec = configureWithDownsizeLadder();
                 inputSurface = codec.createInputSurface();
                 codec.start();
 
@@ -237,20 +362,57 @@ final class VideoStreamer {
             }
         }
 
+        boolean updateBitrate(int newBitrateBps) {
+            int clamped = clamp(newBitrateBps, 300_000, 20_000_000);
+            this.bitrateBps = clamped;
+            MediaCodec c = codec;
+            if (c == null) return false;
+            try {
+                Bundle params = new Bundle();
+                params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped);
+                c.setParameters(params);
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        private MediaCodec configureWithDownsizeLadder() throws Exception {
+            Throwable lastErr = null;
+            for (float scale : DOWNSIZE_LADDER) {
+                resolveGeometry(scale);
+                try {
+                    return createAndConfigureCodec(selectedEncoder, encWidth, encHeight, maxFps, bitrateBps);
+                } catch (Throwable t) {
+                    lastErr = t;
+                }
+            }
+            // Final fallback: generic createEncoderByType at 50% scale with minimal mandatory keys.
+            resolveGeometry(0.5f);
+            try {
+                return createMinimalCodec(selectedEncoder.mime, encWidth, encHeight, maxFps, bitrateBps);
+            } catch (Throwable t) {
+                if (lastErr instanceof Exception) throw (Exception) lastErr;
+                if (t instanceof Exception) throw (Exception) t;
+                throw new RuntimeException(t);
+            }
+        }
+
         void attachClient(LocalSocket sock) {
             try {
                 ClientSink sink = new ClientSink(sock);
+                byte cid = selectedEncoder != null ? selectedEncoder.codecId : CODEC_H264_ANNEXB;
                 // 1. Immediately send STREAM_INFO (width u16 BE, height u16 BE).
                 byte[] infoPayload = new byte[] {
                     (byte) ((encWidth >>> 8) & 0xFF), (byte) (encWidth & 0xFF),
                     (byte) ((encHeight >>> 8) & 0xFF), (byte) (encHeight & 0xFF),
                 };
-                sink.send(buildPmv1Packet(FLAG_STREAM_INFO, CODEC_H264_ANNEXB, 0L, infoPayload, 0, 4));
+                sink.send(buildPmv1Packet(FLAG_STREAM_INFO, cid, 0L, infoPayload, 0, 4));
 
                 // 2. Immediately send cached CODEC_CONFIG (SPS+PPS) if already emitted.
                 byte[] cfg = cachedCodecConfig;
                 if (cfg != null && cfg.length > 0) {
-                    sink.send(buildPmv1Packet(FLAG_CODEC_CONFIG, CODEC_H264_ANNEXB, 0L, cfg, 0, cfg.length));
+                    sink.send(buildPmv1Packet(FLAG_CODEC_CONFIG, cid, 0L, cfg, 0, cfg.length));
                 }
 
                 clients.add(sink);
@@ -301,7 +463,7 @@ final class VideoStreamer {
         }
 
         @SuppressWarnings("deprecation")
-        private void resolveGeometry() {
+        private void resolveGeometry(float downsizeFactor) {
             int srcW = 1080;
             int srcH = 1920;
             int dpi = 320;
@@ -329,16 +491,31 @@ final class VideoStreamer {
                 } catch (Throwable ignored) {}
             }
 
+            int capW = Math.round(maxWidth * downsizeFactor);
+            if (selectedEncoder != null && selectedEncoder.maxWidth > 0) {
+                capW = Math.min(capW, selectedEncoder.maxWidth);
+            }
+            capW = Math.max(64, capW);
+
             int outW = srcW;
             int outH = srcH;
-            if (outW > maxWidth) {
-                float scale = (float) maxWidth / (float) outW;
-                outW = maxWidth;
+            if (outW > capW) {
+                float scale = (float) capW / (float) outW;
+                outW = capW;
                 outH = Math.round(srcH * scale);
             }
-            // H.264 requires even dimensions.
-            encWidth = Math.max(16, outW & ~1);
-            encHeight = Math.max(16, outH & ~1);
+            if (selectedEncoder != null && selectedEncoder.maxHeight > 0 && outH > selectedEncoder.maxHeight) {
+                float scale = (float) selectedEncoder.maxHeight / (float) outH;
+                outH = selectedEncoder.maxHeight;
+                outW = Math.round(outW * scale);
+            }
+
+            // Enforce safe vendor macroblock alignment (minimum 16px for MediaTek c2.mtk.*,
+            // Exynos c2.exynos.*, and QTI c2.qti.* hardware encoders; or higher if advertised).
+            int alignW = Math.max(16, selectedEncoder != null ? selectedEncoder.widthAlign : 16);
+            int alignH = Math.max(16, selectedEncoder != null ? selectedEncoder.heightAlign : 16);
+            encWidth = alignDown(outW, alignW, 64);
+            encHeight = alignDown(outH, alignH, 64);
             encDpi = clamp(dpi, 72, 640);
         }
 
@@ -413,14 +590,31 @@ final class VideoStreamer {
 
         private void encodeLoop() {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            byte cid = selectedEncoder != null ? selectedEncoder.codecId : CODEC_H264_ANNEXB;
+            int consecutiveErrors = 0;
+
             while (running) {
                 MediaCodec c = codec;
                 if (c == null) break;
                 int outIdx;
                 try {
                     outIdx = c.dequeueOutputBuffer(info, 50_000L);
+                    consecutiveErrors = 0;
                 } catch (Throwable t) {
                     if (!running) break;
+                    consecutiveErrors++;
+                    // Foldable hinge transition or display rotation invalidated the hardware codec:
+                    // rebuild cleanly instead of busy-spinning on IllegalStateException.
+                    if (consecutiveErrors >= 3) {
+                        if (!reconfigureAfterCodecFault()) {
+                            running = false;
+                            break;
+                        }
+                        consecutiveErrors = 0;
+                        cid = selectedEncoder != null ? selectedEncoder.codecId : CODEC_H264_ANNEXB;
+                    } else {
+                        try { Thread.sleep(25L); } catch (InterruptedException ie) { break; }
+                    }
                     continue;
                 }
 
@@ -431,7 +625,7 @@ final class VideoStreamer {
                         byte[] csd = extractCsdFromFormat(c.getOutputFormat());
                         if (csd != null && csd.length > 0) {
                             cachedCodecConfig = csd;
-                            broadcast(buildPmv1Packet(FLAG_CODEC_CONFIG, CODEC_H264_ANNEXB, 0L, csd, 0, csd.length));
+                            broadcast(buildPmv1Packet(FLAG_CODEC_CONFIG, cid, 0L, csd, 0, csd.length));
                         }
                     } catch (Throwable ignored) {}
                     continue;
@@ -449,13 +643,13 @@ final class VideoStreamer {
 
                         if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
                             cachedCodecConfig = data;
-                            broadcast(buildPmv1Packet(FLAG_CODEC_CONFIG, CODEC_H264_ANNEXB, 0L, data, 0, data.length));
+                            broadcast(buildPmv1Packet(FLAG_CODEC_CONFIG, cid, 0L, data, 0, data.length));
                         } else {
                             byte flags = ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0)
                                 ? FLAG_KEYFRAME
                                 : FLAG_DELTA;
                             long ptsUs = Math.max(0L, info.presentationTimeUs);
-                            broadcast(buildPmv1Packet(flags, CODEC_H264_ANNEXB, ptsUs, data, 0, data.length));
+                            broadcast(buildPmv1Packet(flags, cid, ptsUs, data, 0, data.length));
                         }
                     }
                 } catch (Throwable ignored) {
@@ -466,6 +660,52 @@ final class VideoStreamer {
                 if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                     break;
                 }
+            }
+        }
+
+        /**
+         * Tears down and recreates the hardware encoder + mirroring display after a foldable
+         * fold/unfold or rotation codec fault, emitting fresh {@code STREAM_INFO} to active clients.
+         */
+        private boolean reconfigureAfterCodecFault() {
+            if (!running || reconfigureAttempts >= MAX_RECONFIGURE_RETRIES) {
+                return false;
+            }
+            reconfigureAttempts++;
+            if (mirrorDisplay != null) {
+                try { mirrorDisplay.release(); } catch (Throwable ignored) {}
+                mirrorDisplay = null;
+            }
+            if (surfaceControlDisplay != null) {
+                destroySurfaceControlDisplay(surfaceControlDisplay);
+                surfaceControlDisplay = null;
+            }
+            if (codec != null) {
+                try { codec.stop(); } catch (Throwable ignored) {}
+                try { codec.release(); } catch (Throwable ignored) {}
+                codec = null;
+            }
+            if (inputSurface != null) {
+                try { inputSurface.release(); } catch (Throwable ignored) {}
+                inputSurface = null;
+            }
+            try {
+                Thread.sleep(150L);
+                cachedCodecConfig = null;
+                codec = configureWithDownsizeLadder();
+                inputSurface = codec.createInputSurface();
+                codec.start();
+                attachDisplaySource();
+                byte cid = selectedEncoder != null ? selectedEncoder.codecId : CODEC_H264_ANNEXB;
+                byte[] infoPayload = new byte[] {
+                    (byte) ((encWidth >>> 8) & 0xFF), (byte) (encWidth & 0xFF),
+                    (byte) ((encHeight >>> 8) & 0xFF), (byte) (encHeight & 0xFF),
+                };
+                broadcast(buildPmv1Packet(FLAG_STREAM_INFO, cid, 0L, infoPayload, 0, 4));
+                requestSyncFrame();
+                return true;
+            } catch (Throwable t) {
+                return false;
             }
         }
 
@@ -519,8 +759,81 @@ final class VideoStreamer {
         }
     }
 
-    private static MediaCodec createAndConfigureCodec(int w, int h, int fps, int bitrate) throws Exception {
-        MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+    private static boolean supportsMime(MediaCodecInfo info, String mime) {
+        for (String t : info.getSupportedTypes()) {
+            if (t.equalsIgnoreCase(mime)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isHardwareCodec(MediaCodecInfo info) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            return info.isHardwareAccelerated() && !info.isSoftwareOnly();
+        }
+        String lower = info.getName().toLowerCase();
+        return !lower.startsWith("c2.android.")
+            && !lower.startsWith("omx.google.")
+            && !lower.contains(".sw.");
+    }
+
+    private static EncoderSelection selectBestEncoder(String mime, byte codecId) {
+        EncoderSelection bestHw = null;
+        EncoderSelection bestSw = null;
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                if (!info.isEncoder() || !supportsMime(info, mime)) continue;
+                boolean hw = isHardwareCodec(info);
+                int alignW = 16;
+                int alignH = 16;
+                int maxW = 2160;
+                int maxH = 3840;
+                boolean lowLat = false;
+                try {
+                    MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(mime);
+                    if (caps != null) {
+                        MediaCodecInfo.VideoCapabilities vc = caps.getVideoCapabilities();
+                        if (vc != null) {
+                            alignW = Math.max(16, vc.getWidthAlignment());
+                            alignH = Math.max(16, vc.getHeightAlignment());
+                            maxW = vc.getSupportedWidths().getUpper();
+                            maxH = vc.getSupportedHeights().getUpper();
+                        }
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            lowLat = caps.isFeatureSupported(
+                                MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency
+                            );
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                EncoderSelection cand = new EncoderSelection(
+                    info.getName(), mime, codecId, hw, alignW, alignH, maxW, maxH, lowLat
+                );
+                if (hw) {
+                    // Prefer low-latency hardware encoders first, then first advertised vendor HW codec
+                    // (e.g. c2.qti.*, c2.exynos.*, c2.mtk.*, c2.google.*).
+                    if (bestHw == null || (cand.supportsLowLatency && !bestHw.supportsLowLatency)) {
+                        bestHw = cand;
+                    }
+                } else if (bestSw == null) {
+                    bestSw = cand;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        if (bestHw != null) return bestHw;
+        if (bestSw != null) return bestSw;
+        return new EncoderSelection(null, mime, codecId, false, 16, 16, 2160, 3840, false);
+    }
+
+    private static MediaCodec createAndConfigureCodec(
+        EncoderSelection sel,
+        int w,
+        int h,
+        int fps,
+        int bitrate
+    ) throws Exception {
+        MediaFormat fmt = MediaFormat.createVideoFormat(sel.mime, w, h);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
@@ -529,23 +842,66 @@ final class VideoStreamer {
         if (Build.VERSION.SDK_INT >= 29) {
             fmt.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (float) fps);
         }
+        // Low-latency operating-rate hint supported by QTI, Exynos, Tensor, and MediaTek encoders.
+        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+        if (Build.VERSION.SDK_INT >= 30 && sel.supportsLowLatency) {
+            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+        }
 
-        MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        MediaCodec codec = sel.name != null
+            ? MediaCodec.createByCodecName(sel.name)
+            : MediaCodec.createEncoderByType(sel.mime);
         try {
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             return codec;
         } catch (Throwable firstErr) {
-            // Retry with minimal mandatory keys in case a vendor codec rejects optional rate keys.
+            // Retry on the same hardware codec with minimal mandatory keys in case the vendor
+            // HAL rejects optional rate/low-latency keys.
             try { codec.release(); } catch (Throwable ignored) {}
-            MediaFormat minimal = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+            MediaFormat minimal = MediaFormat.createVideoFormat(sel.mime, w, h);
             minimal.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             minimal.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             minimal.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             minimal.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-            MediaCodec retry = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            retry.configure(minimal, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            return retry;
+            MediaCodec retry = sel.name != null
+                ? MediaCodec.createByCodecName(sel.name)
+                : MediaCodec.createEncoderByType(sel.mime);
+            try {
+                retry.configure(minimal, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                return retry;
+            } catch (Throwable secondErr) {
+                try { retry.release(); } catch (Throwable ignored) {}
+                throw (secondErr instanceof Exception) ? (Exception) secondErr : new RuntimeException(secondErr);
+            }
         }
+    }
+
+    private static MediaCodec createMinimalCodec(
+        String mime,
+        int w,
+        int h,
+        int fps,
+        int bitrate
+    ) throws Exception {
+        MediaFormat minimal = MediaFormat.createVideoFormat(mime, w, h);
+        minimal.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        minimal.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+        minimal.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+        minimal.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+        MediaCodec codec = MediaCodec.createEncoderByType(mime);
+        try {
+            codec.configure(minimal, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            return codec;
+        } catch (Throwable t) {
+            try { codec.release(); } catch (Throwable ignored) {}
+            throw (t instanceof Exception) ? (Exception) t : new RuntimeException(t);
+        }
+    }
+
+    private static int alignDown(int value, int alignment, int minVal) {
+        int a = Math.max(2, alignment);
+        int aligned = (value / a) * a;
+        return Math.max(minVal, aligned);
     }
 
     private static byte[] extractCsdFromFormat(MediaFormat format) {

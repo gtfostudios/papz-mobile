@@ -651,21 +651,44 @@ impl WatchBackend for AndroidWatchBackend {
                     logical_height: vd_h,
                 }
             } else {
-                // Fast path (Display 0): on-device scaled WebP (~25 KB over Wi-Fi vs ~2 MB raw PNG).
-                let encoded = if let Ok((w, h, webp)) = self
+                // Fast path (Display 0): on-device 64-bit FNV-1a smart-diff WebP (~15 bytes UNCHANGED
+                // skip when idle; ~25 KB scaled WebP over Wi-Fi vs ~2 MB raw PNG when changed).
+                let encoded = match self
                     .device
-                    .helper_screencap_webp(max_dimension, quality)
+                    .screencap_webp_if_newer(None, quality, max_dimension, *last_vd_seq)
                     .await
                 {
-                    wrap_preencoded_webp(w, h, webp)
-                } else {
-                    let Ok(raw_png) = self.device.screencap_png().await else {
-                        return WatchCaptureOutcome::Unavailable;
-                    };
-                    let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dimension) else {
-                        return WatchCaptureOutcome::Unavailable;
-                    };
-                    enc
+                    Ok(SmartFrame { unchanged: true, .. }) => {
+                        return WatchCaptureOutcome::Unchanged;
+                    }
+                    Ok(SmartFrame {
+                        seq,
+                        unchanged: false,
+                        webp: Some(webp_bytes),
+                    }) => {
+                        *last_vd_seq = seq;
+                        let (w, h) =
+                            parse_webp_dimensions(&webp_bytes).unwrap_or((device_w, device_h));
+                        wrap_preencoded_webp(w, h, webp_bytes)
+                    }
+                    _ => {
+                        if let Ok((w, h, webp)) = self
+                            .device
+                            .helper_screencap_webp(max_dimension, quality)
+                            .await
+                        {
+                            wrap_preencoded_webp(w, h, webp)
+                        } else {
+                            let Ok(raw_png) = self.device.screencap_png().await else {
+                                return WatchCaptureOutcome::Unavailable;
+                            };
+                            let Ok(enc) = encode_for_agent(&raw_png, "webp", quality, max_dimension)
+                            else {
+                                return WatchCaptureOutcome::Unavailable;
+                            };
+                            enc
+                        }
+                    }
                 };
                 WatchCaptureOutcome::Frame {
                     encoded,

@@ -55,8 +55,29 @@ pub struct RunnerHealth {
     pub screen_height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_hevc_encode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+}
+
+/// Optimized on-device iOS screenshot reply from `GET /screenshot?max_dim=...&format=...&if_hash=...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IosOptimizedShot {
+    /// Device pixel hash matched `if_hash` (`HTTP 304 Not Modified`, zero bytes transferred).
+    Unchanged { hash: String },
+    /// Fresh image bytes (JPEG/HEIC/PNG) with optional on-device hash and dimensions.
+    Image {
+        bytes: Vec<u8>,
+        content_type: String,
+        hash: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
 }
 
 /// Optional query parameters for `GET /snapshot` on `PapzIosRunner`.
@@ -272,6 +293,92 @@ impl PapzIosRunnerClient {
             ));
         }
         Ok(decoded)
+    }
+
+    /// Captures an on-device downscaled/compressed screenshot (`GET /screenshot?max_dim=...`)
+    /// with optional `if_hash` `HTTP 304 Not Modified` zero-byte short-circuiting.
+    ///
+    /// Gracefully accepts legacy full-resolution `image/png` responses from older `.ipa` runners
+    /// that ignore query parameters.
+    pub async fn screenshot_optimized(
+        &self,
+        max_dim: u32,
+        format: &str,
+        quality: u8,
+        if_hash: Option<&str>,
+    ) -> Result<IosOptimizedShot, IosError> {
+        let mut params = Vec::with_capacity(4);
+        if max_dim > 0 {
+            params.push(format!("max_dim={max_dim}"));
+        }
+        let fmt = format.trim().to_ascii_lowercase();
+        if !fmt.is_empty() {
+            params.push(format!("format={}", percent_encode_query(&fmt)));
+        }
+        params.push(format!("quality={}", quality.clamp(40, 100)));
+        if let Some(h) = if_hash.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("if_hash={}", percent_encode_query(h)));
+        }
+        let path = format!("/screenshot?{}", params.join("&"));
+        let (status, headers, body) = self.request_raw("GET", &path, None).await?;
+        if status == 304 {
+            let hash = header_value(&headers, "x-papz-frame-hash")
+                .map(ToString::to_string)
+                .or_else(|| if_hash.map(ToString::to_string))
+                .unwrap_or_default();
+            return Ok(IosOptimizedShot::Unchanged { hash });
+        }
+        if !(200..300).contains(&status) {
+            return Err(IosError::RunnerHttp {
+                status,
+                body: String::from_utf8_lossy(&body).trim().to_string(),
+            });
+        }
+        let content_type = header_value(&headers, "content-type")
+            .unwrap_or("application/octet-stream")
+            .split(';')
+            .next()
+            .unwrap_or("application/octet-stream")
+            .trim()
+            .to_ascii_lowercase();
+        let hash = header_value(&headers, "x-papz-frame-hash").map(ToString::to_string);
+        let width = header_value(&headers, "x-papz-width").and_then(|s| s.parse::<u32>().ok());
+        let height = header_value(&headers, "x-papz-height").and_then(|s| s.parse::<u32>().ok());
+
+        // Handle JSON `{ "png_base64": "..." }` fallback if an older runner emits JSON.
+        if body.starts_with(b"{") {
+            #[derive(Deserialize)]
+            struct JsonShot {
+                png_base64: String,
+            }
+            let parsed: JsonShot = serde_json::from_slice(&body)?;
+            let decoded = BASE64_STANDARD
+                .decode(parsed.png_base64.trim().as_bytes())
+                .map_err(|e| IosError::Protocol(format!("invalid png_base64 from runner: {e}")))?;
+            return Ok(IosOptimizedShot::Image {
+                bytes: decoded,
+                content_type: "image/png".to_string(),
+                hash,
+                width,
+                height,
+            });
+        }
+
+        let resolved_ct = if body.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png".to_string()
+        } else if body.starts_with(b"\xff\xd8\xff") {
+            "image/jpeg".to_string()
+        } else {
+            content_type
+        };
+
+        Ok(IosOptimizedShot::Image {
+            bytes: body,
+            content_type: resolved_ct,
+            hash,
+            width,
+            height,
+        })
     }
 
     /// Dispatches a tap at logical point `(x, y)` via `POST /tap`.
@@ -542,17 +649,17 @@ impl PapzIosRunnerClient {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    async fn request_ok_bytes(
+    async fn request_raw(
         &self,
         method: &str,
         path: &str,
         json_body: Option<&serde_json::Value>,
-    ) -> Result<Vec<u8>, IosError> {
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>), IosError> {
         let body_bytes = match json_body {
             Some(v) => Some(serde_json::to_vec(v)?),
             None => None,
         };
-        let (status, resp_body) = match &self.transport {
+        match &self.transport {
             RunnerTransport::Tcp { host, port } => {
                 let addr = format!("{host}:{port}");
                 let mut stream = timeout(self.io_timeout, TcpStream::connect(&addr))
@@ -563,7 +670,7 @@ impl PapzIosRunnerClient {
                     .map_err(|e| {
                         IosError::RunnerUnavailable(format!("could not connect to {addr}: {e}"))
                     })?;
-                exchange_http11(
+                exchange_http11_with_headers(
                     &mut stream,
                     &addr,
                     method,
@@ -571,7 +678,7 @@ impl PapzIosRunnerClient {
                     body_bytes.as_deref(),
                     self.io_timeout,
                 )
-                .await?
+                .await
             }
             RunnerTransport::Usbmux { device_id, port } => {
                 let mut stream = usbmux::connect_device_port(*device_id, *port)
@@ -582,7 +689,7 @@ impl PapzIosRunnerClient {
                         ))
                     })?;
                 let host_hdr = format!("127.0.0.1:{port}");
-                exchange_http11(
+                exchange_http11_with_headers(
                     &mut stream,
                     &host_hdr,
                     method,
@@ -590,10 +697,18 @@ impl PapzIosRunnerClient {
                     body_bytes.as_deref(),
                     self.io_timeout,
                 )
-                .await?
+                .await
             }
-        };
+        }
+    }
 
+    async fn request_ok_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<&serde_json::Value>,
+    ) -> Result<Vec<u8>, IosError> {
+        let (status, _headers, resp_body) = self.request_raw(method, path, json_body).await?;
         if !(200..300).contains(&status) {
             return Err(IosError::RunnerHttp {
                 status,
@@ -602,6 +717,13 @@ impl PapzIosRunnerClient {
         }
         Ok(resp_body)
     }
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 fn percent_encode_query(input: &str) -> String {
@@ -617,6 +739,7 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+#[allow(dead_code)]
 async fn exchange_http11<S>(
     stream: &mut S,
     host: &str,
@@ -625,6 +748,22 @@ async fn exchange_http11<S>(
     body: Option<&[u8]>,
     io_timeout: Duration,
 ) -> Result<(u16, Vec<u8>), IosError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (status, _headers, resp_body) =
+        exchange_http11_with_headers(stream, host, method, path, body, io_timeout).await?;
+    Ok((status, resp_body))
+}
+
+async fn exchange_http11_with_headers<S>(
+    stream: &mut S,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    io_timeout: Duration,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), IosError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -691,14 +830,20 @@ where
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| IosError::Protocol(format!("malformed HTTP status line: {status_line}")))?;
 
-    let is_chunked = header_str.lines().skip(1).any(|line| {
+    let mut parsed_headers = Vec::new();
+    let mut is_chunked = false;
+    for line in header_str.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-        } else {
-            false
+            let k = name.trim().to_string();
+            let v = val.trim().to_string();
+            if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+            parsed_headers.push((k, v));
         }
-    });
+    }
 
     let body_slice = &raw[header_end + 4..];
     let body_bytes = if is_chunked {
@@ -707,7 +852,7 @@ where
         body_slice.to_vec()
     };
 
-    Ok((status, body_bytes))
+    Ok((status, parsed_headers, body_bytes))
 }
 
 fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, IosError> {
@@ -1487,5 +1632,98 @@ mod tests {
         let sb = parse_ios_ax_tree_json(already_upright_sb, 2.0).unwrap();
         let settings = sb.nodes.iter().find(|n| n.label == "Settings").unwrap();
         assert_eq!(settings.bounds, Rect::new(296, 903, 376, 983));
+    }
+
+    #[tokio::test]
+    async fn screenshot_optimized_handles_304_jpeg_and_legacy_png() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            // 1. Fresh JPEG response with X-Papz-Frame-Hash + dimensions
+            let (mut s1, _) = listener.accept().await.expect("acc1");
+            let mut req1 = [0u8; 512];
+            let n1 = s1.read(&mut req1).await.expect("r1");
+            let req1_str = std::str::from_utf8(&req1[..n1]).unwrap();
+            assert!(req1_str.starts_with("GET /screenshot?max_dim=768&format=jpeg&quality=82 "));
+            let fake_jpg = b"\xff\xd8\xff\xe0FAKEJPEG";
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Papz-Frame-Hash: deadbeef00001111\r\nX-Papz-Width: 576\r\nX-Papz-Height: 768\r\nConnection: close\r\n\r\n",
+                fake_jpg.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            s1.write_all(fake_jpg).await.unwrap();
+            drop(s1);
+
+            // 2. Unchanged 304 Not Modified response
+            let (mut s2, _) = listener.accept().await.expect("acc2");
+            let mut req2 = [0u8; 512];
+            let n2 = s2.read(&mut req2).await.expect("r2");
+            let req2_str = std::str::from_utf8(&req2[..n2]).unwrap();
+            assert!(req2_str.contains("if_hash=deadbeef00001111"));
+            let resp2 = "HTTP/1.1 304 Not Modified\r\nX-Papz-Frame-Hash: deadbeef00001111\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+            drop(s2);
+
+            // 3. Legacy .ipa fallback returning full PNG with no X-Papz headers
+            let (mut s3, _) = listener.accept().await.expect("acc3");
+            let mut req3 = [0u8; 512];
+            let _ = s3.read(&mut req3).await.expect("r3");
+            let fake_png = b"\x89PNG\r\n\x1a\nFAKEPNG";
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                fake_png.len()
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+            s3.write_all(fake_png).await.unwrap();
+            drop(s3);
+        });
+
+        let client = PapzIosRunnerClient::new_local(port);
+
+        let shot1 = client
+            .screenshot_optimized(768, "jpeg", 82, None)
+            .await
+            .expect("shot1");
+        assert_eq!(
+            shot1,
+            IosOptimizedShot::Image {
+                bytes: b"\xff\xd8\xff\xe0FAKEJPEG".to_vec(),
+                content_type: "image/jpeg".to_string(),
+                hash: Some("deadbeef00001111".to_string()),
+                width: Some(576),
+                height: Some(768),
+            }
+        );
+
+        let shot2 = client
+            .screenshot_optimized(768, "jpeg", 82, Some("deadbeef00001111"))
+            .await
+            .expect("shot2");
+        assert_eq!(
+            shot2,
+            IosOptimizedShot::Unchanged {
+                hash: "deadbeef00001111".to_string(),
+            }
+        );
+
+        let shot3 = client
+            .screenshot_optimized(768, "jpeg", 82, Some("deadbeef00001111"))
+            .await
+            .expect("shot3");
+        assert_eq!(
+            shot3,
+            IosOptimizedShot::Image {
+                bytes: b"\x89PNG\r\n\x1a\nFAKEPNG".to_vec(),
+                content_type: "image/png".to_string(),
+                hash: None,
+                width: None,
+                height: None,
+            }
+        );
+
+        server.await.expect("server join");
     }
 }

@@ -459,6 +459,21 @@ impl IosDevice {
         }
     }
 
+    /// Captures an on-device downscaled/compressed screenshot with optional `if_hash` `304 Not Modified`
+    /// short-circuiting via `PapzIosRunner` (`vImageScale_ARGB8888` + hardware JPEG/HEIC/PNG).
+    /// Transparently supports legacy `.ipa` runners that ignore query parameters and return full PNG.
+    pub async fn capture_screenshot_optimized(
+        &self,
+        max_dim: u32,
+        format: &str,
+        quality: u8,
+        if_hash: Option<&str>,
+    ) -> Result<crate::xctest::IosOptimizedShot, IosError> {
+        self.runner_client()
+            .screenshot_optimized(max_dim, format, quality, if_hash)
+            .await
+    }
+
     /// Captures a screenshot via the standard driver path, falling back to DVT `ScreenshotClient`
     /// on physical USB targets when `--features idevice-host` is compiled in and the runner fails.
     pub async fn capture_screenshot_png_with_dvt_fallback(

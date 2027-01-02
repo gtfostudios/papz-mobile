@@ -6549,11 +6549,18 @@ async fn start_watch_h264_pump(
     max_width: u32,
     max_fps: u32,
 ) -> Result<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
+    // Auto-select transport-appropriate initial bitrate: Wireless ADB (`ip:port`) starts at
+    // 2.5 Mbps (cap 4 Mbps), USB starts at 4 Mbps (cap 6 Mbps).
+    let is_wifi = dev.serial().contains(':');
+    let target_bitrate: u32 = if is_wifi { 4_000_000 } else { 6_000_000 };
+    let initial_bitrate: u32 = if is_wifi { 2_500_000 } else { 4_000_000 };
+    let min_bitrate: u32 = 800_000;
+
     let stream_cfg = VideoStreamConfig {
         display_id,
         max_width,
         max_fps,
-        bit_rate_bps: 4_000_000,
+        bit_rate_bps: initial_bitrate,
     };
     dev.start_video_stream(&stream_cfg)
         .await
@@ -6567,7 +6574,17 @@ async fn start_watch_h264_pump(
     };
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let pump_handle = handle.clone();
+    let tune_dev = dev.clone();
     let task = tokio::spawn(async move {
+        // AIMD dynamic bitrate controller: steps down -30% on sustained stall/jitter, recovers
+        // +15% after 10 s of smooth delivery via live `VIDEO_BITRATE` without dropping frames.
+        let mut current_bitrate = initial_bitrate;
+        let mut slow_streak: u8 = 0;
+        let mut last_step_change = std::time::Instant::now();
+        let mut last_packet_at = std::time::Instant::now();
+        let mut recent_bytes: usize = 0;
+        let mut window_start = std::time::Instant::now();
+
         loop {
             tokio::select! {
                 biased;
@@ -6579,7 +6596,53 @@ async fn start_watch_h264_pump(
                 pkt = Pmv1Packet::read_async(&mut vid_stream) => {
                     match pkt {
                         Ok(p) => {
+                            let now = std::time::Instant::now();
+                            let gap_ms = now.duration_since(last_packet_at).as_millis();
+                            last_packet_at = now;
+                            recent_bytes = recent_bytes.saturating_add(p.payload.len());
+
                             pump_handle.push_video_packet(p).await;
+
+                            // Evaluate AIMD only on active motion (>32 KB/s) so idle repeats do not trigger false drops.
+                            let win_elapsed = now.duration_since(window_start);
+                            if win_elapsed >= std::time::Duration::from_secs(1) {
+                                let bps = (recent_bytes as u64)
+                                    .saturating_mul(8_000)
+                                    / (win_elapsed.as_millis() as u64).max(1);
+                                recent_bytes = 0;
+                                window_start = now;
+                                if bps > 256_000 && gap_ms > 280 {
+                                    slow_streak = slow_streak.saturating_add(1);
+                                } else {
+                                    slow_streak = 0;
+                                }
+
+                                if slow_streak >= 2
+                                    && current_bitrate > min_bitrate
+                                    && now.duration_since(last_step_change)
+                                        >= std::time::Duration::from_secs(3)
+                                {
+                                    let next = ((current_bitrate as u64 * 70) / 100)
+                                        .max(min_bitrate as u64) as u32;
+                                    if next < current_bitrate && tune_dev.set_video_bitrate(next).await.is_ok() {
+                                        current_bitrate = next;
+                                        last_step_change = now;
+                                        slow_streak = 0;
+                                    }
+                                } else if slow_streak == 0
+                                    && current_bitrate < target_bitrate
+                                    && bps > 256_000
+                                    && now.duration_since(last_step_change)
+                                        >= std::time::Duration::from_secs(10)
+                                {
+                                    let next = ((current_bitrate as u64 * 115) / 100)
+                                        .min(target_bitrate as u64) as u32;
+                                    if next > current_bitrate && tune_dev.set_video_bitrate(next).await.is_ok() {
+                                        current_bitrate = next;
+                                        last_step_change = now;
+                                    }
+                                }
+                            }
                         }
                         Err(_) => break,
                     }

@@ -1495,6 +1495,19 @@ impl AndroidDevice {
         self.helper_video_start(config).await
     }
 
+    /// Dynamically updates the active hardware encoder bitrate in-flight (`VIDEO_BITRATE`).
+    pub async fn set_video_bitrate(&self, bitrate_bps: u32) -> Result<(), AdbError> {
+        self.helper_video_set_bitrate(bitrate_bps).await
+    }
+
+    /// Lists available on-device hardware & software video encoders (`ENCODERS`).
+    pub async fn list_hardware_encoders(
+        &self,
+    ) -> Result<Vec<crate::helper::HardwareEncoderInfo>, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_list_encoders().await
+    }
+
     /// Stops the active hardware `MediaCodec` H.264 video stream and releases its mirror display.
     pub async fn stop_video_stream(&self) -> Result<(), AdbError> {
         self.helper_video_stop().await

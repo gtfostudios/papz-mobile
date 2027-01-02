@@ -4,6 +4,15 @@ import PapzIosRunnerObjC
 #if canImport(Darwin)
 import Darwin
 #endif
+#if canImport(Accelerate)
+import Accelerate
+#endif
+#if canImport(ImageIO)
+import ImageIO
+#endif
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 #if canImport(XCTest)
 import XCTest
@@ -251,7 +260,7 @@ public final class PapzRunnerServer {
         case ("GET", "/snapshot"):
             reply(handleSnapshot(req.query))
         case ("GET", "/screenshot"):
-            reply(handleScreenshot())
+            reply(handleScreenshot(req.query))
         case ("POST", "/tap"):
             reply(handleTap(req.body))
         case ("POST", "/double_tap"):
@@ -586,6 +595,9 @@ public final class PapzRunnerServer {
     private func handleHealth() -> Data {
         var capabilities = [
             "snapshot_bounded",
+            "screenshot_optimized",
+            "screenshot_if_hash_304",
+            "vimage_downscale",
             "double_tap",
             "long_press",
             "drag",
@@ -601,13 +613,25 @@ public final class PapzRunnerServer {
         if papz_ax_snapshot_limits_active() {
             capabilities.append("ax_depth_cap")
         }
+        let heicSupported = supportsHardwareHeicEncoding()
+        if heicSupported {
+            capabilities.append("hardware_heic_encode")
+        }
+        let availMemMb = availableMemoryMegabytes()
+        let totalRamMb = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
+        let deviceTier = totalRamMb <= 2500 ? "low_ram_2gb" : (totalRamMb <= 4500 ? "mid_ram_4gb" : "high_ram_6gb_plus")
 
         var payload: [String: Any] = [
             "ok": true,
             "service": "papz-ios-runner",
-            "version": "0.2.1",
+            "version": "0.2.2",
+            "hardware_hevc_encode": heicSupported,
+            "device_tier": deviceTier,
             "capabilities": capabilities,
         ]
+        if let avail = availMemMb {
+            payload["available_memory_mb"] = avail
+        }
         if let active = activeBundleId {
             payload["bundle_id"] = active
         }
@@ -716,21 +740,251 @@ public final class PapzRunnerServer {
         #endif
     }
 
-    private func handleScreenshot() -> Data {
+    private func availableMemoryMegabytes() -> Int? {
+        #if canImport(Darwin)
+        if #available(iOS 13.0, *) {
+            return Int(os_proc_available_memory() / (1024 * 1024))
+        }
+        #endif
+        return nil
+    }
+
+    private func supportsHardwareHeicEncoding() -> Bool {
+        #if canImport(ImageIO)
+        if let types = CGImageDestinationCopyTypeIdentifiers() as? [String] {
+            return types.contains("public.heic")
+        }
+        #endif
+        return false
+    }
+
+    /// Captures the screen with optional on-device `vImageScale_ARGB8888` downscaling, hardware
+    /// `CGImageDestination` JPEG/HEIC/PNG encoding, 64-bit FNV-1a `if_hash` `304 Not Modified`
+    /// short-circuiting, and live `os_proc_available_memory()` Jetsam headroom protection for
+    /// 2 GiB A10 iPads. Bare `GET /screenshot` preserves exact legacy full-resolution PNG output.
+    private func handleScreenshot(_ query: [String: String]) -> Data {
         #if canImport(XCTest) && canImport(UIKit)
+        let requestedFmt = (query["format"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let requestedMaxDim = Int(query["max_dim"] ?? "") ?? 0
+        let requestedQuality = Int(query["quality"] ?? "") ?? 82
+        let ifHash = query["if_hash"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // Preserve exact legacy bare `GET /screenshot` behavior when no optimization params are passed.
+        if requestedFmt.isEmpty && requestedMaxDim <= 0 && (ifHash == nil || ifHash!.isEmpty) {
+            return runOnMainCatching {
+                let pngData: Data = autoreleasepool {
+                    XCUIScreen.main.screenshot().pngRepresentation
+                }
+                guard !pngData.isEmpty else {
+                    return self.httpJsonResponse(status: 500, payload: ["error": "screenshot capture returned empty PNG"])
+                }
+                return self.httpBinaryResponse(status: 200, contentType: "image/png", body: pngData)
+            }
+        }
+
         return runOnMainCatching {
-            let pngData: Data = autoreleasepool {
-                XCUIScreen.main.screenshot().pngRepresentation
+            // 1. Live Jetsam guard: on 2 GiB A10 iPads with <180 MiB remaining, cap max_dim <= 768
+            //    and prefer low-RAM JPEG encoding to avoid Jetsam OOM kills.
+            let availMb = self.availableMemoryMegabytes()
+            let tightMemory = (availMb ?? 512) < 180
+            var effectiveMaxDim = requestedMaxDim > 0 ? max(64, min(requestedMaxDim, 4096)) : 0
+            var effectiveFmt = requestedFmt.isEmpty ? "png" : requestedFmt
+            if tightMemory {
+                if effectiveMaxDim == 0 || effectiveMaxDim > 768 {
+                    effectiveMaxDim = 768
+                }
+                if effectiveFmt == "heic" {
+                    effectiveFmt = "jpeg"
+                }
             }
-            guard !pngData.isEmpty else {
-                return self.httpJsonResponse(status: 500, payload: ["error": "screenshot capture returned empty PNG"])
+            let qualityFloat = Double(max(40, min(100, requestedQuality))) / 100.0
+
+            // 2. Capture CGImage inside autoreleasepool (avoids retaining multi-MB UIImage backing stores).
+            guard let cgImage: CGImage = autoreleasepool(invoking: {
+                XCUIScreen.main.screenshot().image.cgImage
+            }) else {
+                return self.httpJsonResponse(status: 500, payload: ["error": "screenshot capture returned nil CGImage"])
             }
-            return self.httpBinaryResponse(status: 200, contentType: "image/png", body: pngData)
+
+            // 3. Fast sampled 64-bit FNV-1a hash directly from CGImage pixel provider (~0.4 ms)
+            //    so unchanged frames short-circuit with HTTP 304 Not Modified before scaling/encoding.
+            let frameHash = self.computeCgImageHash64Hex(cgImage)
+            if let expected = ifHash, !expected.isEmpty, expected == frameHash {
+                return self.httpEmptyResponse(status: 304, extraHeaders: [
+                    ("X-Papz-Frame-Hash", frameHash),
+                    ("X-Papz-Width", "\(cgImage.width)"),
+                    ("X-Papz-Height", "\(cgImage.height)"),
+                ])
+            }
+
+            // 4. Scale on-device via Accelerate vImageScale_ARGB8888 (exact 1:1 pixels, avoiding
+            //    UIGraphicsImageRenderer's Retina scale-factor trap and minimizing peak RAM).
+            let targetImage: CGImage = autoreleasepool {
+                self.downscaleCgImageIfNeeded(cgImage, maxDim: effectiveMaxDim) ?? cgImage
+            }
+            let outW = targetImage.width
+            let outH = targetImage.height
+
+            // 5. Hardware-accelerated ImageIO encode (JPEG / HEIC / PNG).
+            let encoded: (Data, String)? = autoreleasepool {
+                self.encodeCgImage(targetImage, format: effectiveFmt, quality: qualityFloat)
+            }
+            guard let (body, contentType) = encoded, !body.isEmpty else {
+                return self.httpJsonResponse(status: 500, payload: ["error": "screenshot encoding failed"])
+            }
+
+            var headers: [(String, String)] = [
+                ("X-Papz-Frame-Hash", frameHash),
+                ("X-Papz-Width", "\(outW)"),
+                ("X-Papz-Height", "\(outH)"),
+            ]
+            if let avail = availMb {
+                headers.append(("X-Papz-Available-Memory-Mb", "\(avail)"))
+            }
+            return self.httpBinaryResponse(status: 200, contentType: contentType, body: body, extraHeaders: headers)
         }
         #else
         return httpJsonResponse(status: 501, payload: ["error": "XCUIScreen screenshot requires an iOS UI test target"])
         #endif
     }
+
+    #if canImport(CoreGraphics)
+    private func computeCgImageHash64Hex(_ cgImage: CGImage) -> String {
+        let w = cgImage.width
+        let h = cgImage.height
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        hash = (hash ^ UInt64(w)) &* prime
+        hash = (hash ^ UInt64(h)) &* prime
+
+        if let provider = cgImage.dataProvider, let cfData = provider.data {
+            let len = CFDataGetLength(cfData)
+            if let ptr = CFDataGetBytePtr(cfData), len > 0 {
+                let bytesPerRow = max(1, cgImage.bytesPerRow)
+                let bpp = max(1, cgImage.bitsPerPixel / 8)
+                let rowStep = max(1, h / 48)
+                let colStep = max(1, w / 32)
+                var y = 0
+                while y < h {
+                    let rowOff = y * bytesPerRow
+                    var x = 0
+                    while x < w {
+                        let off = rowOff + x * bpp
+                        if off + 3 < len {
+                            let sample = UInt64(ptr[off])
+                                | (UInt64(ptr[off + 1]) << 8)
+                                | (UInt64(ptr[off + 2]) << 16)
+                                | (UInt64(ptr[off + 3]) << 24)
+                            hash = (hash ^ sample) &* prime
+                        }
+                        x += colStep
+                    }
+                    y += rowStep
+                }
+            }
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    private func downscaleCgImageIfNeeded(_ cgImage: CGImage, maxDim: Int) -> CGImage? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        let longest = max(srcW, srcH)
+        guard maxDim > 0 && longest > maxDim else { return cgImage }
+
+        let scale = Double(maxDim) / Double(longest)
+        let dstW = max(1, Int((Double(srcW) * scale).rounded()))
+        let dstH = max(1, Int((Double(srcH) * scale).rounded()))
+
+        #if canImport(Accelerate)
+        // Use Accelerate vImageScale_ARGB8888 with an explicit 8-bit sRGB format to avoid
+        // UIKit Retina multiplier bloat and minimize peak working memory on 2 GiB iPads.
+        var format = vImage_CGImageFormat(
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            colorSpace: Unmanaged.passUnretained(CGColorSpaceCreateDeviceRGB()),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+            version: 0,
+            decode: nil,
+            renderingIntent: .defaultIntent
+        )
+        var srcBuf = vImage_Buffer()
+        let initErr = vImageBuffer_InitWithCGImage(&srcBuf, &format, nil, cgImage, vImage_Flags(kvImageNoFlags))
+        if initErr == kvImageNoError {
+            defer { free(srcBuf.data) }
+            var dstBuf = vImage_Buffer()
+            let dstInitErr = vImageBuffer_Init(&dstBuf, vImagePixelCount(dstH), vImagePixelCount(dstW), 32, vImage_Flags(kvImageNoFlags))
+            if dstInitErr == kvImageNoError {
+                defer { free(dstBuf.data) }
+                let scaleErr = vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageHighQualityResampling))
+                if scaleErr == kvImageNoError {
+                    var createErr: vImage_Error = kvImageNoError
+                    if let out = vImageCreateCGImageFromBuffer(
+                        &dstBuf,
+                        &format,
+                        nil,
+                        nil,
+                        vImage_Flags(kvImageNoFlags),
+                        &createErr
+                    )?.takeRetainedValue(), createErr == kvImageNoError {
+                        return out
+                    }
+                }
+            }
+        }
+        #endif
+
+        // Fallback CoreGraphics bitmap context at exact 1:1 pixel dimensions.
+        guard let ctx = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: dstW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        return ctx.makeImage()
+    }
+
+    private func encodeCgImage(_ cgImage: CGImage, format: String, quality: Double) -> (Data, String)? {
+        #if canImport(ImageIO)
+        let (uti, mime): (CFString, String)
+        switch format {
+        case "jpg", "jpeg":
+            uti = "public.jpeg" as CFString
+            mime = "image/jpeg"
+        case "heic", "heif":
+            if supportsHardwareHeicEncoding() {
+                uti = "public.heic" as CFString
+                mime = "image/heic"
+            } else {
+                uti = "public.jpeg" as CFString
+                mime = "image/jpeg"
+            }
+        default:
+            uti = "public.png" as CFString
+            mime = "image/png"
+        }
+
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutableData, uti, 1, nil) else {
+            return nil
+        }
+        var options: [CFString: Any] = [:]
+        if mime != "image/png" {
+            options[kCGImageDestinationLossyCompressionQuality] = quality
+        }
+        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (mutableData as Data, mime)
+        #else
+        return nil
+        #endif
+    }
+    #endif
 
     private func handleTap(_ body: Data) -> Data {
         guard let obj = decodeJsonObject(body),
@@ -1732,10 +1986,31 @@ public final class PapzRunnerServer {
         return httpBinaryResponse(status: status, contentType: "application/json", body: body)
     }
 
-    private func httpBinaryResponse(status: Int, contentType: String, body: Data) -> Data {
+    private func httpEmptyResponse(status: Int, extraHeaders: [(String, String)] = []) -> Data {
+        let reason: String
+        switch status {
+        case 204: reason = "No Content"
+        case 304: reason = "Not Modified"
+        default: reason = "OK"
+        }
+        var header = "HTTP/1.1 \(status) \(reason)\r\n"
+        for (k, v) in extraHeaders {
+            header += "\(k): \(v)\r\n"
+        }
+        header += "Content-Length: 0\r\nConnection: close\r\n\r\n"
+        return Data(header.utf8)
+    }
+
+    private func httpBinaryResponse(
+        status: Int,
+        contentType: String,
+        body: Data,
+        extraHeaders: [(String, String)] = []
+    ) -> Data {
         let reason: String
         switch status {
         case 200: reason = "OK"
+        case 304: reason = "Not Modified"
         case 400: reason = "Bad Request"
         case 404: reason = "Not Found"
         case 408: reason = "Request Timeout"
@@ -1744,10 +2019,13 @@ public final class PapzRunnerServer {
         case 504: reason = "Gateway Timeout"
         default: reason = "Internal Server Error"
         }
-        let header = "HTTP/1.1 \(status) \(reason)\r\n" +
+        var header = "HTTP/1.1 \(status) \(reason)\r\n" +
             "Content-Type: \(contentType)\r\n" +
-            "Content-Length: \(body.count)\r\n" +
-            "Connection: close\r\n\r\n"
+            "Content-Length: \(body.count)\r\n"
+        for (k, v) in extraHeaders {
+            header += "\(k): \(v)\r\n"
+        }
+        header += "Connection: close\r\n\r\n"
         var out = Data(header.utf8)
         out.append(body)
         return out

@@ -40,7 +40,8 @@ use papz_mobile_ios::{
     parse_mobileprovision_expiry_at, product_type_default_scale, scale_rect_pt_to_px,
     simctl as ios_simctl,
     start_tcp_port_forward, usbmux as ios_usbmux, DdiCacheStatus, DdiTrain, IosCapabilities,
-    IosDevice, IosDeviceDetails, IosDisplayBackend, IosError, IosInputBackend, IosSigningGuidance,
+    IosDevice, IosDeviceDetails, IosDisplayBackend, IosError, IosInputBackend, IosOptimizedShot,
+    IosSigningGuidance,
     IosSigningToolStatus, IosSimulator, IosTarget, IosVoiceSttBackend, LockdownClient,
     NativeUiStyle, OsTraceFilter, PapzIosRunnerClient, PrivacyAction, ProvisioningHealth,
     ProvisioningProfileInfo, RunnerHealth, SimAppearance, UsbmuxEndpoint, UsbmuxTcpForwardHandle,
@@ -106,6 +107,11 @@ pub struct TabState {
     pub last_vd_frame_seq: u64,
     pub last_vd_webp: Option<EncodedImage>,
     pub last_vd_webp_key: Option<(u32, u32, u8)>,
+    pub last_preset_seq: u64,
+    pub last_ios_shot_hash: Option<String>,
+    pub last_ios_shot_img: Option<EncodedImage>,
+    pub last_ios_shot_key: Option<(u32, u8, String)>,
+    pub last_ios_preset_hash: Option<String>,
     pub last_event_seq: u64,
 }
 
@@ -114,6 +120,11 @@ impl TabState {
         self.last_vd_frame_seq = 0;
         self.last_vd_webp = None;
         self.last_vd_webp_key = None;
+        self.last_preset_seq = 0;
+        self.last_ios_shot_hash = None;
+        self.last_ios_shot_img = None;
+        self.last_ios_shot_key = None;
+        self.last_ios_preset_hash = None;
     }
 
     pub fn clear_cached_state(&mut self) {
@@ -696,6 +707,131 @@ impl MobileSession {
         tab.last_vd_webp = Some(img.clone());
         tab.last_vd_webp_key = Some(cache_key);
         Ok(img)
+    }
+
+    /// Smart-diff on-device WebP capture for physical Display 0 (`UNCHANGED <seq>` zero-encode
+    /// and zero-wire skip via `papz-helper.dex` 64-bit FNV-1a pixel fingerprint).
+    async fn capture_display0_smart_webp(
+        &mut self,
+        dev: &AndroidDevice,
+        quality: u8,
+        max_dim: u32,
+    ) -> Result<EncodedImage> {
+        let _ = dev.ensure_helper().await;
+        let cache_key = (0u32, max_dim, quality);
+        let if_newer = {
+            let tab = self.active_tab_state();
+            if tab.last_vd_webp_key == Some(cache_key) && tab.last_vd_webp.is_some() {
+                tab.last_vd_frame_seq
+            } else {
+                0
+            }
+        };
+
+        let frame = dev
+            .screencap_webp_if_newer(None, quality, max_dim, if_newer)
+            .await?;
+        if frame.unchanged {
+            if let Some(cached) = self.active_tab_state().last_vd_webp.clone() {
+                return Ok(cached);
+            }
+            let fresh = dev
+                .screencap_webp_if_newer(None, quality, max_dim, 0)
+                .await?;
+            let bytes = fresh
+                .webp
+                .ok_or_else(|| anyhow!("display 0 smart screencap returned no WebP bytes"))?;
+            let (mut w, mut h) = parse_webp_dimensions(&bytes).unwrap_or((0, 0));
+            if w == 0 || h == 0 {
+                let (dw, dh, _) = self.resolve_display_geometry(dev).await;
+                w = dw;
+                h = dh;
+            }
+            let img = wrap_preencoded_webp(w, h, bytes);
+            let tab = self.active_tab_state_mut();
+            tab.last_vd_frame_seq = fresh.seq;
+            tab.last_vd_webp = Some(img.clone());
+            tab.last_vd_webp_key = Some(cache_key);
+            return Ok(img);
+        }
+
+        let bytes = frame
+            .webp
+            .ok_or_else(|| anyhow!("display 0 smart screencap returned empty WebP payload"))?;
+        let (mut w, mut h) = parse_webp_dimensions(&bytes).unwrap_or((0, 0));
+        if w == 0 || h == 0 {
+            let (dw, dh, _) = self.resolve_display_geometry(dev).await;
+            w = dw;
+            h = dh;
+        }
+        let img = wrap_preencoded_webp(w, h, bytes);
+        let tab = self.active_tab_state_mut();
+        tab.last_vd_frame_seq = frame.seq;
+        tab.last_vd_webp = Some(img.clone());
+        tab.last_vd_webp_key = Some(cache_key);
+        Ok(img)
+    }
+
+    /// On-device downscaled/compressed iOS screenshot via `PapzIosRunner` with `304 Not Modified`
+    /// short-circuiting (`vImageScale_ARGB8888` + hardware JPEG/PNG). Seamlessly handles legacy
+    /// `.ipa` runners that ignore query parameters and return full Retina PNGs.
+    async fn capture_ios_optimized_encoded(
+        &mut self,
+        ios: &IosDevice,
+        fmt: &str,
+        quality: u8,
+        max_dim: u32,
+    ) -> Result<EncodedImage> {
+        let req_fmt = if fmt.eq_ignore_ascii_case("png") {
+            "png"
+        } else {
+            "jpeg"
+        };
+        let cache_key = (max_dim, quality, fmt.to_ascii_lowercase());
+        let if_hash = {
+            let tab = self.active_tab_state();
+            if tab.last_ios_shot_key.as_ref() == Some(&cache_key) && tab.last_ios_shot_img.is_some()
+            {
+                tab.last_ios_shot_hash.clone()
+            } else {
+                None
+            }
+        };
+
+        match ios
+            .capture_screenshot_optimized(max_dim, req_fmt, quality, if_hash.as_deref())
+            .await?
+        {
+            IosOptimizedShot::Unchanged { .. } => {
+                if let Some(cached) = self.active_tab_state().last_ios_shot_img.clone() {
+                    return Ok(cached);
+                }
+                let fresh = ios
+                    .capture_screenshot_optimized(max_dim, req_fmt, quality, None)
+                    .await?;
+                match fresh {
+                    IosOptimizedShot::Image { bytes, hash, .. } => {
+                        let enc = encode_for_agent(&bytes, fmt, quality, max_dim)?;
+                        let tab = self.active_tab_state_mut();
+                        tab.last_ios_shot_hash = hash;
+                        tab.last_ios_shot_img = Some(enc.clone());
+                        tab.last_ios_shot_key = Some(cache_key);
+                        Ok(enc)
+                    }
+                    IosOptimizedShot::Unchanged { .. } => {
+                        bail!("iOS runner returned 304 without if_hash")
+                    }
+                }
+            }
+            IosOptimizedShot::Image { bytes, hash, .. } => {
+                let enc = encode_for_agent(&bytes, fmt, quality, max_dim)?;
+                let tab = self.active_tab_state_mut();
+                tab.last_ios_shot_hash = hash;
+                tab.last_ios_shot_img = Some(enc.clone());
+                tab.last_ios_shot_key = Some(cache_key);
+                Ok(enc)
+            }
+        }
     }
 
     /// Lists devices from the configured remote LAN Device Farm (caching `RemoteFarmClient`),
@@ -2638,7 +2774,8 @@ impl MobileSession {
         }
 
         // Fast path for WebP on Android: virtual displays use push ImageReader smart-diff,
-        // physical Display 0 uses on-device `SCREENCAP_WEBP`. iOS encodes via `piccy`.
+        // physical Display 0 uses 64-bit FNV-1a smart-diff `SCREENCAP_WEBP` (with legacy fallback).
+        // iOS uses on-device `vImage` + `304 Not Modified` when available, falling back to `piccy`.
         let encoded = match &driver {
             ActiveDriver::Android(dev)
                 if !wait_settle && !fmt.eq_ignore_ascii_case("png") =>
@@ -2653,6 +2790,8 @@ impl MobileSession {
                         let raw_png = self.capture_raw_png(serial_override, false).await?;
                         encode_for_agent(&raw_png, &fmt, qual, max_dim)?
                     }
+                } else if let Ok(img) = self.capture_display0_smart_webp(dev, qual, max_dim).await {
+                    img
                 } else {
                     let _ = dev.ensure_helper().await;
                     if let Ok((w, h, webp)) = dev.helper_screencap_webp(max_dim, qual).await {
@@ -2661,6 +2800,17 @@ impl MobileSession {
                         let raw_png = self.capture_raw_png(serial_override, false).await?;
                         encode_for_agent(&raw_png, &fmt, qual, max_dim)?
                     }
+                }
+            }
+            ActiveDriver::Ios(ios) if !wait_settle => {
+                if let Ok(img) = self
+                    .capture_ios_optimized_encoded(ios, &fmt, qual, max_dim)
+                    .await
+                {
+                    img
+                } else {
+                    let raw_png = self.capture_raw_png(serial_override, false).await?;
+                    encode_for_agent(&raw_png, &fmt, qual, max_dim)?
                 }
             }
             _ => {
@@ -2754,15 +2904,14 @@ impl MobileSession {
                     }
                 } else {
                     let _ = dev.ensure_helper().await;
-                    if let (Ok((mut orig_w, mut orig_h)), Ok((w, h, webp))) = (
+                    if let (Ok((mut orig_w, mut orig_h)), Ok(img)) = (
                         dev.screen_size().await,
-                        dev.helper_screencap_webp(max_dim, qual).await,
+                        self.capture_display0_smart_webp(dev, qual, max_dim).await,
                     ) {
                         if orig_w > 0 && orig_h > 0 {
-                            if (orig_w > orig_h) != (w > h) {
+                            if (orig_w > orig_h) != (img.width > img.height) {
                                 std::mem::swap(&mut orig_w, &mut orig_h);
                             }
-                            let img = wrap_preencoded_webp(w, h, webp);
                             let hint = compute_coord_scale_hint(
                                 orig_w, orig_h, img.width, img.height, None,
                             );
@@ -2805,12 +2954,98 @@ impl MobileSession {
         if let ActiveDriver::Android(ref dev) = driver {
             self.ensure_android_screen_awake(dev).await;
         }
-        let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
+
+        // Fast path: on-device hash/sequence UNCHANGED skip (zero encode, zero bytes over Wi-Fi/USB,
+        // zero Gemini tokens) and compact lossless WebP / on-device JPEG transfer when changed.
+        let raw_frame: Vec<u8> = match &driver {
+            ActiveDriver::Android(dev) if !wait_settle => {
+                let did = self.active_display_id();
+                let _ = dev.ensure_helper().await;
+                let if_newer = if self.last_observation_frame.is_some() {
+                    self.active_tab_state().last_preset_seq
+                } else {
+                    0
+                };
+                match dev.screencap_webp_if_newer(did, 100, 0, if_newer).await {
+                    Ok(papz_mobile_adb::SmartFrame { unchanged: true, .. })
+                        if self.last_observation_frame.is_some() =>
+                    {
+                        let (w, h, rgba) = self
+                            .last_observation_frame
+                            .as_ref()
+                            .map(|(w, h, r)| (*w, *h, r.clone()))
+                            .unwrap_or_default();
+                        return Ok(ObservationBundle {
+                            preset,
+                            unchanged: true,
+                            surface_width: w,
+                            surface_height: h,
+                            total_est_gemini_tokens: 0,
+                            images: Vec::new(),
+                            upright_rgba: rgba,
+                        });
+                    }
+                    Ok(papz_mobile_adb::SmartFrame {
+                        seq,
+                        unchanged: false,
+                        webp: Some(bytes),
+                    }) => {
+                        self.active_tab_state_mut().last_preset_seq = seq;
+                        bytes
+                    }
+                    _ => self.capture_raw_png(serial_override, false).await?,
+                }
+            }
+            ActiveDriver::Ios(ios) if !wait_settle => {
+                let if_hash = if self.last_observation_frame.is_some() {
+                    self.active_tab_state().last_ios_preset_hash.clone()
+                } else {
+                    None
+                };
+                let (req_max, req_fmt, req_q) = match preset {
+                    ObservationPreset::Overview => (768, "jpeg", 90),
+                    ObservationPreset::Agent => (1280, "jpeg", 90),
+                    ObservationPreset::DirtyCrop
+                    | ObservationPreset::Dual
+                    | ObservationPreset::Native => (0, "png", 100),
+                };
+                match ios
+                    .capture_screenshot_optimized(req_max, req_fmt, req_q, if_hash.as_deref())
+                    .await
+                {
+                    Ok(IosOptimizedShot::Unchanged { .. })
+                        if self.last_observation_frame.is_some() =>
+                    {
+                        let (w, h, rgba) = self
+                            .last_observation_frame
+                            .as_ref()
+                            .map(|(w, h, r)| (*w, *h, r.clone()))
+                            .unwrap_or_default();
+                        return Ok(ObservationBundle {
+                            preset,
+                            unchanged: true,
+                            surface_width: w,
+                            surface_height: h,
+                            total_est_gemini_tokens: 0,
+                            images: Vec::new(),
+                            upright_rgba: rgba,
+                        });
+                    }
+                    Ok(IosOptimizedShot::Image { bytes, hash, .. }) => {
+                        self.active_tab_state_mut().last_ios_preset_hash = hash;
+                        bytes
+                    }
+                    _ => self.capture_raw_png(serial_override, false).await?,
+                }
+            }
+            _ => self.capture_raw_png(serial_override, wait_settle).await?,
+        };
+
         let prev = self
             .last_observation_frame
             .as_ref()
             .map(|(w, h, rgba)| (*w, *h, rgba.as_slice()));
-        let bundle = build_observation_bundle(&raw_png, prev, preset)?;
+        let bundle = build_observation_bundle(&raw_frame, prev, preset)?;
         self.last_observation_frame = Some((
             bundle.surface_width,
             bundle.surface_height,

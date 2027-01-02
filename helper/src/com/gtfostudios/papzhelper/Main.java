@@ -81,6 +81,9 @@ public final class Main {
 
     private static final ArrayDeque<EventItem> EVENT_RING = new ArrayDeque<>(EVENT_RING_CAPACITY);
     private static final AtomicLong DISPLAY0_CAPTURE_SEQ = new AtomicLong(0L);
+    private static final Object DISPLAY0_HASH_LOCK = new Object();
+    private static long lastDisplay0Hash = 0L;
+    private static long lastDisplay0Seq = 0L;
     private static final AtomicBoolean SHUTDOWN_DONE = new AtomicBoolean(false);
     private static long eventSeq = 0L;
 
@@ -612,8 +615,20 @@ public final class Main {
                     int maxW = parts.length >= 3 ? Integer.parseInt(parts[2]) : 720;
                     int maxFps = parts.length >= 4 ? Integer.parseInt(parts[3]) : 30;
                     int bitrate = parts.length >= 5 ? Integer.parseInt(parts[4]) : 2_000_000;
-                    VideoStreamer.start(shellContext, dispId, maxW, maxFps, bitrate);
+                    String codecReq = parts.length >= 6 ? parts[5] : "h264";
+                    VideoStreamer.start(shellContext, dispId, maxW, maxFps, bitrate, codecReq);
                     writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "VIDEO_BITRATE": {
+                    int bitrate = parts.length >= 2 ? Integer.parseInt(parts[1]) : 2_000_000;
+                    boolean ok = VideoStreamer.setBitrate(bitrate);
+                    writeResponse(out, ok, (ok ? "OK" : "not_running").getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "ENCODERS": {
+                    String list = VideoStreamer.listHardwareEncoders();
+                    writeResponse(out, true, list.getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "VIDEO_STOP": {
@@ -1338,9 +1353,12 @@ public final class Main {
             int outW = target.getWidth();
             int outH = target.getHeight();
             int q = Math.max(40, Math.min(100, quality));
-            Bitmap.CompressFormat fmt = Build.VERSION.SDK_INT >= 30
-                ? Bitmap.CompressFormat.WEBP_LOSSY
-                : Bitmap.CompressFormat.WEBP;
+            Bitmap.CompressFormat fmt;
+            if (Build.VERSION.SDK_INT >= 30) {
+                fmt = (q >= 100) ? Bitmap.CompressFormat.WEBP_LOSSLESS : Bitmap.CompressFormat.WEBP_LOSSY;
+            } else {
+                fmt = Bitmap.CompressFormat.WEBP;
+            }
             ByteArrayOutputStream baos = new ByteArrayOutputStream(32 * 1024);
             DataOutputStream header = new DataOutputStream(baos);
             header.writeInt(outW);
@@ -1356,6 +1374,29 @@ public final class Main {
         }
     }
 
+    /**
+     * Fast 64-bit FNV-1a sampled pixel fingerprint (~0.3 ms for 1080x2400) enabling true
+     * {@code UNCHANGED <seq>} zero-encode / zero-wire skips on physical Display 0.
+     */
+    private static long computeBitmapHash64(Bitmap bmp) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        long hash = 0xcbf29ce484222325L;
+        hash ^= w; hash *= 0x100000001b3L;
+        hash ^= h; hash *= 0x100000001b3L;
+        int rowStep = Math.max(1, h / 64);
+        int colStep = Math.max(1, w / 32);
+        int[] rowBuf = new int[w];
+        for (int y = 0; y < h; y += rowStep) {
+            bmp.getPixels(rowBuf, 0, w, 0, y, w, 1);
+            for (int x = 0; x < w; x += colStep) {
+                hash ^= (rowBuf[x] & 0xFFFFFFFFL);
+                hash *= 0x100000001b3L;
+            }
+        }
+        return hash == 0L ? 1L : hash;
+    }
+
     private static byte[] captureSmartWebp(int maxDim, int quality, int displayId, long ifNewerThanSeq) throws Exception {
         if (displayId >= 0 && VirtualDisplayManager.get(displayId) != null) {
             return VirtualDisplayManager.captureSmartWebp(displayId, maxDim, quality, ifNewerThanSeq);
@@ -1368,8 +1409,21 @@ public final class Main {
             throw new IllegalStateException("takeScreenshot returned null (protected surface or screen off)");
         }
         try {
+            long hash = computeBitmapHash64(raw);
+            long seq;
+            synchronized (DISPLAY0_HASH_LOCK) {
+                if (hash == lastDisplay0Hash && lastDisplay0Seq > 0L) {
+                    if (ifNewerThanSeq >= lastDisplay0Seq && ifNewerThanSeq > 0L) {
+                        return ("UNCHANGED " + lastDisplay0Seq).getBytes(StandardCharsets.UTF_8);
+                    }
+                    seq = lastDisplay0Seq;
+                } else {
+                    lastDisplay0Hash = hash;
+                    lastDisplay0Seq = DISPLAY0_CAPTURE_SEQ.incrementAndGet();
+                    seq = lastDisplay0Seq;
+                }
+            }
             byte[] webp = VirtualDisplayManager.encodeWebp(raw, maxDim, quality);
-            long seq = DISPLAY0_CAPTURE_SEQ.incrementAndGet();
             return VirtualDisplayManager.buildSmartOkFrame(seq, webp);
         } finally {
             raw.recycle();

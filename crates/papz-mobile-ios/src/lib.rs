@@ -95,7 +95,7 @@ pub use webinspector::{
     WIR_RPC_FORWARD_SOCKET_SETUP, WIR_RPC_REPORT_CONNECTED_APP_LIST, WIR_RPC_REPORT_IDENTIFIER,
 };
 pub use xctest::{
-    parse_ios_ax_tree_json, AlertAction, AlertResponse, IosVoiceSttRequest, IosVoiceSttResponse,
-    IosVoiceTtsRequest, IosVoiceTtsResponse, PapzIosRunnerClient, RunnerHealth, RunnerTransport,
-    SnapshotRequestOptions, DEFAULT_RUNNER_PORT,
+    parse_ios_ax_tree_json, AlertAction, AlertResponse, IosOptimizedShot, IosVoiceSttRequest,
+    IosVoiceSttResponse, IosVoiceTtsRequest, IosVoiceTtsResponse, PapzIosRunnerClient,
+    RunnerHealth, RunnerTransport, SnapshotRequestOptions, DEFAULT_RUNNER_PORT,
 };
