@@ -70,12 +70,13 @@ use papz_mobile_proto::{
 };
 use papz_mobile_ui::{
     annotate_set_of_mark_for_snapshot, audit_mobile_ui_with_options, build_contact_sheet,
-    compare_and_build_diff_strip, compare_visual_regression, compute_coord_scale_hint,
-    compute_dhash, crop_and_prepare_screenshot, crop_png_bytes, dhash_distance, encode_for_agent,
-    find_by_selector, format_best_delta, format_snapshot, format_snapshot_diff,
-    parse_android_ui_xml, render_qa_html_report, wrap_preencoded_webp, AnnotatedScreen,
-    AuditOptions, CompactDelta, ContactTile, EncodedImage, MobileAuditReport, ParseUiOptions,
-    QaCaseReport, QaCaseStatus, QaHtmlReportData, QaTelemetryMetrics, UiSelector,
+    build_observation_bundle, compare_and_build_diff_strip, compare_visual_regression,
+    compute_coord_scale_hint, compute_dhash, crop_and_prepare_screenshot, crop_png_bytes,
+    dhash_distance, encode_for_agent, find_by_selector, format_best_delta, format_snapshot,
+    format_snapshot_diff, parse_android_ui_xml, render_qa_html_report, wrap_preencoded_webp,
+    AnnotatedScreen, AuditOptions, CompactDelta, ContactTile, EncodedImage, MobileAuditReport,
+    ObservationBundle, ObservationPreset, ParseUiOptions, QaCaseReport, QaCaseStatus,
+    QaHtmlReportData, QaTelemetryMetrics, UiSelector,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -174,6 +175,8 @@ pub struct MobileSession {
     last_awake_check: HashMap<String, Instant>,
     tabs: HashMap<String, TabState>,
     active_tab: String,
+    /// Last captured upright RGBA frame `(w, h, rgba)` for `dirty_crop` / `dual` smart-diff.
+    last_observation_frame: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl MobileSession {
@@ -206,6 +209,7 @@ impl MobileSession {
             last_awake_check: HashMap::new(),
             tabs,
             active_tab: DEFAULT_TAB_NAME.to_string(),
+            last_observation_frame: None,
         })
     }
 
@@ -463,6 +467,7 @@ impl MobileSession {
             last_awake_check: self.last_awake_check.clone(),
             tabs,
             active_tab: DEFAULT_TAB_NAME.to_string(),
+            last_observation_frame: None,
         })
     }
 
@@ -501,6 +506,7 @@ impl MobileSession {
             last_awake_check: self.last_awake_check.clone(),
             tabs,
             active_tab: normalized,
+            last_observation_frame: None,
         })
     }
 
@@ -2781,6 +2787,41 @@ impl MobileSession {
             save_output_bytes(path, &encoded.bytes)?;
         }
         Ok((encoded, hint))
+    }
+
+    /// Captures a token-budgeted lossless WebP observation bundle (`overview`, `agent`,
+    /// `dirty_crop`, GUI-Geass `dual`, or `native`) with automatic 64×64 tile smart-diff
+    /// against the prior frame and zero-token `UNCHANGED` short-circuiting.
+    pub async fn screenshot_preset(
+        &mut self,
+        serial_override: Option<&str>,
+        preset: ObservationPreset,
+        wait_settle: bool,
+        save_path: Option<&Path>,
+    ) -> Result<ObservationBundle> {
+        let driver = self.active_driver(serial_override).await?;
+        self.enforce_read_policy_driver("screenshot", &driver)
+            .await?;
+        if let ActiveDriver::Android(ref dev) = driver {
+            self.ensure_android_screen_awake(dev).await;
+        }
+        let raw_png = self.capture_raw_png(serial_override, wait_settle).await?;
+        let prev = self
+            .last_observation_frame
+            .as_ref()
+            .map(|(w, h, rgba)| (*w, *h, rgba.as_slice()));
+        let bundle = build_observation_bundle(&raw_png, prev, preset)?;
+        self.last_observation_frame = Some((
+            bundle.surface_width,
+            bundle.surface_height,
+            bundle.upright_rgba.clone(),
+        ));
+        if let Some(path) = save_path {
+            if let Some(first) = bundle.images.first() {
+                save_output_bytes(path, &first.image.bytes)?;
+            }
+        }
+        Ok(bundle)
     }
 
     /// Captures both screenshot and UI hierarchy, drawing Set-of-Mark `[1]..[N]` badges.

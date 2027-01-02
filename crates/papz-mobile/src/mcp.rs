@@ -699,6 +699,11 @@ fn core_tool_defs() -> Vec<Value> {
                     "quality": { "type": "integer", "minimum": 40, "maximum": 100 },
                     "max_dimension": { "type": "integer", "description": "Max longest edge in pixels (0 = native resolution)" },
                     "settle": { "type": "boolean", "description": "Wait for screen dHash animations to settle before returning" },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["overview", "agent", "dirty_crop", "dual", "native"],
+                        "description": "Optional token-budgeted lossless WebP vision preset: overview (768px/258 tok), agent (1280px/516 tok), dirty_crop (1:1 smart-diff ROI), dual (GUI-Geass 768px overview + 1:1 dirty crop = 516 tok), or native (with automatic UNCHANGED 0-token short-circuit)."
+                    },
                     "path": { "type": "string", "description": "Optional file path to save the screenshot" }
                 }
             }),
@@ -3445,6 +3450,52 @@ async fn dispatch_device_tool(
                 .map(|v| v as u32);
             let settle = args.get("settle").and_then(Value::as_bool).unwrap_or(false);
             let path = args.get("path").and_then(Value::as_str).map(Path::new);
+            if let Some(raw_preset) = args.get("preset").and_then(Value::as_str) {
+                let preset = papz_mobile_ui::ObservationPreset::parse(raw_preset).ok_or_else(
+                    || {
+                        anyhow!(
+                            "unsupported preset '{raw_preset}' (expected overview, agent, dirty_crop, dual, or native)"
+                        )
+                    },
+                )?;
+                let bundle =
+                    Box::pin(sess.screenshot_preset(serial, preset, settle, path)).await?;
+                if bundle.unchanged {
+                    return Ok(vec![text_block(format!(
+                        "UNCHANGED: screen {}x{} identical to previous observation (preset={}, 0 vision tokens)",
+                        bundle.surface_width,
+                        bundle.surface_height,
+                        bundle.preset.as_str()
+                    ))]);
+                }
+                let mut summary = format!(
+                    "Vision observation preset={} surface={}x{} images={} est_gemini_tokens={}",
+                    bundle.preset.as_str(),
+                    bundle.surface_width,
+                    bundle.surface_height,
+                    bundle.images.len(),
+                    bundle.total_est_gemini_tokens
+                );
+                let mut blocks = Vec::with_capacity(1 + bundle.images.len());
+                for item in &bundle.images {
+                    summary.push_str(&format!(
+                        "\n[{}] {}x{} ({}, {} B, {} tok, dhash={}) {}",
+                        item.role,
+                        item.image.width,
+                        item.image.height,
+                        item.image.mime_type,
+                        item.image.bytes.len(),
+                        item.est_gemini_tokens,
+                        item.image.dhash,
+                        item.coord_hint.format_one_line()
+                    ));
+                }
+                blocks.push(text_block(summary));
+                for item in &bundle.images {
+                    blocks.push(image_block(&item.image.bytes, item.image.mime_type));
+                }
+                return Ok(blocks);
+            }
             let (img, hint) = Box::pin(sess.screenshot_cropped(
                 serial, ref_id, clip, fmt, quality, max_dim, settle, path,
             ))

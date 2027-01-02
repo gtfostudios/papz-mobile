@@ -6,6 +6,7 @@ Versioning follows SemVer 2.0.0 (`0.1.0` alpha start; `0.1.x` patch increments t
 ## [Unreleased]
 
 ### Added
+- **GUI-Geass Dual-View & `dirty_crop` Lossless WebP Vision Presets (`papz-mobile-ui::vision`, `mobile_screenshot`):** Added optional `preset` (`overview` 768 px / 258 Gemini tok, `agent` 1280 px / 516 tok, `dirty_crop` 1:1 padded changed-tile crop, `dual` GUI-Geass 768 px overview + 1:1 dirty crop = 516 tok, `native`) with automatic 64×64 tile smart-diff and zero-token `UNCHANGED` short-circuiting across Android and iOS.
 - **Shared Hardware Session Lease v2 (`dinkydesk-lease-v2`):** Added `ApproverCrypto.canonicalLeaseV2String(...)` synced with central `gtfo-android-core::GtfoLeaseSigner`, enabling Android StrongBox/TEE `BiometricPrompt.CryptoObject` approval of `mobile`, `desktop` (`papz-desktop`), and `remote` (`dinkydesk`) leases alongside backwards-compatible `papz-lease-v1`.
 
 ## [0.1.9] - 2027-01-01 (Alpha)

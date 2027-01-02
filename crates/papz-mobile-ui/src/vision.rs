@@ -642,6 +642,285 @@ fn draw_bitmap_digits(
     }
 }
 
+/// Gemini vision tile dimension (`768×768` pixels = 258 tokens per tile).
+pub const GEMINI_TILE_PX: u32 = 768;
+/// Tokens charged per Gemini vision tile.
+pub const GEMINI_TOKENS_PER_TILE: u32 = 258;
+/// Padding (px) added around dirty bounding rects so surrounding labels remain crisp.
+pub const DIRTY_CROP_PAD_PX: u32 = 24;
+
+/// Token-budgeted VLM observation preset shared across `papz`, `papz-mobile`, and `papz-desktop`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationPreset {
+    /// Whole screen downscaled to `<= 768 px` long edge (**1 Gemini tile = 258 tokens**).
+    Overview,
+    /// Balanced default: `<= 1280 px` long edge (**2 Gemini tiles = 516 tokens**).
+    #[default]
+    Agent,
+    /// 1:1 native-resolution crop of changed 64×64 screen tiles (+ 24 px padding, ~**1 tile = 258 tok**).
+    DirtyCrop,
+    /// **GUI-Geass Dual-View**: `768 px overview` (258 tok) + `1:1 dirty_crop` (258 tok) = **516 tok**.
+    Dual,
+    /// Native 1:1 lossless WebP capture.
+    Native,
+}
+
+impl ObservationPreset {
+    /// Parses a preset string (`overview`, `agent`, `dirty_crop`, `dual`, `native`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "overview" => Some(Self::Overview),
+            "agent" => Some(Self::Agent),
+            "dirty_crop" | "dirty-crop" | "dirty" => Some(Self::DirtyCrop),
+            "dual" | "dual_view" | "gui_geass" => Some(Self::Dual),
+            "native" | "full" => Some(Self::Native),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Agent => "agent",
+            Self::DirtyCrop => "dirty_crop",
+            Self::Dual => "dual",
+            Self::Native => "native",
+        }
+    }
+}
+
+/// Single lossless WebP image inside an [`ObservationBundle`].
+#[derive(Debug, Clone)]
+pub struct ObservationImage {
+    pub role: &'static str,
+    pub image: EncodedImage,
+    pub coord_hint: CoordScaleHint,
+    pub est_gemini_tiles: u32,
+    pub est_gemini_tokens: u32,
+}
+
+/// Complete token-budgeted observation bundle returned for `preset` captures.
+#[derive(Debug, Clone)]
+pub struct ObservationBundle {
+    pub preset: ObservationPreset,
+    pub unchanged: bool,
+    pub surface_width: u32,
+    pub surface_height: u32,
+    pub total_est_gemini_tokens: u32,
+    pub images: Vec<ObservationImage>,
+    /// Upright RGBA8888 frame pixels retained by session state for next-frame smart-diff.
+    pub upright_rgba: Vec<u8>,
+}
+
+/// Estimates Gemini vision tile count (`768×768` grid).
+#[must_use]
+pub fn estimate_gemini_tiles(width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    if width <= 384 && height <= 384 {
+        return 1;
+    }
+    width.div_ceil(GEMINI_TILE_PX) * height.div_ceil(GEMINI_TILE_PX)
+}
+
+/// Estimates Gemini vision token cost (`258 * tiles`).
+#[must_use]
+pub fn estimate_gemini_tokens(width: u32, height: u32) -> u32 {
+    estimate_gemini_tiles(width, height) * GEMINI_TOKENS_PER_TILE
+}
+
+fn encode_rgba_lossless_webp(rgba: &RgbaImage) -> Result<EncodedImage, VisionError> {
+    let mut buf = Cursor::new(Vec::with_capacity(((rgba.width() * rgba.height()) / 4).max(512) as usize));
+    DynamicImage::ImageRgba8(rgba.clone())
+        .write_to(&mut buf, ImageFormat::WebP)
+        .map_err(|e| VisionError::Image(e.to_string()))?;
+    let bytes = buf.into_inner();
+    let dhash = analyze_image(&bytes).map(|a| a.dhash).unwrap_or_default();
+    Ok(EncodedImage {
+        bytes,
+        width: rgba.width(),
+        height: rgba.height(),
+        mime_type: "image/webp",
+        dhash,
+    })
+}
+
+fn scale_rgba_to_max_edge(img: &RgbaImage, max_edge: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let long = w.max(h);
+    if long <= max_edge {
+        return img.clone();
+    }
+    let ratio = f64::from(max_edge) / f64::from(long);
+    let nw = ((f64::from(w) * ratio).round() as u32).max(1);
+    let nh = ((f64::from(h) * ratio).round() as u32).max(1);
+    image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle)
+}
+
+/// Computes the union bounding box of changed 64×64 tiles between two equal-sized RGBA frames.
+/// Returns `Ok(None)` when the two frames are pixel-identical (`UNCHANGED`).
+fn diff_rgba_dirty_region(
+    prev: &[u8],
+    curr: &[u8],
+    w: u32,
+    h: u32,
+) -> Option<CropRegion> {
+    let expected = (w as usize) * (h as usize) * 4;
+    if prev.len() != expected || curr.len() != expected {
+        return Some(CropRegion {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        });
+    }
+    let stride = (w as usize) * 4;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut changed = false;
+
+    for ty in (0..h).step_by(64) {
+        let th = (h - ty).min(64);
+        for tx in (0..w).step_by(64) {
+            let tw = (w - tx).min(64);
+            let row_bytes = (tw as usize) * 4;
+            let mut tile_dirty = false;
+            for row in 0..th {
+                let off = ((ty + row) as usize) * stride + (tx as usize) * 4;
+                if prev[off..off + row_bytes] != curr[off..off + row_bytes] {
+                    tile_dirty = true;
+                    break;
+                }
+            }
+            if tile_dirty {
+                changed = true;
+                min_x = min_x.min(tx);
+                min_y = min_y.min(ty);
+                max_x = max_x.max(tx + tw);
+                max_y = max_y.max(ty + th);
+            }
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    let x0 = min_x.saturating_sub(DIRTY_CROP_PAD_PX);
+    let y0 = min_y.saturating_sub(DIRTY_CROP_PAD_PX);
+    let x1 = max_x.saturating_add(DIRTY_CROP_PAD_PX).min(w);
+    let y1 = max_y.saturating_add(DIRTY_CROP_PAD_PX).min(h);
+    Some(CropRegion {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0),
+        height: y1.saturating_sub(y0),
+    })
+}
+
+/// Builds a token-budgeted lossless WebP [`ObservationBundle`] from raw device PNG/WebP bytes,
+/// optionally comparing against `prev_frame` (`(width, height, rgba)`) to short-circuit identical
+/// frames (`unchanged: true`, 0 tokens) and extract exact 1:1 `dirty_crop` / GUI-Geass `dual` ROIs.
+pub fn build_observation_bundle(
+    raw_bytes: &[u8],
+    prev_frame: Option<(u32, u32, &[u8])>,
+    preset: ObservationPreset,
+) -> Result<ObservationBundle, VisionError> {
+    let rgba = decode_oriented_image(raw_bytes)?.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let curr_slice = rgba.as_raw();
+
+    // 1. Smart-diff against prior frame: short-circuit zero tokens when pixels are identical.
+    let dirty_region = if let Some((pw, ph, prev_rgba)) = prev_frame {
+        if pw == w && ph == h {
+            match diff_rgba_dirty_region(prev_rgba, curr_slice, w, h) {
+                None => {
+                    return Ok(ObservationBundle {
+                        preset,
+                        unchanged: true,
+                        surface_width: w,
+                        surface_height: h,
+                        total_est_gemini_tokens: 0,
+                        images: Vec::new(),
+                        upright_rgba: curr_slice.to_vec(),
+                    });
+                }
+                Some(region) => Some(region),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 2. Encode tile-aligned lossless WebP image(s) for the selected preset.
+    let encode_scaled = |role: &'static str, max_edge: u32| -> Result<ObservationImage, VisionError> {
+        let scaled = scale_rgba_to_max_edge(&rgba, max_edge);
+        let img = encode_rgba_lossless_webp(&scaled)?;
+        let tiles = estimate_gemini_tiles(img.width, img.height);
+        let hint = compute_coord_scale_hint(w, h, img.width, img.height, None);
+        Ok(ObservationImage {
+            role,
+            image: img,
+            coord_hint: hint,
+            est_gemini_tiles: tiles,
+            est_gemini_tokens: tiles * GEMINI_TOKENS_PER_TILE,
+        })
+    };
+
+    let encode_crop = |region: CropRegion| -> Result<ObservationImage, VisionError> {
+        let cropped = image::imageops::crop_imm(&rgba, region.x, region.y, region.width, region.height).to_image();
+        let scaled = scale_rgba_to_max_edge(&cropped, GEMINI_TILE_PX);
+        let img = encode_rgba_lossless_webp(&scaled)?;
+        let tiles = estimate_gemini_tiles(img.width, img.height);
+        let hint = compute_coord_scale_hint(w, h, img.width, img.height, Some(region));
+        Ok(ObservationImage {
+            role: "dirty_crop",
+            image: img,
+            coord_hint: hint,
+            est_gemini_tiles: tiles,
+            est_gemini_tokens: tiles * GEMINI_TOKENS_PER_TILE,
+        })
+    };
+
+    let mut images = Vec::new();
+    match preset {
+        ObservationPreset::Overview => images.push(encode_scaled("overview", GEMINI_TILE_PX)?),
+        ObservationPreset::Agent => images.push(encode_scaled("agent", 1280)?),
+        ObservationPreset::Native => images.push(encode_scaled("native", u32::MAX)?),
+        ObservationPreset::DirtyCrop => {
+            if let Some(reg) = dirty_region {
+                images.push(encode_crop(reg)?);
+            } else {
+                images.push(encode_scaled("agent_fallback", 1280)?);
+            }
+        }
+        ObservationPreset::Dual => {
+            images.push(encode_scaled("overview", GEMINI_TILE_PX)?);
+            if let Some(reg) = dirty_region {
+                images.push(encode_crop(reg)?);
+            }
+        }
+    }
+
+    let total_est_gemini_tokens = images.iter().map(|i| i.est_gemini_tokens).sum();
+    Ok(ObservationBundle {
+        preset,
+        unchanged: false,
+        surface_width: w,
+        surface_height: h,
+        total_est_gemini_tokens,
+        images,
+        upright_rgba: curr_slice.to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,5 +1389,52 @@ mod tests {
         assert_eq!(annotated.get_pixel(1058, 2243).0, [239, 68, 68, 255]);
         // Unscaled logical coordinate (40, 700) must remain untouched background.
         assert_eq!(annotated.get_pixel(40, 700).0, [250, 250, 250, 255]);
+    }
+
+    #[test]
+    fn observation_bundle_smart_diff_unchanged_and_gui_geass_dual_view() {
+        let frame1 = solid_png(1080, 2400, [24, 24, 27, 255]);
+        let b1 = build_observation_bundle(&frame1, None, ObservationPreset::Overview)
+            .expect("overview bundle");
+        assert!(!b1.unchanged);
+        assert_eq!(b1.images.len(), 1);
+        assert_eq!(b1.images[0].est_gemini_tokens, 258);
+        assert!(b1.images[0].image.bytes.starts_with(b"RIFF"));
+
+        // Identical frame short-circuits to 0 vision tokens.
+        let b_same = build_observation_bundle(
+            &frame1,
+            Some((b1.surface_width, b1.surface_height, &b1.upright_rgba)),
+            ObservationPreset::Dual,
+        )
+        .expect("unchanged bundle");
+        assert!(b_same.unchanged);
+        assert_eq!(b_same.total_est_gemini_tokens, 0);
+        assert!(b_same.images.is_empty());
+
+        // Mutate a toast/banner region and verify GUI-Geass dual view = overview (258) + dirty_crop (258) = 516 tok.
+        let mut img2 = image::load_from_memory(&frame1).unwrap().into_rgba8();
+        for y in 1800..1920 {
+            for x in 120..420 {
+                img2.put_pixel(x, y, image::Rgba([239, 68, 68, 255]));
+            }
+        }
+        let mut png2 = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img2)
+            .write_to(&mut png2, ImageFormat::Png)
+            .unwrap();
+        let b_dual = build_observation_bundle(
+            png2.get_ref(),
+            Some((b1.surface_width, b1.surface_height, &b1.upright_rgba)),
+            ObservationPreset::Dual,
+        )
+        .expect("dual bundle");
+        assert!(!b_dual.unchanged);
+        assert_eq!(b_dual.images.len(), 2);
+        assert_eq!(b_dual.images[0].role, "overview");
+        assert_eq!(b_dual.images[0].est_gemini_tokens, 258);
+        assert_eq!(b_dual.images[1].role, "dirty_crop");
+        assert_eq!(b_dual.images[1].est_gemini_tokens, 258);
+        assert_eq!(b_dual.total_est_gemini_tokens, 516);
     }
 }

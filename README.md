@@ -2,7 +2,7 @@
 
 A standalone `#![forbid(unsafe_code)]` Rust mobile automation MCP server, AI test-suite QA CLI, dual-mode Android Jetpack Compose Companion App, and clean-room Swift iOS runner. It gives AI coding agents and engineers semantic UI snapshots, action-returns-delta diffs, Retina-aware Set-of-Mark annotations, cropped screenshots with `CoordScaleHint`, WCAG 2.1 and HIG/Material audits, visual regression diffs, live browser watch, WebKit/WebView CDP bridging, Flutter VM Service inspection, and a pinned-TLS LAN Device Farm across Android (USB, Wireless ADB, Emulators) and iOS/iPadOS (physical USB and Xcode Simulators).
 
-Sister project to [`papz`](https://github.com/gtfostudios/papz) (web).
+Sister project to [`papz`](https://github.com/gtfostudios/papz) (web), `papz-desktop` (full-desktop & single-app AI automation), and `dinkydesk` (human remote desktop powered by the `DinkyWire` (`DKW1`) protocol).
 
 [Setup Guide](SETUP.md) | [Architecture](ARCHITECTURE.md) | [Changelog](CHANGELOG.md) | [Roadmap](TODO.md)
 
