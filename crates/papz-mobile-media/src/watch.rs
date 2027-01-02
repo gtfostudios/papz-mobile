@@ -2726,7 +2726,7 @@ function handlePmv1Packet(arrayBuf) {
   }
   if (awaitingKeyframe && !isKey) return;
 
-  // Moonlight-style queue cap: shed stale delta frames when WebCodecs lags behind live.
+  // Decode queue cap: shed stale delta frames when WebCodecs lags behind live.
   if (decoder && decoder.decodeQueueSize > 2) {
     if (!isKey) {
       droppedFrames++;
