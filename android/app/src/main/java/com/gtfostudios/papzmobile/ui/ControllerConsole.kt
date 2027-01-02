@@ -403,23 +403,49 @@ fun ControllerConsole(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Pair Dev Target Phone",
+                    text = "Pair Target Device",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = ZincColors.TextPrimary,
                 )
                 Text(
-                    text = "Scan the Dev Target QR code with your Camera, paste its pairing link, or enter its LAN IP and 6-digit code below.",
+                    text = "Scan a phone or DinkyDesk desktop QR code, paste a pairing link, or enter the LAN IP and 6-digit code below.",
                     style = MaterialTheme.typography.bodySmall,
                     color = ZincColors.TextMuted,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for ((label, portVal) in listOf(
+                        "Phone (8466)" to CompanionServer.DEFAULT_PORT,
+                        "Desktop (9448)" to 9448,
+                    )) {
+                        val selected = targetPort == portVal
+                        OutlinedButton(
+                            onClick = { targetPort = portVal },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) ZincColors.AccentBlue else ZincColors.BorderCard,
+                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (selected) ZincColors.Control else ZincColors.Card,
+                                contentColor = if (selected) ZincColors.AccentBlue else ZincColors.TextSecondary,
+                            ),
+                            modifier = Modifier.weight(1f).height(44.dp),
+                        ) {
+                            Text(label, maxLines = 1, softWrap = false, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = targetIp,
                     onValueChange = {
                         targetIp = it
                         expectedFpPrefix = ""
                     },
-                    label = { Text("Dev Phone IP") },
+                    label = { Text("Target IP") },
                     placeholder = { Text("192.168.1.50") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("input_pair_ip"),
@@ -674,7 +700,11 @@ private fun ControllerHomeScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
-                                text = "Pending approval",
+                                text = if (target.targetKind == "desktop" || req.targetKind == "desktop") {
+                                    "Pending desktop approval"
+                                } else {
+                                    "Pending approval"
+                                },
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.Medium,
                                 color = ZincColors.AccentBlue,
@@ -927,9 +957,11 @@ private fun ControllerHomeScreen(
                             ov != null -> ZincColors.SuccessEmerald
                             else -> ZincColors.AccentBlue
                         }
+                        val isDesktopTarget = target.targetKind == "desktop" || ov?.targetKind == "desktop"
                         val sub = when {
                             err != null -> "Offline · ${target.hostIp}"
                             ov?.paused == true -> "Paused · Kill Switch active"
+                            ov != null && isDesktopTarget -> "Active · Desktop (DinkyWire) · ${target.hostIp}"
                             ov != null -> "Active · ADB ${ov.adbConnectPort ?: "-"} · ${target.hostIp}"
                             else -> "Connecting · ${target.hostIp}"
                         }

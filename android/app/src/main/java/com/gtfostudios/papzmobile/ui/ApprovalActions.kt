@@ -180,37 +180,91 @@ internal fun approveRemoteLeaseWithBiometric(
     val identity = ApproverCrypto.loadOrCreateIdentity(activity)
     val now = System.currentTimeMillis() / 1000L
     val leaseId = "ls-" + ApproverCrypto.randomHex(6)
-    val nonce = ApproverCrypto.randomHex(8)
+    val isDesktop = target.targetKind.equals("desktop", ignoreCase = true) ||
+        req.targetKind.equals("desktop", ignoreCase = true)
+    // Desktop `dinkydesk-lease-v2` challenges bind the host-issued nonce directly to prevent replay.
+    val nonce = if (isDesktop && req.challengeNonce.isNotBlank()) {
+        req.challengeNonce.trim()
+    } else {
+        ApproverCrypto.randomHex(8)
+    }
     val expiresAt = now + ttlSecs.coerceIn(60L, 28_800L)
-    val canonical = ApproverCrypto.canonicalLeaseString(
-        leaseId = leaseId,
-        approverId = identity.approverId,
-        targetDeviceId = target.deviceId,
-        hostId = "*",
-        scope = req.scope,
-        allowedPackages = req.allowedPackages,
-        authLevel = identity.authLevel,
-        issuedAt = now,
-        expiresAt = expiresAt,
-        nonce = nonce,
-    )
+    val desktopScope = when (req.scope.trim().lowercase()) {
+        "observe", "read_only", "readonly" -> "observe"
+        "window_scoped", "window", "app" -> "window_scoped"
+        "human_remote", "remote" -> "human_remote"
+        "admin" -> "admin"
+        else -> "desktop"
+    }
+    val canonical = if (isDesktop) {
+        ApproverCrypto.canonicalLeaseV2String(
+            leaseId = leaseId,
+            approverId = identity.approverId,
+            targetKind = "desktop",
+            targetId = target.deviceId,
+            hostId = "*",
+            scope = desktopScope,
+            windowFilterWire = "*",
+            allowedPackages = emptyList(),
+            authLevel = identity.authLevel,
+            issuedAt = now,
+            expiresAt = expiresAt,
+            nonce = nonce,
+        )
+    } else {
+        ApproverCrypto.canonicalLeaseString(
+            leaseId = leaseId,
+            approverId = identity.approverId,
+            targetDeviceId = target.deviceId,
+            hostId = "*",
+            scope = req.scope,
+            allowedPackages = req.allowedPackages,
+            authLevel = identity.authLevel,
+            issuedAt = now,
+            expiresAt = expiresAt,
+            nonce = nonce,
+        )
+    }
+    val promptTitle = if (isDesktop) {
+        "Approve Desktop Session on ${target.deviceName}"
+    } else {
+        "Approve AI Access on ${target.deviceName}"
+    }
+    val scopeLabel = if (isDesktop) desktopScope else req.scope
     ApproverCrypto.signWithApproval(
         activity = activity,
-        title = "Approve AI Access on ${target.deviceName}",
-        subtitle = "${req.hostName} · ${req.scope} · ${ttlSecs / 60}m",
+        title = promptTitle,
+        subtitle = "${req.hostName} · $scopeLabel · ${ttlSecs / 60}m",
         payload = canonical.toByteArray(Charsets.UTF_8),
         onSigned = { sigB64, _, id ->
-            val claimsJson = JSONObject().apply {
-                put("lease_id", leaseId)
-                put("approver_id", id.approverId)
-                put("target_device_id", target.deviceId)
-                put("host_id", "*")
-                put("scope", req.scope)
-                put("allowed_packages", JSONArray(req.allowedPackages))
-                put("auth_level", id.authLevel)
-                put("issued_at", now)
-                put("expires_at", expiresAt)
-                put("nonce", nonce)
+            val claimsJson = if (isDesktop) {
+                JSONObject().apply {
+                    put("lease_id", leaseId)
+                    put("approver_id", id.approverId)
+                    put("target_kind", "desktop")
+                    put("target_id", target.deviceId)
+                    put("host_id", "*")
+                    put("scope", desktopScope)
+                    put("window_filter", JSONObject())
+                    put("allowed_packages", JSONArray())
+                    put("auth_level", id.authLevel)
+                    put("issued_at", now)
+                    put("expires_at", expiresAt)
+                    put("nonce", nonce)
+                }
+            } else {
+                JSONObject().apply {
+                    put("lease_id", leaseId)
+                    put("approver_id", id.approverId)
+                    put("target_device_id", target.deviceId)
+                    put("host_id", "*")
+                    put("scope", req.scope)
+                    put("allowed_packages", JSONArray(req.allowedPackages))
+                    put("auth_level", id.authLevel)
+                    put("issued_at", now)
+                    put("expires_at", expiresAt)
+                    put("nonce", nonce)
+                }
             }
             val signedLease = JSONObject().apply {
                 put("claims", claimsJson)
@@ -225,7 +279,7 @@ internal fun approveRemoteLeaseWithBiometric(
             CoroutineScope(Dispatchers.Main).launch {
                 ControllerClient.submitApprovedLease(target, req.requestId, signedLease, approverJson)
                     .onSuccess {
-                        Toast.makeText(activity, "Approved ${req.scope} on ${target.deviceName}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(activity, "Approved $scopeLabel on ${target.deviceName}", Toast.LENGTH_SHORT).show()
                         onDone()
                     }
                     .onFailure { err ->

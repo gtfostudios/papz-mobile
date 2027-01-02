@@ -38,6 +38,8 @@ data class PendingLeaseRequest(
     val status: String = "pending",
     val signedLeaseJson: String? = null,
     val approverJson: String? = null,
+    val targetKind: String = "mobile",
+    val challengeNonce: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("request_id", requestId)
@@ -50,6 +52,10 @@ data class PendingLeaseRequest(
         put("created_at", createdAtUnix)
         put("expires_at", expiresAtUnix)
         put("status", status)
+        put("target_kind", targetKind)
+        if (challengeNonce.isNotBlank()) {
+            put("challenge_nonce", challengeNonce)
+        }
         if (!signedLeaseJson.isNullOrBlank()) {
             put("lease", JSONObject(signedLeaseJson))
         }

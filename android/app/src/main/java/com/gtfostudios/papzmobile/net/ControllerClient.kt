@@ -37,6 +37,7 @@ data class RemoteTargetOverview(
     val pairedHosts: List<RemotePairedHost>,
     val activeLeasesCount: Int,
     val pendingRequests: List<PendingLeaseRequest>,
+    val targetKind: String = "mobile",
 )
 
 /**
@@ -76,15 +77,16 @@ object ControllerClient {
                 error("HTTP ${resp.status}: ${resp.body}")
             }
             val json = JSONObject(resp.body)
-            val claimedFp = json.optString("cert_sha256").trim().lowercase()
+            val claimedFp = json.optString("cert_sha256").trim().lowercase().removePrefix("sha256:")
             val observedFp = resp.observedCertSha256.lowercase()
             if (claimedFp.isNotEmpty() && !KeystoreVault.constantTimeEquals(observedFp, claimedFp)) {
                 error("TLS certificate fingerprint mismatch during pairing")
             }
-            val qrPin = expectedCertSha256Prefix?.trim()?.lowercase().orEmpty()
+            val qrPin = expectedCertSha256Prefix?.trim()?.lowercase()?.removePrefix("sha256:").orEmpty()
             if (qrPin.isNotEmpty() && !observedFp.startsWith(qrPin)) {
                 error("TLS pin mismatch against QR code (expected prefix $qrPin, observed ${observedFp.take(qrPin.length)})")
             }
+            val kind = json.optString("target_kind", "mobile").trim().ifBlank { "mobile" }
             ManagedTargetRecord(
                 deviceId = json.getString("device_id"),
                 deviceName = json.optString("device_name", hostIp),
@@ -93,6 +95,7 @@ object ControllerClient {
                 clientToken = json.getString("client_token"),
                 pinnedCertSha256 = observedFp,
                 pairedAtUnix = System.currentTimeMillis() / 1000L,
+                targetKind = kind,
             )
         }
     }
@@ -137,6 +140,7 @@ object ControllerClient {
                         }
                     }
                 }
+                val overviewKind = json.optString("target_kind", target.targetKind).trim().ifBlank { target.targetKind }
                 val pendingArr = json.optJSONArray("pending_requests") ?: JSONArray()
                 val pending = buildList {
                     for (i in 0 until pendingArr.length()) {
@@ -150,13 +154,15 @@ object ControllerClient {
                                 requestId = o.optString("request_id"),
                                 hostName = o.optString("host_name", "AI Agent"),
                                 peerIp = o.optString("peer_ip", ""),
-                                scope = o.optString("scope", "control"),
+                                scope = o.optString("scope", if (overviewKind == "desktop") "desktop" else "control"),
                                 ttlSecs = o.optLong("ttl_secs", 1800L),
                                 allowedPackages = pkgs,
                                 reason = o.optString("reason", ""),
                                 createdAtUnix = o.optLong("created_at"),
                                 expiresAtUnix = o.optLong("expires_at"),
                                 status = o.optString("status", "pending"),
+                                targetKind = o.optString("target_kind", overviewKind).ifBlank { overviewKind },
+                                challengeNonce = o.optString("challenge_nonce", ""),
                             )
                         )
                     }
@@ -175,6 +181,7 @@ object ControllerClient {
                     pairedHosts = hosts,
                     activeLeasesCount = json.optInt("active_leases_count", 0),
                     pendingRequests = pending,
+                    targetKind = overviewKind,
                 )
             }
         }

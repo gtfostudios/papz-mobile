@@ -50,6 +50,7 @@ data class ManagedTargetRecord(
     val clientToken: String,
     val pinnedCertSha256: String,
     val pairedAtUnix: Long,
+    val targetKind: String = "mobile",
 )
 
 data class VaultData(
@@ -162,6 +163,7 @@ class KeystoreVault(context: Context) {
                                 clientToken = o.optString("client_token"),
                                 pinnedCertSha256 = o.optString("pinned_cert_sha256"),
                                 pairedAtUnix = o.optLong("paired_at_unix"),
+                                targetKind = o.optString("target_kind", "mobile").ifBlank { "mobile" },
                             )
                         )
                     }
@@ -246,6 +248,7 @@ class KeystoreVault(context: Context) {
                         put("client_token", t.clientToken)
                         put("pinned_cert_sha256", t.pinnedCertSha256)
                         put("paired_at_unix", t.pairedAtUnix)
+                        put("target_kind", t.targetKind)
                     }
                 )
             }
