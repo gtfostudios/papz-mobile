@@ -47,16 +47,21 @@ pub use gpx::{
     haversine_meters, initial_bearing_deg, interpolate_route, parse_gpx, parse_kml,
     parse_route_file, GeoFix, GeoWaypoint,
 };
-pub use mp4_mux::{mux_h264_mp4, mux_h264_mp4_to_file, split_annex_b_nals};
+pub use mp4_mux::{
+    mux_av_mp4, mux_h264_mp4, mux_h264_mp4_to_file, mux_video_mp4, mux_video_mp4_to_file,
+    split_annex_b_nals, AudioTrackInput,
+};
 pub use recorder::{inspect_lmirec, MobileRecorder, ReplaySummary};
 pub use trace::{
     read_papztrace_entry, read_papztrace_manifest, write_papztrace, PapzTraceBundle,
     PapzTraceManifest, PAPZTRACE_VERSION,
 };
 pub use video::{
-    GopRingBuffer, GopSnapshot, Pmv1Packet, PMV1_CODEC_H264, PMV1_CODEC_H265,
-    PMV1_FLAG_CODEC_CONFIG, PMV1_FLAG_DELTA, PMV1_FLAG_KEYFRAME, PMV1_FLAG_STREAM_INFO,
-    PMV1_HEADER_LEN, PMV1_MAGIC, PMV1_MAX_PAYLOAD_BYTES,
+    GopRingBuffer, GopSnapshot, Pma2Packet, Pmv1Packet, PMA2_CODEC_AAC, PMA2_CODEC_OPUS,
+    PMA2_FLAG_CONFIG, PMA2_FLAG_FRAME, PMA2_HEADER_LEN, PMA2_MAGIC, PMV1_CODEC_AV1,
+    PMV1_CODEC_H264, PMV1_CODEC_H265, PMV1_CODEC_VVC, PMV1_FLAG_CODEC_CONFIG, PMV1_FLAG_DELTA,
+    PMV1_FLAG_KEYFRAME, PMV1_FLAG_STREAM_INFO, PMV1_HEADER_LEN, PMV1_MAGIC,
+    PMV1_MAX_PAYLOAD_BYTES,
 };
 pub use voice::{
     discover_voice_providers, synthesize_speech, transcribe_audio, SttProvider,

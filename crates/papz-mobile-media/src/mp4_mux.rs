@@ -5,7 +5,7 @@
 //! `ftyp (isom/iso2/avc1/mp41)` -> `mdat` -> `moov (mvhd + trak [tkhd + mdia (mdhd, hdlr, minf
 //! [vmhd, dinf/dref, stbl (stsd/avc1/avcC, stts, stss, stsc, stsz, stco)])])`.
 
-use crate::video::{GopSnapshot, PMV1_CODEC_H264};
+use crate::video::{GopSnapshot, Pma2Packet, PMV1_CODEC_AV1, PMV1_CODEC_H264, PMV1_CODEC_H265, PMA2_CODEC_OPUS};
 use crate::MediaError;
 use std::path::Path;
 
@@ -18,6 +18,22 @@ const NAL_TYPE_IDR: u8 = 5;
 const NAL_TYPE_SPS: u8 = 7;
 const NAL_TYPE_PPS: u8 = 8;
 const NAL_TYPE_AUD: u8 = 9;
+
+// HEVC NAL unit types ((nal[0] >> 1) & 0x3F).
+const HEVC_NAL_VPS: u8 = 32;
+const HEVC_NAL_SPS: u8 = 33;
+const HEVC_NAL_PPS: u8 = 34;
+const HEVC_NAL_AUD: u8 = 35;
+const HEVC_NAL_BLA_W_LP: u8 = 16;
+const HEVC_NAL_CRA_NUT: u8 = 21;
+
+/// Optional compressed audio track (`PMA2` Opus packets) for dual-track A/V `.mp4` muxing.
+#[derive(Debug, Clone)]
+pub struct AudioTrackInput {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub packets: Vec<Pma2Packet>,
+}
 
 /// Splits an Annex-B byte stream into raw NAL unit payloads (without start codes).
 ///
@@ -254,6 +270,501 @@ pub fn mux_h264_mp4(snapshot: &GopSnapshot) -> Result<Vec<u8>, MediaError> {
     write_box(&mut out, b"moov", &moov_body)?;
 
     Ok(out)
+}
+
+/// Muxes an H.264, HEVC (H.265), or AV1 [`GopSnapshot`] into a standards-compliant ISO-BMFF `.mp4`
+/// buffer (`avc1`/`avcC`, `hvc1`/`hvcC`, or `av01`/`av1C`), with optional Opus audio track.
+pub fn mux_video_mp4(snapshot: &GopSnapshot) -> Result<Vec<u8>, MediaError> {
+    mux_av_mp4(snapshot, None)
+}
+
+/// Muxes a video [`GopSnapshot`] (H.264, HEVC, or AV1) with an optional Opus audio track into `.mp4`.
+pub fn mux_av_mp4(
+    snapshot: &GopSnapshot,
+    audio: Option<&AudioTrackInput>,
+) -> Result<Vec<u8>, MediaError> {
+    if snapshot.width == 0 || snapshot.height == 0 {
+        return Err(MediaError::Mux(
+            "video dimensions (width/height) must be non-zero".to_string(),
+        ));
+    }
+    match snapshot.codec {
+        PMV1_CODEC_H264 if audio.is_none() => mux_h264_mp4(snapshot),
+        PMV1_CODEC_H264 => mux_multi_codec_mp4(snapshot, audio),
+        PMV1_CODEC_H265 | PMV1_CODEC_AV1 => mux_multi_codec_mp4(snapshot, audio),
+        other => Err(MediaError::Mux(format!(
+            "unsupported video codec {other} for mp4_mux (expected H.264=1, HEVC=2, or AV1=3)"
+        ))),
+    }
+}
+
+/// Muxes an H.264, HEVC, or AV1 [`GopSnapshot`] to `path`, returning bytes written.
+pub fn mux_video_mp4_to_file(snapshot: &GopSnapshot, path: &Path) -> Result<usize, MediaError> {
+    let mp4 = mux_video_mp4(snapshot)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, &mp4)?;
+    Ok(mp4.len())
+}
+
+fn mux_multi_codec_mp4(
+    snapshot: &GopSnapshot,
+    audio: Option<&AudioTrackInput>,
+) -> Result<Vec<u8>, MediaError> {
+    // 1. Build codec-specific sample entry (`stsd`) + frame payload list.
+    let (brand, sample_entry_box, samples, mut mdat_payload) = match snapshot.codec {
+        PMV1_CODEC_H264 => {
+            let mut sps_list = Vec::new();
+            let mut pps_list = Vec::new();
+            if let Some(cfg) = &snapshot.codec_config {
+                collect_sps_pps(cfg, &mut sps_list, &mut pps_list);
+            }
+            for f in &snapshot.frames {
+                collect_sps_pps(&f.payload, &mut sps_list, &mut pps_list);
+            }
+            let primary_sps = sps_list.first().ok_or_else(|| {
+                MediaError::Mux("missing H.264 SPS NAL unit (nal_type=7)".to_string())
+            })?;
+            if primary_sps.len() < 4 || pps_list.is_empty() {
+                return Err(MediaError::Mux("invalid H.264 SPS/PPS".to_string()));
+            }
+            let mut samples = Vec::new();
+            let mut mdat = Vec::new();
+            for frame in &snapshot.frames {
+                let mut avcc = Vec::with_capacity(frame.payload.len());
+                let mut is_sync = frame.is_keyframe();
+                for nal in split_annex_b_nals(&frame.payload) {
+                    if nal.is_empty() {
+                        continue;
+                    }
+                    let nt = nal[0] & 0x1F;
+                    if matches!(nt, NAL_TYPE_SPS | NAL_TYPE_PPS | NAL_TYPE_AUD) {
+                        continue;
+                    }
+                    if nt == NAL_TYPE_IDR {
+                        is_sync = true;
+                    }
+                    avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                    avcc.extend_from_slice(nal);
+                }
+                if !avcc.is_empty() {
+                    mdat.extend_from_slice(&avcc);
+                    samples.push(AvccSample {
+                        data: avcc,
+                        pts_us: frame.pts_us,
+                        is_sync,
+                    });
+                }
+            }
+            let avcc_box = build_avcc_box(primary_sps, &sps_list, &pps_list)?;
+            let stsd = build_visual_stsd_box(b"avc1", snapshot.width, snapshot.height, &avcc_box)?;
+            (*b"avc1", stsd, samples, mdat)
+        }
+        PMV1_CODEC_H265 => {
+            let mut vps_list = Vec::new();
+            let mut sps_list = Vec::new();
+            let mut pps_list = Vec::new();
+            if let Some(cfg) = &snapshot.codec_config {
+                collect_hevc_params(cfg, &mut vps_list, &mut sps_list, &mut pps_list);
+            }
+            for f in &snapshot.frames {
+                collect_hevc_params(&f.payload, &mut vps_list, &mut sps_list, &mut pps_list);
+            }
+            if vps_list.is_empty() || sps_list.is_empty() || pps_list.is_empty() {
+                return Err(MediaError::Mux(
+                    "missing HEVC VPS/SPS/PPS parameter sets in snapshot".to_string(),
+                ));
+            }
+            let mut samples = Vec::new();
+            let mut mdat = Vec::new();
+            for frame in &snapshot.frames {
+                let mut hvcc = Vec::with_capacity(frame.payload.len());
+                let mut is_sync = frame.is_keyframe();
+                for nal in split_annex_b_nals(&frame.payload) {
+                    if nal.len() < 2 {
+                        continue;
+                    }
+                    let nt = (nal[0] >> 1) & 0x3F;
+                    if matches!(nt, HEVC_NAL_VPS | HEVC_NAL_SPS | HEVC_NAL_PPS | HEVC_NAL_AUD) {
+                        continue;
+                    }
+                    if (HEVC_NAL_BLA_W_LP..=HEVC_NAL_CRA_NUT).contains(&nt) {
+                        is_sync = true;
+                    }
+                    hvcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                    hvcc.extend_from_slice(nal);
+                }
+                if !hvcc.is_empty() {
+                    mdat.extend_from_slice(&hvcc);
+                    samples.push(AvccSample {
+                        data: hvcc,
+                        pts_us: frame.pts_us,
+                        is_sync,
+                    });
+                }
+            }
+            let hvcc_box = build_hvcc_box(&vps_list, &sps_list, &pps_list)?;
+            let stsd = build_visual_stsd_box(b"hvc1", snapshot.width, snapshot.height, &hvcc_box)?;
+            (*b"hvc1", stsd, samples, mdat)
+        }
+        PMV1_CODEC_AV1 => {
+            let mut samples = Vec::new();
+            let mut mdat = Vec::new();
+            for frame in &snapshot.frames {
+                if frame.payload.is_empty() {
+                    continue;
+                }
+                mdat.extend_from_slice(&frame.payload);
+                samples.push(AvccSample {
+                    data: frame.payload.to_vec(),
+                    pts_us: frame.pts_us,
+                    is_sync: frame.is_keyframe(),
+                });
+            }
+            let av1c_box = build_av1c_box(snapshot.codec_config.as_deref())?;
+            let stsd = build_visual_stsd_box(b"av01", snapshot.width, snapshot.height, &av1c_box)?;
+            (*b"av01", stsd, samples, mdat)
+        }
+        _ => unreachable!(),
+    };
+
+    if samples.is_empty() {
+        return Err(MediaError::Mux("no decodable video frames in snapshot".to_string()));
+    }
+
+    // 2. Append optional Opus audio frames right after video samples inside `mdat`.
+    let video_mdat_len = mdat_payload.len();
+    let mut audio_frames: Vec<(usize, u64)> = Vec::new();
+    let mut audio_sr = 48_000u32;
+    let mut audio_ch = 2u16;
+    if let Some(aud) = audio {
+        audio_sr = aud.sample_rate.max(8_000);
+        audio_ch = aud.channels.clamp(1, 2);
+        for pkt in &aud.packets {
+            if pkt.is_config() || pkt.payload.is_empty() || pkt.codec != PMA2_CODEC_OPUS {
+                continue;
+            }
+            mdat_payload.extend_from_slice(&pkt.payload);
+            audio_frames.push((pkt.payload.len(), pkt.pts_us));
+        }
+    }
+
+    // 3. Compute video durations & stts runs.
+    let mut deltas = Vec::with_capacity(samples.len());
+    for i in 0..samples.len() {
+        let delta_ticks = if i + 1 < samples.len() && samples[i + 1].pts_us > samples[i].pts_us {
+            let delta_us = samples[i + 1].pts_us - samples[i].pts_us;
+            let ticks = (u128::from(delta_us) * u128::from(TIMESCALE)) / 1_000_000;
+            u32::try_from(ticks.clamp(1, u128::from(u32::MAX))).unwrap_or(u32::MAX)
+        } else {
+            DEFAULT_FRAME_TICKS
+        };
+        deltas.push(delta_ticks);
+    }
+    let total_duration = u32::try_from(deltas.iter().map(|&d| u64::from(d)).sum::<u64>())
+        .unwrap_or(u32::MAX);
+    let mut stts_runs: Vec<(u32, u32)> = Vec::new();
+    for delta in deltas {
+        if let Some(last) = stts_runs.last_mut() {
+            if last.1 == delta {
+                last.0 = last.0.saturating_add(1);
+                continue;
+            }
+        }
+        stts_runs.push((1, delta));
+    }
+
+    // 4. Write ftyp + mdat.
+    let mut out = Vec::with_capacity(mdat_payload.len() + 3072);
+    let mut ftyp_body = Vec::with_capacity(24);
+    ftyp_body.extend_from_slice(b"isom");
+    ftyp_body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+    ftyp_body.extend_from_slice(b"isom");
+    ftyp_body.extend_from_slice(b"iso2");
+    ftyp_body.extend_from_slice(&brand);
+    ftyp_body.extend_from_slice(b"mp41");
+    write_box(&mut out, b"ftyp", &ftyp_body)?;
+
+    let mdat_data_offset = u32::try_from(out.len() + 8)
+        .map_err(|_| MediaError::Mux("mdat offset exceeds 32-bit stco".to_string()))?;
+    write_box(&mut out, b"mdat", &mdat_payload)?;
+
+    // 5. Video track (track_id = 1).
+    let stts_box = build_stts_box(&stts_runs)?;
+    let stss_box = build_stss_box(&samples)?;
+    let stsc_box = build_stsc_box(samples.len() as u32)?;
+    let stsz_box = build_stsz_box(&samples)?;
+    let stco_box = build_stco_box(mdat_data_offset)?;
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&sample_entry_box);
+    stbl_body.extend_from_slice(&stts_box);
+    stbl_body.extend_from_slice(&stss_box);
+    stbl_body.extend_from_slice(&stsc_box);
+    stbl_body.extend_from_slice(&stsz_box);
+    stbl_body.extend_from_slice(&stco_box);
+    let stbl_box = make_box(b"stbl", &stbl_body)?;
+
+    let vmhd_box = make_full_box(b"vmhd", 0, 1, &[0u8; 8])?;
+    let url_box = make_full_box(b"url ", 0, 1, &[])?;
+    let mut dref_body = Vec::with_capacity(4 + url_box.len());
+    dref_body.extend_from_slice(&1u32.to_be_bytes());
+    dref_body.extend_from_slice(&url_box);
+    let dinf_box = make_box(b"dinf", &make_full_box(b"dref", 0, 0, &dref_body)?)?;
+    let mut minf_body = Vec::new();
+    minf_body.extend_from_slice(&vmhd_box);
+    minf_body.extend_from_slice(&dinf_box);
+    minf_body.extend_from_slice(&stbl_box);
+    let minf_box = make_box(b"minf", &minf_body)?;
+
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&build_mdhd_box(total_duration)?);
+    mdia_body.extend_from_slice(&build_hdlr_box()?);
+    mdia_body.extend_from_slice(&minf_box);
+    let mut trak_body = Vec::new();
+    trak_body.extend_from_slice(&build_tkhd_box(snapshot.width, snapshot.height, total_duration)?);
+    trak_body.extend_from_slice(&make_box(b"mdia", &mdia_body)?);
+    let video_trak = make_box(b"trak", &trak_body)?;
+
+    // 6. Optional Opus audio track (track_id = 2).
+    let next_track_id: u32 = if audio_frames.is_empty() { 2 } else { 3 };
+    let mut mvhd_body = Vec::with_capacity(96);
+    mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&TIMESCALE.to_be_bytes());
+    mvhd_body.extend_from_slice(&total_duration.to_be_bytes());
+    mvhd_body.extend_from_slice(&0x0001_0000i32.to_be_bytes());
+    mvhd_body.extend_from_slice(&0x0100i16.to_be_bytes());
+    mvhd_body.extend_from_slice(&[0u8; 10]);
+    write_identity_matrix(&mut mvhd_body);
+    mvhd_body.extend_from_slice(&[0u8; 24]);
+    mvhd_body.extend_from_slice(&next_track_id.to_be_bytes());
+    let mvhd_box = make_full_box(b"mvhd", 0, 0, &mvhd_body)?;
+
+    let mut moov_body = Vec::new();
+    moov_body.extend_from_slice(&mvhd_box);
+    moov_body.extend_from_slice(&video_trak);
+
+    if !audio_frames.is_empty() {
+        let audio_offset = mdat_data_offset.saturating_add(video_mdat_len as u32);
+        let audio_trak = build_opus_audio_trak(audio_sr, audio_ch, &audio_frames, audio_offset, total_duration)?;
+        moov_body.extend_from_slice(&audio_trak);
+    }
+
+    write_box(&mut out, b"moov", &moov_body)?;
+    Ok(out)
+}
+
+fn collect_hevc_params(
+    data: &[u8],
+    vps: &mut Vec<Vec<u8>>,
+    sps: &mut Vec<Vec<u8>>,
+    pps: &mut Vec<Vec<u8>>,
+) {
+    for nal in split_annex_b_nals(data) {
+        if nal.len() < 2 {
+            continue;
+        }
+        match (nal[0] >> 1) & 0x3F {
+            HEVC_NAL_VPS if !vps.iter().any(|x| x.as_slice() == nal) => vps.push(nal.to_vec()),
+            HEVC_NAL_SPS if !sps.iter().any(|x| x.as_slice() == nal) => sps.push(nal.to_vec()),
+            HEVC_NAL_PPS if !pps.iter().any(|x| x.as_slice() == nal) => pps.push(nal.to_vec()),
+            _ => {}
+        }
+    }
+}
+
+fn build_hvcc_box(
+    vps_list: &[Vec<u8>],
+    sps_list: &[Vec<u8>],
+    pps_list: &[Vec<u8>],
+) -> Result<Vec<u8>, MediaError> {
+    // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord (23-byte fixed header + 3 NAL arrays).
+    let mut body = Vec::with_capacity(64);
+    body.push(1); // configurationVersion = 1
+    body.push(0x01); // general_profile_space(0) | tier(0) | profile_idc(1=Main)
+    body.extend_from_slice(&0x6000_0000u32.to_be_bytes()); // general_profile_compatibility_flags
+    body.extend_from_slice(&[0xB0, 0x00, 0x00, 0x00, 0x00, 0x00]); // general_constraint_indicator_flags
+    body.push(120); // general_level_idc (4.0)
+    body.extend_from_slice(&0xF000u16.to_be_bytes()); // min_spatial_segmentation_idc
+    body.push(0xFC); // parallelismType
+    body.push(0xFD); // chromaFormat (4:2:0)
+    body.push(0xF8); // bitDepthLumaMinus8 = 0
+    body.push(0xF8); // bitDepthChromaMinus8 = 0
+    body.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate
+    body.push(0x0F); // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3 (4B)
+    body.push(3); // numOfArrays (VPS, SPS, PPS)
+
+    for &(nal_type, list) in &[
+        (HEVC_NAL_VPS, vps_list),
+        (HEVC_NAL_SPS, sps_list),
+        (HEVC_NAL_PPS, pps_list),
+    ] {
+        body.push(0x80 | (nal_type & 0x3F)); // array_completeness=1 | nal_unit_type
+        body.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        for nal in list {
+            body.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            body.extend_from_slice(nal);
+        }
+    }
+    make_box(b"hvcC", &body)
+}
+
+fn build_av1c_box(seq_header_obu: Option<&[u8]>) -> Result<Vec<u8>, MediaError> {
+    // AV1 ISO-BMFF AV1CodecConfigurationRecord (4-byte header + optional Sequence Header OBU).
+    let mut body = Vec::with_capacity(4 + seq_header_obu.map_or(0, <[u8]>::len));
+    body.push(0x81); // marker=1 | version=1
+    body.push(0x08); // seq_profile=0 (Main) | seq_level_idx_0=8 (4.0)
+    body.push(0x0C); // seq_tier=0 | high_bitdepth=0 | 12bit=0 | mono=0 | subsampling_x=1 | subsampling_y=1 | chroma_pos=0
+    body.push(0x00); // initial_presentation_delay_present=0
+    if let Some(obu) = seq_header_obu {
+        body.extend_from_slice(obu);
+    }
+    make_box(b"av1C", &body)
+}
+
+fn build_visual_stsd_box(
+    entry_tag: &[u8; 4],
+    width: u16,
+    height: u16,
+    config_box: &[u8],
+) -> Result<Vec<u8>, MediaError> {
+    let mut entry_body = Vec::with_capacity(78 + config_box.len());
+    entry_body.extend_from_slice(&[0u8; 6]);
+    entry_body.extend_from_slice(&1u16.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&[0u8; 12]);
+    entry_body.extend_from_slice(&width.to_be_bytes());
+    entry_body.extend_from_slice(&height.to_be_bytes());
+    entry_body.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    entry_body.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    entry_body.extend_from_slice(&0u32.to_be_bytes());
+    entry_body.extend_from_slice(&1u16.to_be_bytes());
+    entry_body.extend_from_slice(&[0u8; 32]);
+    entry_body.extend_from_slice(&0x0018u16.to_be_bytes());
+    entry_body.extend_from_slice(&(-1i16).to_be_bytes());
+    entry_body.extend_from_slice(config_box);
+    let sample_entry = make_box(entry_tag, &entry_body)?;
+    let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&sample_entry);
+    make_full_box(b"stsd", 0, 0, &stsd_body)
+}
+
+fn build_opus_audio_trak(
+    sample_rate: u32,
+    channels: u16,
+    frames: &[(usize, u64)],
+    mdat_offset: u32,
+    movie_duration: u32,
+) -> Result<Vec<u8>, MediaError> {
+    // Standard Opus MP4 clock is 48 kHz; default 20 ms packet = 960 ticks.
+    const OPUS_TIMESCALE: u32 = 48_000;
+    const OPUS_DEFAULT_TICKS: u32 = 960;
+
+    let mut dops_body = Vec::with_capacity(11);
+    dops_body.push(0); // Version = 0
+    dops_body.push(channels as u8);
+    dops_body.extend_from_slice(&312u16.to_be_bytes()); // PreSkip
+    dops_body.extend_from_slice(&sample_rate.to_be_bytes()); // InputSampleRate
+    dops_body.extend_from_slice(&0i16.to_be_bytes()); // OutputGain
+    dops_body.push(0); // ChannelMappingFamily = 0
+    let dops_box = make_box(b"dOps", &dops_body)?;
+
+    let mut opus_entry = Vec::with_capacity(28 + dops_box.len());
+    opus_entry.extend_from_slice(&[0u8; 6]);
+    opus_entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    opus_entry.extend_from_slice(&[0u8; 8]); // reserved
+    opus_entry.extend_from_slice(&channels.to_be_bytes());
+    opus_entry.extend_from_slice(&16u16.to_be_bytes()); // sample_size
+    opus_entry.extend_from_slice(&[0u8; 4]); // pre_defined + reserved
+    opus_entry.extend_from_slice(&(OPUS_TIMESCALE << 16).to_be_bytes()); // 16.16 fixed point
+    opus_entry.extend_from_slice(&dops_box);
+    let opus_box = make_box(b"Opus", &opus_entry)?;
+
+    let mut stsd_body = Vec::with_capacity(4 + opus_box.len());
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&opus_box);
+    let stsd_box = make_full_box(b"stsd", 0, 0, &stsd_body)?;
+
+    let count = frames.len() as u32;
+    let audio_duration = count.saturating_mul(OPUS_DEFAULT_TICKS);
+    let stts_box = build_stts_box(&[(count, OPUS_DEFAULT_TICKS)])?;
+    let stsc_box = build_stsc_box(count)?;
+    let mut stsz_body = Vec::with_capacity(8 + frames.len() * 4);
+    stsz_body.extend_from_slice(&0u32.to_be_bytes());
+    stsz_body.extend_from_slice(&count.to_be_bytes());
+    for &(sz, _) in frames {
+        stsz_body.extend_from_slice(&(sz as u32).to_be_bytes());
+    }
+    let stsz_box = make_full_box(b"stsz", 0, 0, &stsz_body)?;
+    let stco_box = build_stco_box(mdat_offset)?;
+
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&stsd_box);
+    stbl_body.extend_from_slice(&stts_box);
+    stbl_body.extend_from_slice(&stsc_box);
+    stbl_body.extend_from_slice(&stsz_box);
+    stbl_body.extend_from_slice(&stco_box);
+    let stbl_box = make_box(b"stbl", &stbl_body)?;
+
+    let smhd_box = make_full_box(b"smhd", 0, 0, &[0u8; 4])?;
+    let url_box = make_full_box(b"url ", 0, 1, &[])?;
+    let mut dref_body = Vec::with_capacity(4 + url_box.len());
+    dref_body.extend_from_slice(&1u32.to_be_bytes());
+    dref_body.extend_from_slice(&url_box);
+    let dinf_box = make_box(b"dinf", &make_full_box(b"dref", 0, 0, &dref_body)?)?;
+    let mut minf_body = Vec::new();
+    minf_body.extend_from_slice(&smhd_box);
+    minf_body.extend_from_slice(&dinf_box);
+    minf_body.extend_from_slice(&stbl_box);
+    let minf_box = make_box(b"minf", &minf_body)?;
+
+    let mut mdhd_body = Vec::with_capacity(20);
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_body.extend_from_slice(&OPUS_TIMESCALE.to_be_bytes());
+    mdhd_body.extend_from_slice(&audio_duration.to_be_bytes());
+    mdhd_body.extend_from_slice(&0x55C4u16.to_be_bytes());
+    mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+    let mdhd_box = make_full_box(b"mdhd", 0, 0, &mdhd_body)?;
+
+    let mut hdlr_body = Vec::with_capacity(33);
+    hdlr_body.extend_from_slice(&0u32.to_be_bytes());
+    hdlr_body.extend_from_slice(b"soun");
+    hdlr_body.extend_from_slice(&[0u8; 12]);
+    hdlr_body.extend_from_slice(b"SoundHandler\0");
+    let hdlr_box = make_full_box(b"hdlr", 0, 0, &hdlr_body)?;
+
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&mdhd_box);
+    mdia_body.extend_from_slice(&hdlr_box);
+    mdia_body.extend_from_slice(&minf_box);
+    let mdia_box = make_box(b"mdia", &mdia_body)?;
+
+    let mut tkhd_body = Vec::with_capacity(80);
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_body.extend_from_slice(&2u32.to_be_bytes()); // track_id = 2
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_body.extend_from_slice(&movie_duration.to_be_bytes());
+    tkhd_body.extend_from_slice(&[0u8; 8]);
+    tkhd_body.extend_from_slice(&0i16.to_be_bytes());
+    tkhd_body.extend_from_slice(&1i16.to_be_bytes());
+    tkhd_body.extend_from_slice(&0x0100i16.to_be_bytes()); // audio volume = 1.0
+    tkhd_body.extend_from_slice(&0u16.to_be_bytes());
+    write_identity_matrix(&mut tkhd_body);
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes());
+    let tkhd_box = make_full_box(b"tkhd", 0, 0x0000_0003, &tkhd_body)?;
+
+    let mut trak_body = Vec::new();
+    trak_body.extend_from_slice(&tkhd_box);
+    trak_body.extend_from_slice(&mdia_box);
+    make_box(b"trak", &trak_body)
 }
 
 /// Muxes an H.264 [`GopSnapshot`] and writes the `.mp4` file to `path`, returning bytes written.
@@ -674,5 +1185,65 @@ mod tests {
             )],
         };
         assert!(mux_h264_mp4(&no_cfg).is_err());
+    }
+
+    #[test]
+    fn mux_video_mp4_supports_hevc_av1_and_opus_audio_track() {
+        use crate::video::{PMA2_CODEC_OPUS, PMA2_FLAG_FRAME};
+
+        // 1. HEVC (hvc1 / hvcC) with VPS=32 (0x40), SPS=33 (0x42), PPS=34 (0x44), IDR=19 (0x26).
+        let mut hevc_cfg = Vec::new();
+        hevc_cfg.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01]);
+        hevc_cfg.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60]);
+        hevc_cfg.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73]);
+        let hevc_idr = vec![0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x55];
+
+        let hevc_snap = GopSnapshot {
+            width: 1080,
+            height: 2400,
+            codec: PMV1_CODEC_H265,
+            codec_config: Some(Bytes::from(hevc_cfg)),
+            frames: vec![Pmv1Packet::new(
+                PMV1_FLAG_KEYFRAME,
+                PMV1_CODEC_H265,
+                0,
+                hevc_idr,
+            )],
+        };
+        let hevc_mp4 = mux_video_mp4(&hevc_snap).expect("mux HEVC");
+        let top = parse_top_level_boxes(&hevc_mp4);
+        assert_eq!(top.len(), 3);
+        let moov = &hevc_mp4[top[2].1..top[2].1 + top[2].2];
+        assert!(moov.windows(4).any(|w| w == b"hvc1"));
+        assert!(moov.windows(4).any(|w| w == b"hvcC"));
+
+        // 2. AV1 (av01 / av1C) + Opus audio track (Opus / dOps).
+        let av1_snap = GopSnapshot {
+            width: 720,
+            height: 1280,
+            codec: PMV1_CODEC_AV1,
+            codec_config: Some(Bytes::from_static(&[0x0A, 0x0B, 0x00, 0x00, 0x00])),
+            frames: vec![
+                Pmv1Packet::new(PMV1_FLAG_KEYFRAME, PMV1_CODEC_AV1, 0, vec![0x32, 0x01, 0x02]),
+                Pmv1Packet::new(PMV1_FLAG_DELTA, PMV1_CODEC_AV1, 33_333, vec![0x32, 0x03]),
+            ],
+        };
+        let audio = AudioTrackInput {
+            sample_rate: 48_000,
+            channels: 2,
+            packets: vec![
+                Pma2Packet::new(PMA2_FLAG_FRAME, PMA2_CODEC_OPUS, 2, 0, vec![0xFC, 0x10, 0x20]),
+                Pma2Packet::new(PMA2_FLAG_FRAME, PMA2_CODEC_OPUS, 2, 20_000, vec![0xFC, 0x30, 0x40]),
+            ],
+        };
+        let av_mp4 = mux_av_mp4(&av1_snap, Some(&audio)).expect("mux AV1+Opus");
+        let av_top = parse_top_level_boxes(&av_mp4);
+        assert_eq!(av_top.len(), 3);
+        let av_moov = &av_mp4[av_top[2].1..av_top[2].1 + av_top[2].2];
+        assert!(av_moov.windows(4).any(|w| w == b"av01"));
+        assert!(av_moov.windows(4).any(|w| w == b"av1C"));
+        assert!(av_moov.windows(4).any(|w| w == b"Opus"));
+        assert!(av_moov.windows(4).any(|w| w == b"dOps"));
+        assert!(av_moov.windows(4).any(|w| w == b"soun"));
     }
 }

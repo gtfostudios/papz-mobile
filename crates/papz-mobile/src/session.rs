@@ -5159,6 +5159,7 @@ impl MobileSession {
             max_width: mw,
             max_fps,
             bit_rate_bps: 4_000_000,
+            codec: papz_mobile_core::VideoCodec::H264,
         };
 
         // 1. Start on-device hardware MediaCodec H.264 stream and guarantee stop on all paths.

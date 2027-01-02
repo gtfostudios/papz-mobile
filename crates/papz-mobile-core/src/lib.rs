@@ -43,7 +43,7 @@ pub use inventory::{default_inventory_path, slugify, DeviceInventory, InventoryD
 pub use driver::{
     CrashEntry, CrashKind, DeviceDriver, DeviceOrientation, DriverCapabilities, FileTransferExt,
     GfxStats, LaunchState, MemInfoMetrics, RemoteFileEntry, StartupMetrics, SystemHealth,
-    SystemStateExt, TelemetryExt, TelemetrySummary, ThermalStatus, VideoStreamConfig,
+    SystemStateExt, TelemetryExt, TelemetrySummary, ThermalStatus, VideoCodec, VideoStreamConfig,
     VideoStreamExt, VirtualDisplayExt, VirtualDisplaySpec,
 };
 pub use fleet::{

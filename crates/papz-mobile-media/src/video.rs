@@ -33,8 +33,136 @@ pub const PMV1_FLAG_STREAM_INFO: u8 = 0x04;
 
 /// H.264 Annex-B codec identifier.
 pub const PMV1_CODEC_H264: u8 = 1;
-/// H.265 Annex-B codec identifier.
+/// H.265 / HEVC Annex-B codec identifier.
 pub const PMV1_CODEC_H265: u8 = 2;
+/// AV1 OBU codec identifier.
+pub const PMV1_CODEC_AV1: u8 = 3;
+/// VVC / H.266 codec identifier (reserved for Android 18+ hardware encoders).
+pub const PMV1_CODEC_VVC: u8 = 4;
+
+/// 4-byte ASCII magic prefix for `PMA2` compressed audio packets (Opus / AAC).
+pub const PMA2_MAGIC: [u8; 4] = *b"PMA2";
+/// Fixed size in bytes of a `PMA2` packet header.
+pub const PMA2_HEADER_LEN: usize = 20;
+/// `PMA2` regular audio access unit flag.
+pub const PMA2_FLAG_FRAME: u8 = 0x00;
+/// `PMA2` codec configuration flag (`OpusHead` or AAC AudioSpecificConfig).
+pub const PMA2_FLAG_CONFIG: u8 = 0x01;
+/// `PMA2` Opus codec identifier.
+pub const PMA2_CODEC_OPUS: u8 = 1;
+/// `PMA2` AAC-LC codec identifier.
+pub const PMA2_CODEC_AAC: u8 = 2;
+
+/// Single decoded `PMA2` compressed audio packet (Opus or AAC).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pma2Packet {
+    pub flags: u8,
+    pub codec: u8,
+    pub channels: u8,
+    pub pts_us: u64,
+    pub payload: Bytes,
+}
+
+impl Pma2Packet {
+    #[must_use]
+    pub fn new(flags: u8, codec: u8, channels: u8, pts_us: u64, payload: impl Into<Bytes>) -> Self {
+        Self {
+            flags,
+            codec,
+            channels,
+            pts_us,
+            payload: payload.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_config(&self) -> bool {
+        (self.flags & PMA2_FLAG_CONFIG) != 0
+    }
+
+    #[must_use]
+    pub fn encode_bytes(&self) -> Bytes {
+        let len = u32::try_from(self.payload.len()).unwrap_or(u32::MAX);
+        let mut out = BytesMut::with_capacity(PMA2_HEADER_LEN + self.payload.len());
+        out.extend_from_slice(&PMA2_MAGIC);
+        out.put_u8(self.flags);
+        out.put_u8(self.codec);
+        out.put_u8(self.channels);
+        out.put_u8(0);
+        out.put_u64(self.pts_us);
+        out.put_u32(len);
+        out.extend_from_slice(&self.payload);
+        out.freeze()
+    }
+
+    pub fn decode_bytes(raw: &[u8]) -> Result<Self, MediaError> {
+        if raw.len() < PMA2_HEADER_LEN {
+            return Err(MediaError::InvalidProtocol(format!(
+                "truncated PMA2 header ({} < {PMA2_HEADER_LEN} bytes)",
+                raw.len()
+            )));
+        }
+        if raw[0..4] != PMA2_MAGIC {
+            return Err(MediaError::InvalidProtocol(format!(
+                "bad PMA2 magic {:02x?}",
+                &raw[0..4]
+            )));
+        }
+        let flags = raw[4];
+        let codec = raw[5];
+        let channels = raw[6];
+        let pts_us = u64::from_be_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        let payload_len = u32::from_be_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+        if payload_len > PMV1_MAX_PAYLOAD_BYTES || PMA2_HEADER_LEN + payload_len > raw.len() {
+            return Err(MediaError::InvalidProtocol(format!(
+                "invalid PMA2 payload_len {payload_len}"
+            )));
+        }
+        Ok(Self {
+            flags,
+            codec,
+            channels,
+            pts_us,
+            payload: Bytes::copy_from_slice(&raw[PMA2_HEADER_LEN..PMA2_HEADER_LEN + payload_len]),
+        })
+    }
+
+    pub async fn read_async<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self, MediaError> {
+        let mut hdr = [0u8; PMA2_HEADER_LEN];
+        reader.read_exact(&mut hdr).await?;
+        if hdr[0..4] != PMA2_MAGIC {
+            return Err(MediaError::InvalidProtocol(format!(
+                "bad PMA2 magic {:02x?}",
+                &hdr[0..4]
+            )));
+        }
+        let flags = hdr[4];
+        let codec = hdr[5];
+        let channels = hdr[6];
+        let pts_us = u64::from_be_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        let payload_len = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+        if payload_len > PMV1_MAX_PAYLOAD_BYTES {
+            return Err(MediaError::InvalidProtocol(format!(
+                "PMA2 payload_len {payload_len} exceeds cap"
+            )));
+        }
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            reader.read_exact(&mut payload).await?;
+        }
+        Ok(Self {
+            flags,
+            codec,
+            channels,
+            pts_us,
+            payload: Bytes::from(payload),
+        })
+    }
+}
 
 /// Default maximum buffered duration in seconds for [`GopRingBuffer`].
 pub const DEFAULT_GOP_MAX_DURATION_SECS: u64 = 20;

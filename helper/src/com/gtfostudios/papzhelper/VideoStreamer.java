@@ -119,7 +119,33 @@ final class VideoStreamer {
         synchronized (STATE_LOCK) {
             stopLocked();
             ensureServerSocketLocked();
-            Session session = new Session(ctx, displayId, maxWidth, maxFps, bitrateBps, codecReq, codecOptions);
+            Session session = new Session(ctx, displayId, maxWidth, maxFps, bitrateBps, codecReq, codecOptions, null, false, 1.0f);
+            session.start();
+            activeSession = session;
+        }
+    }
+
+    /**
+     * Starts a zero-copy {@code Camera2 -> OpenGLRunner (VFLIP) -> MediaCodec} hardware video stream
+     * over {@code localabstract:papz_mobile_video} ({@code PMV1}).
+     */
+    static void startCamera(
+        Context ctx,
+        String cameraSelector,
+        int maxWidth,
+        int maxFps,
+        int bitrateBps,
+        String codecReq,
+        boolean torch,
+        float zoom
+    ) throws Exception {
+        synchronized (STATE_LOCK) {
+            stopLocked();
+            ensureServerSocketLocked();
+            Session session = new Session(
+                ctx, -1, maxWidth, maxFps, bitrateBps, codecReq, null,
+                cameraSelector != null ? cameraSelector : "back", torch, zoom
+            );
             session.start();
             activeSession = session;
         }
@@ -591,6 +617,9 @@ final class VideoStreamer {
         private final int maxFps;
         private final String codecReq;
         private final String codecOptions;
+        private final String cameraSelector;
+        private final boolean cameraTorch;
+        private final float cameraZoom;
         private volatile int bitrateBps;
 
         private final CopyOnWriteArrayList<ClientSink> clients = new CopyOnWriteArrayList<>();
@@ -619,7 +648,10 @@ final class VideoStreamer {
             int maxFps,
             int bitrateBps,
             String codecReq,
-            String codecOptions
+            String codecOptions,
+            String cameraSelector,
+            boolean cameraTorch,
+            float cameraZoom
         ) {
             this.ctx = ctx;
             this.targetDisplayId = targetDisplayId;
@@ -628,6 +660,9 @@ final class VideoStreamer {
             this.bitrateBps = clamp(bitrateBps > 0 ? bitrateBps : 2_000_000, 300_000, 20_000_000);
             this.codecReq = codecReq != null ? codecReq.trim().toLowerCase() : "h264";
             this.codecOptions = codecOptions;
+            this.cameraSelector = cameraSelector;
+            this.cameraTorch = cameraTorch;
+            this.cameraZoom = cameraZoom;
         }
 
         void start() throws Exception {
@@ -652,26 +687,34 @@ final class VideoStreamer {
                 }
                 selectedEncoder = selectBestEncoder(mime, codecId);
 
-                // 2. Resolve display geometry and configure MediaCodec with lazy VideoCapabilities ladder.
+                // 2. Resolve geometry and configure MediaCodec with lazy VideoCapabilities ladder.
                 codec = configureWithDownsizeLadder();
                 inputSurface = codec.createInputSurface();
                 codec.start();
 
-                // 3. Bind inputSurface to a mirroring VirtualDisplay (or fallback pump / SurfaceControl).
-                boolean needsManualPump = attachDisplaySource();
+                // 3. Bind inputSurface to Camera2 (zero-copy GLES2) OR display mirror source.
+                boolean needsManualPump = false;
+                if (cameraSelector != null) {
+                    CameraStreamer.startIntoSurface(
+                        ctx, cameraSelector, maxWidth, maxFps, cameraTorch, cameraZoom,
+                        inputSurface, encWidth, encHeight
+                    );
+                } else {
+                    needsManualPump = attachDisplaySource();
 
-                // 4. Register proactive DisplayMonitor for instant rotation/fold reconfiguration.
-                displayMonitor = DisplayMonitor.register(
-                    targetDisplayId >= 0 ? targetDisplayId : Display.DEFAULT_DISPLAY,
-                    changedId -> {
-                        if (running && pendingDisplayReset.compareAndSet(false, true)) {
-                            MediaCodec c = codec;
-                            if (c != null) {
-                                try { c.signalEndOfInputStream(); } catch (Throwable ignored) {}
+                    // 4. Register proactive DisplayMonitor for instant rotation/fold reconfiguration.
+                    displayMonitor = DisplayMonitor.register(
+                        targetDisplayId >= 0 ? targetDisplayId : Display.DEFAULT_DISPLAY,
+                        changedId -> {
+                            if (running && pendingDisplayReset.compareAndSet(false, true)) {
+                                MediaCodec c = codec;
+                                if (c != null) {
+                                    try { c.signalEndOfInputStream(); } catch (Throwable ignored) {}
+                                }
                             }
                         }
-                    }
-                );
+                    );
+                }
 
                 // 5. Launch encoder (and optional managed-VD pump) threads.
                 running = true;
@@ -775,6 +818,9 @@ final class VideoStreamer {
 
         void stop() {
             running = false;
+            if (cameraSelector != null) {
+                CameraStreamer.stop();
+            }
             if (displayMonitor != null) {
                 displayMonitor.unregister();
                 displayMonitor = null;

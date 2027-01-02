@@ -1,25 +1,35 @@
 package com.gtfostudios.papzhelper;
 
+import android.content.AttributionSource;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
 import android.media.MediaRecorder;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Build;
+import android.os.Looper;
+import android.os.Parcel;
 
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -59,6 +69,12 @@ final class AudioBridge {
     private static final int ROUTE_FLAG_LOOP_BACK = 2;
     private static final int ROUTE_FLAG_LOOP_BACK_RENDER = 3;
 
+    // Compressed PMA2 wire header constants (used when codec=opus or codec=aac).
+    private static final byte PMA2_FLAG_FRAME = 0x00;
+    private static final byte PMA2_FLAG_CONFIG = 0x01;
+    private static final byte PMA2_CODEC_OPUS = 0x01;
+    private static final byte PMA2_CODEC_AAC = 0x02;
+
     private static final int SOCKET_POLL_TIMEOUT_MS = 250;
 
     private static final Object STATE_LOCK = new Object();
@@ -72,6 +88,8 @@ final class AudioBridge {
     static final class Params {
         String usage = "all";
         String preset = "all";
+        String codec = "pcm";
+        int bitrate = 128_000;
         int sampleRate = DEFAULT_SAMPLE_RATE;
         int channels = DEFAULT_CHANNELS;
         int uid = 0;
@@ -258,6 +276,12 @@ final class AudioBridge {
                 case "render":
                     p.render = "1".equals(v) || "true".equalsIgnoreCase(v);
                     break;
+                case "codec":
+                    p.codec = v.toLowerCase(Locale.US);
+                    break;
+                case "bitrate":
+                    p.bitrate = clamp(Integer.parseInt(v), 16_000, 512_000);
+                    break;
                 default:
                     break;
             }
@@ -301,6 +325,19 @@ final class AudioBridge {
             Object injectMix = null;
 
             try {
+                // Fast fallback for Android 11–12 (API 30–32) or restricted ROMs where AudioPolicy
+                // shell capture is unavailable: direct AudioRecord (with Vivo AudioRecord(0L) fallback).
+                if (wantCapture && !wantInject && Build.VERSION.SDK_INT >= 30 && Build.VERSION.SDK_INT < 33) {
+                    policyUnregistered.set(true);
+                    audioRecord = createDirectFallbackAudioRecord(ctx, sampleRate, channels);
+                    running = true;
+                    final long ttlMs = (long) clamp(params.maxSecs, 1, HARD_MAX_SECS) * 1000L;
+                    watchdogThread = new Thread(() -> runWatchdog(ttlMs), "papz-audio-watchdog");
+                    watchdogThread.setDaemon(true);
+                    watchdogThread.start();
+                    return;
+                }
+
                 // 1. Build AudioPolicy with requested MIX_ROLE_PLAYERS and/or MIX_ROLE_INJECTOR mixes.
                 Class<?> policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
                 Class<?> mixCls = Class.forName("android.media.audiopolicy.AudioMix");
@@ -320,11 +357,19 @@ final class AudioBridge {
                 Method buildPolicy = policyBuilderCls.getMethod("build");
                 audioPolicy = buildPolicy.invoke(policyBuilder);
 
-                // 2. Register AudioPolicy with AudioManager (verified API 33–37 static + instance paths).
+                // 2. Register AudioPolicy with AudioManager (verified API 33–38 static + instance paths).
                 int regRes = registerAudioPolicy(ctx, audioPolicy);
                 if (regRes != 0) {
-                    // Registration failed; mark unregistered so stop() does not invoke unregister unnecessarily.
                     policyUnregistered.set(true);
+                    if (wantCapture && !wantInject && Build.VERSION.SDK_INT >= 30) {
+                        audioRecord = createDirectFallbackAudioRecord(ctx, sampleRate, channels);
+                        running = true;
+                        final long ttlMs = (long) clamp(params.maxSecs, 1, HARD_MAX_SECS) * 1000L;
+                        watchdogThread = new Thread(() -> runWatchdog(ttlMs), "papz-audio-watchdog");
+                        watchdogThread.setDaemon(true);
+                        watchdogThread.start();
+                        return;
+                    }
                     throw new IllegalStateException(
                         "registerAudioPolicy failed (rc=" + regRes
                             + "); requires Android 13+/API 33+ and MODIFY_AUDIO_ROUTING"
@@ -424,6 +469,10 @@ final class AudioBridge {
         private void runCaptureLoop(LocalSocket sock, boolean stopSessionOnExit) {
             AudioRecord rec = audioRecord;
             if (rec == null) return;
+            if ("opus".equals(params.codec) || "aac".equals(params.codec)) {
+                runEncodedCaptureLoop(sock, rec, stopSessionOnExit);
+                return;
+            }
             try {
                 OutputStream out = sock.getOutputStream();
                 // 1. Write exact 16-byte PMA1 header immediately upon client connect.
@@ -450,6 +499,94 @@ final class AudioBridge {
                 // Client disconnected or session stopped.
             } finally {
                 try { rec.stop(); } catch (Throwable ignored) {}
+                if (stopSessionOnExit) {
+                    stopIfActive(this);
+                }
+            }
+        }
+
+        /**
+         * Hardware/in-proc MediaCodec Opus or AAC audio capture loop emitting {@code PMA2} packets,
+         * including {@code c2.android.opus.encoder} PTS regeneration and {@code AOPUSHDR} CSD stripping.
+         */
+        private void runEncodedCaptureLoop(LocalSocket sock, AudioRecord rec, boolean stopSessionOnExit) {
+            boolean isOpus = "opus".equals(params.codec);
+            String mime = isOpus ? MediaFormat.MIMETYPE_AUDIO_OPUS : MediaFormat.MIMETYPE_AUDIO_AAC;
+            byte codecId = isOpus ? PMA2_CODEC_OPUS : PMA2_CODEC_AAC;
+            MediaCodec enc = null;
+            try {
+                if (Looper.myLooper() == null) Looper.prepare();
+                OutputStream out = sock.getOutputStream();
+                MediaFormat fmt = MediaFormat.createAudioFormat(mime, sampleRate, channels);
+                fmt.setInteger(MediaFormat.KEY_BIT_RATE, params.bitrate);
+                if (!isOpus) {
+                    fmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+                }
+                enc = MediaCodec.createEncoderByType(mime);
+                String codecName = Build.VERSION.SDK_INT >= 29 ? enc.getCanonicalName() : enc.getName();
+                boolean recreatePts = "c2.android.opus.encoder".equals(codecName);
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                enc.start();
+                rec.startRecording();
+
+                int frameBytes = channels * 2;
+                int chunkBytes = Math.max(frameBytes * 160, ((sampleRate / 50) * frameBytes));
+                chunkBytes = (chunkBytes / frameBytes) * frameBytes;
+                byte[] pcmBuf = new byte[chunkBytes];
+                MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                long prevPts = 0L;
+                long sampleCount = 0L;
+
+                while (running) {
+                    int inIdx = enc.dequeueInputBuffer(20_000L);
+                    if (inIdx >= 0) {
+                        ByteBuffer inBuf = enc.getInputBuffer(inIdx);
+                        if (inBuf != null) {
+                            int cap = Math.min(inBuf.capacity(), pcmBuf.length);
+                            int n = rec.read(pcmBuf, 0, cap);
+                            if (n > 0) {
+                                inBuf.clear();
+                                inBuf.put(pcmBuf, 0, n);
+                                long ptsUs = (sampleCount * 1_000_000L) / Math.max(1, sampleRate);
+                                sampleCount += (n / Math.max(1, frameBytes));
+                                enc.queueInputBuffer(inIdx, 0, n, ptsUs, 0);
+                            }
+                        }
+                    }
+
+                    int outIdx;
+                    while ((outIdx = enc.dequeueOutputBuffer(info, 0L)) >= 0) {
+                        try {
+                            ByteBuffer outBuf = enc.getOutputBuffer(outIdx);
+                            if (outBuf != null && info.size > 0) {
+                                outBuf.position(info.offset);
+                                outBuf.limit(info.offset + info.size);
+                                boolean isCfg = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                                byte[] payload = isCfg && isOpus
+                                    ? extractOpusHeadFromCsd(outBuf)
+                                    : sliceToBytes(outBuf);
+                                long ptsUs = info.presentationTimeUs;
+                                if (!isCfg && recreatePts) {
+                                    if (prevPts != 0L) {
+                                        long dur = Math.max(0L, ptsUs - prevPts);
+                                        ptsUs = (System.nanoTime() / 1_000L) - dur;
+                                    }
+                                    prevPts = info.presentationTimeUs;
+                                }
+                                writePma2Packet(out, isCfg ? PMA2_FLAG_CONFIG : PMA2_FLAG_FRAME, codecId, channels, ptsUs, payload);
+                            }
+                        } finally {
+                            enc.releaseOutputBuffer(outIdx, false);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                try { rec.stop(); } catch (Throwable ignored) {}
+                if (enc != null) {
+                    try { enc.stop(); } catch (Throwable ignored) {}
+                    try { enc.release(); } catch (Throwable ignored) {}
+                }
                 if (stopSessionOnExit) {
                     stopIfActive(this);
                 }
@@ -976,6 +1113,200 @@ final class AudioBridge {
     private static void closeQuietly(LocalSocket sock) {
         if (sock == null) return;
         try { sock.close(); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Strips Android MediaCodec's {@code AOPUSHDR} 16-byte wrapper to expose clean raw
+     * {@code OpusHead} bytes for WebCodecs {@code AudioDecoder} and ISO-BMFF {@code dOps} muxing.
+     */
+    private static byte[] extractOpusHeadFromCsd(ByteBuffer buf) {
+        ByteBuffer dup = buf.duplicate().order(ByteOrder.nativeOrder());
+        if (dup.remaining() >= 16) {
+            byte[] tag = new byte[8];
+            dup.get(tag);
+            if (Arrays.equals(tag, new byte[] { 'A', 'O', 'P', 'U', 'S', 'H', 'D', 'R' })) {
+                long len = dup.getLong();
+                if (len > 0 && len <= dup.remaining() && len < 4096) {
+                    byte[] head = new byte[(int) len];
+                    dup.get(head);
+                    return head;
+                }
+            }
+        }
+        return sliceToBytes(buf);
+    }
+
+    private static byte[] sliceToBytes(ByteBuffer buf) {
+        ByteBuffer dup = buf.duplicate();
+        byte[] out = new byte[dup.remaining()];
+        dup.get(out);
+        return out;
+    }
+
+    private static void writePma2Packet(
+        OutputStream out,
+        byte flags,
+        byte codecId,
+        int channels,
+        long ptsUs,
+        byte[] payload
+    ) throws IOException {
+        byte[] hdr = new byte[20];
+        hdr[0] = 'P';
+        hdr[1] = 'M';
+        hdr[2] = 'A';
+        hdr[3] = '2';
+        hdr[4] = flags;
+        hdr[5] = codecId;
+        hdr[6] = (byte) (channels & 0xFF);
+        hdr[7] = 0;
+        hdr[8]  = (byte) ((ptsUs >>> 56) & 0xFF);
+        hdr[9]  = (byte) ((ptsUs >>> 48) & 0xFF);
+        hdr[10] = (byte) ((ptsUs >>> 40) & 0xFF);
+        hdr[11] = (byte) ((ptsUs >>> 32) & 0xFF);
+        hdr[12] = (byte) ((ptsUs >>> 24) & 0xFF);
+        hdr[13] = (byte) ((ptsUs >>> 16) & 0xFF);
+        hdr[14] = (byte) ((ptsUs >>> 8) & 0xFF);
+        hdr[15] = (byte) (ptsUs & 0xFF);
+        int len = payload.length;
+        hdr[16] = (byte) ((len >>> 24) & 0xFF);
+        hdr[17] = (byte) ((len >>> 16) & 0xFF);
+        hdr[18] = (byte) ((len >>> 8) & 0xFF);
+        hdr[19] = (byte) (len & 0xFF);
+        out.write(hdr);
+        if (len > 0) {
+            out.write(payload);
+        }
+        out.flush();
+    }
+
+    /**
+     * Fallback {@link AudioRecord} capture for Android 11–12 (API 30–32) using {@code REMOTE_SUBMIX}
+     * (source=8), with automatic Vivo/OEM {@code AudioRecord(0L)} constructor bypass if the ROM's
+     * modified public {@code AudioRecord.Builder} throws on {@code ShellContext}.
+     */
+    @SuppressWarnings("MissingPermission")
+    private static AudioRecord createDirectFallbackAudioRecord(
+        Context ctx,
+        int sampleRate,
+        int channels
+    ) throws Exception {
+        int chMask = (channels == 2) ? AudioFormat.CHANNEL_IN_STEREO : AudioFormat.CHANNEL_IN_MONO;
+        int minBuf = AudioRecord.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+        int bufBytes = Math.max(4096, minBuf * 4);
+        int source = MediaRecorder.AudioSource.REMOTE_SUBMIX;
+
+        try {
+            AudioFormat fmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(chMask)
+                .build();
+            AudioRecord.Builder b = new AudioRecord.Builder()
+                .setAudioSource(source)
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(bufBytes);
+            if (Build.VERSION.SDK_INT >= 31 && ctx != null) {
+                b.setContext(ctx);
+            }
+            AudioRecord rec = b.build();
+            if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
+                return rec;
+            }
+            rec.release();
+        } catch (Throwable ignored) {}
+
+        // Vivo / third-party ROM fallback: bypass modified AudioRecord constructor via AudioRecord(0L).
+        return createVivoAudioRecordFallback(ctx, source, sampleRate, chMask, channels, bufBytes);
+    }
+
+    private static AudioRecord createVivoAudioRecordFallback(
+        Context ctx,
+        int source,
+        int sampleRate,
+        int chMask,
+        int channels,
+        int bufBytes
+    ) throws Exception {
+        Constructor<AudioRecord> ctor = AudioRecord.class.getDeclaredConstructor(long.class);
+        ctor.setAccessible(true);
+        AudioRecord rec = ctor.newInstance(0L);
+
+        Field stateField = AudioRecord.class.getDeclaredField("mRecordingState");
+        stateField.setAccessible(true);
+        stateField.setInt(rec, AudioRecord.RECORDSTATE_STOPPED);
+
+        Looper looper = Looper.myLooper();
+        if (looper == null) looper = Looper.getMainLooper();
+        Field looperField = AudioRecord.class.getDeclaredField("mInitializationLooper");
+        looperField.setAccessible(true);
+        looperField.set(rec, looper);
+
+        AudioAttributes.Builder ab = new AudioAttributes.Builder();
+        Method setPreset = AudioAttributes.Builder.class.getDeclaredMethod("setInternalCapturePreset", int.class);
+        setPreset.setAccessible(true);
+        setPreset.invoke(ab, source);
+        AudioAttributes attrs = ab.build();
+
+        Field attrField = AudioRecord.class.getDeclaredField("mAudioAttributes");
+        attrField.setAccessible(true);
+        attrField.set(rec, attrs);
+
+        Method paramCheck = AudioRecord.class.getDeclaredMethod("audioParamCheck", int.class, int.class, int.class);
+        paramCheck.setAccessible(true);
+        paramCheck.invoke(rec, source, sampleRate, AudioFormat.ENCODING_PCM_16BIT);
+
+        Field chCountField = AudioRecord.class.getDeclaredField("mChannelCount");
+        chCountField.setAccessible(true);
+        chCountField.setInt(rec, channels);
+
+        Field chMaskField = AudioRecord.class.getDeclaredField("mChannelMask");
+        chMaskField.setAccessible(true);
+        chMaskField.setInt(rec, chMask);
+
+        Method bufCheck = AudioRecord.class.getDeclaredMethod("audioBuffSizeCheck", int.class);
+        bufCheck.setAccessible(true);
+        bufCheck.invoke(rec, bufBytes);
+
+        int[] srArr = new int[] { sampleRate };
+        int[] sessArr = new int[] { AudioManager.AUDIO_SESSION_ID_GENERATE };
+        int initRc;
+        if (Build.VERSION.SDK_INT < 31) {
+            Method nativeSetup = AudioRecord.class.getDeclaredMethod(
+                "native_setup",
+                Object.class, Object.class, int[].class, int.class, int.class, int.class,
+                int.class, int[].class, String.class, long.class
+            );
+            nativeSetup.setAccessible(true);
+            initRc = (Integer) nativeSetup.invoke(
+                rec, new WeakReference<>(rec), attrs, srArr, chMask, 0,
+                AudioFormat.ENCODING_PCM_16BIT, bufBytes, sessArr, ShellContext.SHELL_PACKAGE, 0L
+            );
+        } else {
+            AttributionSource attrSrc = ctx.getAttributionSource();
+            Method scopedMethod = AttributionSource.class.getDeclaredMethod("asScopedParcelState");
+            scopedMethod.setAccessible(true);
+            try (AutoCloseable scoped = (AutoCloseable) scopedMethod.invoke(attrSrc)) {
+                Parcel p = (Parcel) scoped.getClass().getDeclaredMethod("getParcel").invoke(scoped);
+                Method nativeSetup = AudioRecord.class.getDeclaredMethod(
+                    "native_setup",
+                    Object.class, Object.class, int[].class, int.class, int.class, int.class,
+                    int.class, int[].class, Parcel.class, long.class, int.class
+                );
+                nativeSetup.setAccessible(true);
+                initRc = (Integer) nativeSetup.invoke(
+                    rec, new WeakReference<>(rec), attrs, srArr, chMask, 0,
+                    AudioFormat.ENCODING_PCM_16BIT, bufBytes, sessArr, p, 0L, 0
+                );
+            }
+        }
+        if (initRc != AudioRecord.SUCCESS) {
+            throw new IllegalStateException("Vivo AudioRecord(0L) native_setup failed rc=" + initRc);
+        }
+        Field mState = AudioRecord.class.getDeclaredField("mState");
+        mState.setAccessible(true);
+        mState.setInt(rec, AudioRecord.STATE_INITIALIZED);
+        return rec;
     }
 
     private static int clamp(int v, int min, int max) {

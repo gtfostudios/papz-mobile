@@ -34,6 +34,48 @@ pub struct VirtualDisplaySpec {
     pub desktop_mode: bool,
 }
 
+/// Video compression codec for hardware `MediaCodec` streaming (`PMV1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl VideoCodec {
+    #[must_use]
+    pub const fn as_helper_arg(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Av1 => "av1",
+        }
+    }
+}
+
+impl std::fmt::Display for VideoCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_helper_arg())
+    }
+}
+
+impl std::str::FromStr for VideoCodec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "h264" | "avc" => Ok(Self::H264),
+            "hevc" | "h265" => Ok(Self::Hevc),
+            "av1" | "av01" => Ok(Self::Av1),
+            other => Err(format!(
+                "unsupported video codec {other:?}; expected h264, hevc, or av1"
+            )),
+        }
+    }
+}
+
 /// Encoding and display parameters for a hardware-accelerated live video stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoStreamConfig {
@@ -42,6 +84,8 @@ pub struct VideoStreamConfig {
     pub max_width: u32,
     pub max_fps: u32,
     pub bit_rate_bps: u32,
+    #[serde(default)]
+    pub codec: VideoCodec,
 }
 
 /// Normalized screen orientation states across mobile operating systems.

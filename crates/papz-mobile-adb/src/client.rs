@@ -1613,6 +1613,145 @@ impl AndroidDevice {
             .await
     }
 
+    /// Starts compressed (`Opus`/`AAC` -> `PMA2`) or raw (`PCM` -> `PMA1`) audio capture.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_audio_capture_encoded(
+        &self,
+        usage: AudioUsage,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+        render: bool,
+        codec: crate::helper::AudioStreamCodec,
+        bitrate_bps: u32,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_audio_capture_encoded(
+            usage,
+            sample_rate,
+            channels,
+            uid,
+            max_secs,
+            render,
+            codec,
+            bitrate_bps,
+        )
+        .await
+    }
+
+    /// Triggers `MediaScannerConnection.scanFile` on the device after pushing media files.
+    pub async fn scan_file(&self, remote_path: &str) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_scan_file(remote_path).await
+    }
+
+    /// Lists Camera2 devices on the Android device (`CAMERA_LIST`).
+    pub async fn camera_list(&self) -> Result<Vec<crate::helper::CameraInfo>, AdbError> {
+        self.ensure_helper().await?;
+        self.helper_camera_list().await
+    }
+
+    /// Starts zero-copy Camera2 hardware video streaming over `localabstract:papz_mobile_video`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn camera_start(
+        &self,
+        selector: &str,
+        max_width: u32,
+        max_fps: u32,
+        bitrate_bps: u32,
+        codec: papz_mobile_core::VideoCodec,
+        torch: bool,
+        zoom: f32,
+    ) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_camera_start(selector, max_width, max_fps, bitrate_bps, codec, torch, zoom)
+            .await
+    }
+
+    /// Toggles camera flash torch on/off (`CAMERA_TORCH`).
+    pub async fn camera_torch(&self, on: bool) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_camera_torch(on).await
+    }
+
+    /// Adjusts Camera2 zoom ratio while streaming (`CAMERA_ZOOM`).
+    pub async fn camera_zoom(&self, zoom: f32) -> Result<(), AdbError> {
+        self.ensure_helper().await?;
+        self.helper_camera_zoom(zoom).await
+    }
+
+    /// Stops active Camera2 streaming (`CAMERA_STOP`).
+    pub async fn camera_stop(&self) -> Result<(), AdbError> {
+        self.helper_camera_stop().await
+    }
+
+    /// Pure-Rust USB-to-Wi-Fi ADB auto-handoff (`--tcpip`):
+    /// 1. Resolves the device's Wi-Fi IPv4 via `ip route` (falling back to `ip -4 addr show wlan0`);
+    /// 2. Sends native ADB `tcpip:<port>` over smart-socket (no `adb` subprocess);
+    /// 3. Waits for `adbd` TCP listener restart and sends `host:connect:<ip>:<port>`.
+    /// Returns the connected `<ip>:<port>` endpoint.
+    pub async fn enable_tcpip_handoff(&self, port: u16) -> Result<String, AdbError> {
+        let port = if port == 0 { 5555 } else { port };
+        let route_out = self.exec_text("ip route").await.unwrap_or_default();
+        let ip = parse_wifi_ipv4_from_route(&route_out).or({
+            // If already connected via IP:port, reuse its host IP.
+            self.serial()
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .filter(|h| h.parse::<std::net::Ipv4Addr>().is_ok())
+                .map(ToString::to_string)
+        });
+        let ip = match ip {
+            Some(found) => found,
+            None => {
+                let addr_out = self
+                    .exec_text("ip -4 addr show wlan0")
+                    .await
+                    .unwrap_or_default();
+                parse_wifi_ipv4_from_addr(&addr_out).ok_or_else(|| {
+                    AdbError::ProtocolFail(
+                        "could not resolve device Wi-Fi IPv4 address from `ip route` or `wlan0`"
+                            .to_string(),
+                    )
+                })?
+            }
+        };
+
+        // Switch device adbd into TCP mode on `port`.
+        let _ = self
+            .wire()
+            .device_service_string(self.serial(), &format!("tcpip:{port}"))
+            .await?;
+
+        // Give adbd a short window to rebind to TCP before connecting.
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let endpoint = format!("{ip}:{port}");
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match self
+                .wire()
+                .host_query(&format!("host:connect:{endpoint}"))
+                .await
+            {
+                Ok(reply) => {
+                    let lower = reply.to_ascii_lowercase();
+                    if lower.contains("connected") || lower.contains("already connected") {
+                        return Ok(endpoint);
+                    }
+                    last_err = Some(AdbError::ProtocolFail(reply));
+                }
+                Err(e) => last_err = Some(e),
+            }
+            if attempt < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            AdbError::ProtocolFail(format!("failed to connect to {endpoint} after tcpip:{port}"))
+        }))
+    }
+
     /// Stops the active hardware `MediaCodec` H.264 video stream and releases its mirror display.
     pub async fn stop_video_stream(&self) -> Result<(), AdbError> {
         self.helper_video_stop().await
@@ -1936,6 +2075,54 @@ pub fn parse_devices_long(raw: &str) -> Vec<DeviceInfo> {
         });
     }
     out
+}
+
+/// Extracts the preferred Wi-Fi IPv4 address from Android `ip route` output
+/// (e.g. `192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.42`).
+#[must_use]
+pub fn parse_wifi_ipv4_from_route(output: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let mut dev_name = "";
+        let mut src_ip = None;
+        for pair in tokens.windows(2) {
+            if pair[0] == "dev" {
+                dev_name = pair[1];
+            } else if pair[0] == "src" && pair[1].parse::<std::net::Ipv4Addr>().is_ok() {
+                src_ip = Some(pair[1]);
+            }
+        }
+        if let Some(ip) = src_ip {
+            if ip.starts_with("127.") {
+                continue;
+            }
+            if dev_name.starts_with("wlan") || dev_name.starts_with("wifi") {
+                return Some(ip.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(ip.to_string());
+            }
+        }
+    }
+    fallback
+}
+
+/// Fallback parser extracting `inet <ipv4>/<prefix>` from `ip -4 addr show wlan0`.
+#[must_use]
+pub fn parse_wifi_ipv4_from_addr(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "inet" {
+                let ip = pair[1].split('/').next().unwrap_or("");
+                if !ip.starts_with("127.") && ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[must_use]
@@ -2410,6 +2597,23 @@ emulator-5554          offline transport_id:3
         assert_eq!(devs[1].model.as_deref(), Some("Pixel_8_Pro"));
         assert_eq!(devs[2].transport, Transport::Emulator);
         assert_eq!(devs[2].state, DeviceState::Offline);
+    }
+
+    #[test]
+    fn parse_wifi_ipv4_prefers_wlan_interface_and_skips_loopback() {
+        let route = "\
+default via 10.0.0.1 dev rmnet0 proto static\n\
+127.0.0.0/8 dev lo scope link src 127.0.0.1\n\
+10.20.30.0/24 dev wlan0 proto kernel scope link src 10.20.30.42\n";
+        assert_eq!(
+            parse_wifi_ipv4_from_route(route).as_deref(),
+            Some("10.20.30.42")
+        );
+        let addr = "22: wlan0: <BROADCAST,UP>\n    inet 10.20.30.42/24 brd 10.20.30.255 scope global wlan0\n";
+        assert_eq!(
+            parse_wifi_ipv4_from_addr(addr).as_deref(),
+            Some("10.20.30.42")
+        );
     }
 
     #[test]

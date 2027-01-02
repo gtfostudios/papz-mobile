@@ -25,7 +25,7 @@ use papz_mobile_core::{
     AdminCommandClaims, BaselineStore, BrokerEndpointInfo, BrokerStatusSnapshot, CidrSet,
     ClaimRequest, CropRegion, DeviceState, LeaseScope, LocalApproverKey, MobileConfig, Platform,
     QueuePriority, RunHistoryEntry, RunHistoryStore, SchedulerConfig, SessionLeaseStore, SlotMode,
-    SwipeDirection, VideoStreamConfig, DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
+    SwipeDirection, VideoCodec, VideoStreamConfig, DEFAULT_LOCAL_HOST, DEFAULT_LOCK_TTL_SECS,
 };
 use papz_mobile_emu::EmulatorSensor;
 use papz_mobile_ios::{
@@ -874,6 +874,12 @@ enum Commands {
         #[command(subcommand)]
         action: UhidAction,
     },
+    /// Pure-Rust USB-to-Wi-Fi ADB auto-handoff (enables `tcpip:<port>`, resolves `wlan0` IPv4, and connects)
+    Tcpip {
+        /// TCP port for `adbd` to listen on (default: 5555)
+        #[arg(long, default_value_t = 5555)]
+        port: u16,
+    },
     /// Capture a hardware MediaCodec H.264 instant replay (`.mp4` or `--trace` `.papztrace` bundle)
     Replay {
         /// Capture duration in seconds (default 5)
@@ -906,9 +912,12 @@ enum Commands {
         token: Option<String>,
         #[arg(long)]
         record: Option<PathBuf>,
-        /// Video transport mode: `auto` (H.264 with WebP fallback), `h264`, or `webp`
+        /// Video transport mode: `auto` (H.264/HEVC/AV1 with WebP fallback), `h264`, or `webp`
         #[arg(long, default_value = "auto")]
         stream: String,
+        /// Hardware video codec for WebCodecs live watch: `h264`, `hevc`, or `av1`
+        #[arg(long, default_value = "h264")]
+        codec: String,
     },
     /// Inspect a secret-redacted .lmirec session recording
     ReplayInfo { file: PathBuf },
@@ -1487,6 +1496,18 @@ enum CameraAction {
     Inject {
         /// Path to a local PNG, JPEG, or WebP frame
         image_path: PathBuf,
+    },
+    /// List hardware Camera2 devices (facing, max MediaCodec size, flash, zoom range)
+    List,
+    /// Toggle hardware camera torch/flash (`on` or `off`)
+    Torch {
+        /// Target torch state: `on` or `off`
+        state: String,
+    },
+    /// Adjust active Camera2 zoom ratio (e.g. `2.0`)
+    Zoom {
+        /// Zoom ratio factor (e.g. `1.0`, `2.0`)
+        factor: f32,
     },
 }
 
@@ -3638,6 +3659,69 @@ async fn run_cli_command(
                     }
                 }
             }
+            CameraAction::List => {
+                let dev = sess.active_device(None).await?;
+                let cams = dev.camera_list().await?;
+                match mode {
+                    OutputMode::Json => println!("{}", serde_json::to_string_pretty(&cams)?),
+                    OutputMode::Ai => {
+                        println!("@papz-mobile cmd=camera-list count={}", cams.len());
+                        println!(
+                            "#cameras[{}/{}]\tid\tfacing\tmax_size\tflash\tzoom",
+                            cams.len(),
+                            cams.len()
+                        );
+                        for c in &cams {
+                            println!(
+                                "{}\t{}\t{}x{}\t{}\t{}",
+                                sanitize_field(&c.id),
+                                sanitize_field(&c.facing),
+                                c.max_width,
+                                c.max_height,
+                                c.flash,
+                                sanitize_field(&c.zoom_range)
+                            );
+                        }
+                    }
+                    OutputMode::Human => {
+                        if cams.is_empty() {
+                            println!("No cameras reported.");
+                        } else {
+                            for c in &cams {
+                                println!(
+                                    "  camera id={} facing={} max={}x{} flash={} zoom={}",
+                                    c.id, c.facing, c.max_width, c.max_height, c.flash, c.zoom_range
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            CameraAction::Torch { state } => {
+                let on = match state.trim().to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    other => bail!("invalid torch state {other:?}; expected `on` or `off`"),
+                };
+                let dev = sess.active_device(None).await?;
+                dev.camera_torch(on).await?;
+                print_simple(
+                    mode,
+                    "camera-torch",
+                    &format!("camera torch {}", if on { "on" } else { "off" }),
+                    json!({ "ok": true, "torch_on": on }),
+                )?;
+            }
+            CameraAction::Zoom { factor } => {
+                let dev = sess.active_device(None).await?;
+                dev.camera_zoom(factor).await?;
+                print_simple(
+                    mode,
+                    "camera-zoom",
+                    &format!("camera zoom set to {factor:.2}x"),
+                    json!({ "ok": true, "zoom": factor }),
+                )?;
+            }
         },
         Commands::Simulate { action } => {
             let sim_action = match action {
@@ -4752,6 +4836,16 @@ async fn run_cli_command(
                 }
             }
         }
+        Commands::Tcpip { port } => {
+            let dev = sess.active_device(None).await?;
+            let endpoint = dev.enable_tcpip_handoff(port).await?;
+            print_simple(
+                mode,
+                "tcpip",
+                &format!("switched device to Wireless ADB at {endpoint}"),
+                json!({ "ok": true, "endpoint": endpoint, "port": port }),
+            )?;
+        }
         Commands::Vdisplay { action } => match action {
             VdisplayAction::Create {
                 spec,
@@ -4903,7 +4997,9 @@ async fn run_cli_command(
             token,
             record,
             stream,
+            codec,
         } => {
+            let video_codec = VideoCodec::from_str(&codec).map_err(anyhow::Error::msg)?;
             let (video_mode, prefer_h264) = match stream.trim().to_ascii_lowercase().as_str() {
                 "auto" => (WatchVideoMode::Auto, true),
                 "h264" => (WatchVideoMode::H264Preferred, true),
@@ -5007,6 +5103,7 @@ async fn run_cli_command(
                                 initial_display,
                                 h264_max_width,
                                 h264_fps,
+                                video_codec,
                             )
                             .await
                             {
@@ -5054,6 +5151,7 @@ async fn run_cli_command(
                                         next_display,
                                         h264_max_width,
                                         h264_fps,
+                                        video_codec,
                                     )
                                     .await
                                     {
@@ -6018,6 +6116,7 @@ fn classify_cli_command(cmd: &Commands) -> Option<(&'static str, Option<String>)
         | Commands::PairApprover { .. }
         | Commands::RemoteAdmin { .. }
         | Commands::Connect { .. }
+        | Commands::Tcpip { .. }
         | Commands::Tunnel { .. }
         | Commands::Disconnect { .. }
         | Commands::Pair { .. }
@@ -6797,6 +6896,7 @@ async fn start_watch_h264_pump(
     display_id: Option<u32>,
     max_width: u32,
     max_fps: u32,
+    codec: VideoCodec,
 ) -> Result<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
     // Auto-select transport-appropriate initial bitrate: Wireless ADB (`ip:port`) starts at
     // 2.5 Mbps (cap 4 Mbps), USB starts at 4 Mbps (cap 6 Mbps).
@@ -6810,6 +6910,7 @@ async fn start_watch_h264_pump(
         max_width,
         max_fps,
         bit_rate_bps: initial_bitrate,
+        codec,
     };
     dev.start_video_stream(&stream_cfg)
         .await

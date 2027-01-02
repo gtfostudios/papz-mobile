@@ -13,7 +13,7 @@
 use crate::client::AndroidDevice;
 use crate::wire::{AdbError, MAX_BINARY_PAYLOAD_BYTES, MAX_TEXT_PAYLOAD_BYTES};
 use base64::Engine;
-use papz_mobile_core::{MobileKey, VideoStreamConfig, VirtualDisplaySpec};
+use papz_mobile_core::{MobileKey, VideoCodec, VideoStreamConfig, VirtualDisplaySpec};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -25,9 +25,9 @@ pub const HELPER_SOCKET_NAME: &str = "papz_mobile_helper";
 pub const VIDEO_SOCKET_NAME: &str = "papz_mobile_video";
 pub const AUDIO_SOCKET_NAME: &str = "papz_mobile_audio";
 pub const HELPER_REMOTE_PATH: &str = "/data/local/tmp/papz-helper.dex";
-pub const HELPER_EXPECTED_VERSION: &str = "0.6.0";
+pub const HELPER_EXPECTED_VERSION: &str = "0.7.0";
 pub const HELPER_VERSION: &str = HELPER_EXPECTED_VERSION;
-pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.6.0";
+pub const HELPER_PROTOCOL_BANNER: &str = "PONG papz-helper v0.7.0";
 
 const MAX_NATIVE_TTS_TEXT_CHARS: usize = 4_000;
 const MAX_NATIVE_STT_PCM_BYTES: usize = 8 * 1024 * 1024;
@@ -852,6 +852,80 @@ pub fn parse_display_create_response(raw: &str) -> Result<u32, AdbError> {
             "invalid DISPLAY_CREATE display_id {id_str:?}: {e}"
         ))
     })
+}
+
+/// Wire audio codec for `AudioBridge` playback capture (`PMA1` raw PCM vs `PMA2` compressed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioStreamCodec {
+    #[default]
+    Pcm,
+    Opus,
+    Aac,
+}
+
+impl AudioStreamCodec {
+    #[must_use]
+    pub const fn as_helper_arg(self) -> &'static str {
+        match self {
+            Self::Pcm => "pcm",
+            Self::Opus => "opus",
+            Self::Aac => "aac",
+        }
+    }
+}
+
+/// Hardware Camera2 device entry reported by `CAMERA_LIST`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraInfo {
+    pub id: String,
+    pub facing: String,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub flash: bool,
+    pub zoom_range: String,
+}
+
+/// Parses a `CAMERA_LIST` reply (`"id|facing|max_size=WxH|flash=1/0|zoom=min..max"` per line).
+pub fn parse_camera_list_response(raw: &str) -> Vec<CameraInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "OK" {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('|').collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let id = cols[0].trim().to_string();
+        let facing = cols[1].trim().to_string();
+        let mut max_width = 0u32;
+        let mut max_height = 0u32;
+        let mut flash = false;
+        let mut zoom_range = "1.0..1.0".to_string();
+        for field in cols.iter().skip(2) {
+            if let Some(v) = field.strip_prefix("max_size=") {
+                if let Some((w, h)) = v.split_once('x') {
+                    max_width = w.parse().unwrap_or(0);
+                    max_height = h.parse().unwrap_or(0);
+                }
+            } else if let Some(v) = field.strip_prefix("flash=") {
+                flash = v == "1" || v.eq_ignore_ascii_case("true");
+            } else if let Some(v) = field.strip_prefix("zoom=") {
+                zoom_range = v.trim().to_string();
+            }
+        }
+        out.push(CameraInfo {
+            id,
+            facing,
+            max_width,
+            max_height,
+            flash,
+            zoom_range,
+        });
+    }
+    out
 }
 
 /// Parses an `ENCODERS` reply (`"mime|name|hw=1|align=16x16|max=3840x2160|low_latency=1"` per line).
@@ -1774,8 +1848,12 @@ impl AndroidDevice {
     pub async fn helper_video_start(&self, config: &VideoStreamConfig) -> Result<(), AdbError> {
         let disp_arg: i64 = config.display_id.map_or(-1, i64::from);
         let req = format!(
-            "VIDEO_START {} {} {} {}\n",
-            disp_arg, config.max_width, config.max_fps, config.bit_rate_bps
+            "VIDEO_START {} {} {} {} {}\n",
+            disp_arg,
+            config.max_width,
+            config.max_fps,
+            config.bit_rate_bps,
+            config.codec.as_helper_arg()
         );
         self.helper_simple_cmd(&req).await?;
         Ok(())
@@ -1954,6 +2032,94 @@ impl AndroidDevice {
             Some(d) => format!("MOUSE_CLICK {x} {y} {button} {d}\n"),
             None => format!("MOUSE_CLICK {x} {y} {button}\n"),
         };
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Triggers Android `MediaScannerConnection.scanFile` so pushed files appear in Gallery/Files.
+    pub async fn helper_scan_file(&self, remote_path: &str) -> Result<(), AdbError> {
+        let clean = remote_path.trim();
+        if clean.is_empty() || clean.contains('\n') || clean.contains('\r') {
+            return Err(AdbError::ProtocolFail("invalid remote path for SCAN_FILE".to_string()));
+        }
+        let req = format!("SCAN_FILE {clean}\n");
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Lists Camera2 devices (`CAMERA_LIST`).
+    pub async fn helper_camera_list(&self) -> Result<Vec<CameraInfo>, AdbError> {
+        let body = self.helper_simple_cmd("CAMERA_LIST\n").await?;
+        Ok(parse_camera_list_response(&String::from_utf8_lossy(&body)))
+    }
+
+    /// Starts zero-copy Camera2 -> OpenGLRunner (VFLIP) -> MediaCodec hardware video streaming (`PMV1`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn helper_camera_start(
+        &self,
+        selector: &str,
+        max_width: u32,
+        max_fps: u32,
+        bitrate_bps: u32,
+        codec: VideoCodec,
+        torch: bool,
+        zoom: f32,
+    ) -> Result<(), AdbError> {
+        validate_wire_token(selector, "camera")?;
+        let req = format!(
+            "CAMERA_START {selector} {max_width} {max_fps} {bitrate_bps} {} {} {:.2}\n",
+            codec.as_helper_arg(),
+            if torch { 1 } else { 0 },
+            zoom.clamp(0.5, 20.0)
+        );
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Toggles camera flash torch (`CAMERA_TORCH 1|0`).
+    pub async fn helper_camera_torch(&self, on: bool) -> Result<(), AdbError> {
+        let req = format!("CAMERA_TORCH {}\n", if on { 1 } else { 0 });
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Adjusts Camera2 zoom ratio in-flight (`CAMERA_ZOOM <factor>`).
+    pub async fn helper_camera_zoom(&self, zoom: f32) -> Result<(), AdbError> {
+        let req = format!("CAMERA_ZOOM {:.2}\n", zoom.clamp(0.5, 20.0));
+        self.helper_simple_cmd(&req).await?;
+        Ok(())
+    }
+
+    /// Stops Camera2 streaming (`CAMERA_STOP`).
+    pub async fn helper_camera_stop(&self) -> Result<(), AdbError> {
+        self.helper_simple_cmd("CAMERA_STOP\n").await?;
+        Ok(())
+    }
+
+    /// Starts compressed (`opus`/`aac` -> `PMA2`) or raw (`pcm` -> `PMA1`) audio capture.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn helper_audio_capture_encoded(
+        &self,
+        usage: AudioUsage,
+        sample_rate: u32,
+        channels: u16,
+        uid: Option<u32>,
+        max_secs: u32,
+        render: bool,
+        codec: AudioStreamCodec,
+        bitrate_bps: u32,
+    ) -> Result<(), AdbError> {
+        let sr = sample_rate.clamp(8_000, 48_000);
+        let ch = channels.clamp(1, 2);
+        let uid_val = uid.unwrap_or(0);
+        let ttl = max_secs.clamp(1, 60);
+        let render_flag = if render { 1 } else { 0 };
+        let br = bitrate_bps.clamp(16_000, 512_000);
+        let req = format!(
+            "AUDIO_CAPTURE_START usage={} sample_rate={sr} channels={ch} uid={uid_val} max_secs={ttl} render={render_flag} codec={} bitrate={br}\n",
+            usage.as_helper_arg(),
+            codec.as_helper_arg()
+        );
         self.helper_simple_cmd(&req).await?;
         Ok(())
     }
@@ -2358,12 +2524,23 @@ mod tests {
     }
 
     #[test]
-    fn helper_version_is_0_6_0() {
-        assert_eq!(HELPER_VERSION, "0.6.0");
-        assert_eq!(HELPER_EXPECTED_VERSION, "0.6.0");
-        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.6.0");
+    fn helper_version_is_0_7_0() {
+        assert_eq!(HELPER_VERSION, "0.7.0");
+        assert_eq!(HELPER_EXPECTED_VERSION, "0.7.0");
+        assert_eq!(HELPER_PROTOCOL_BANNER, "PONG papz-helper v0.7.0");
         assert_eq!(VIDEO_SOCKET_NAME, "papz_mobile_video");
         assert_eq!(AUDIO_SOCKET_NAME, "papz_mobile_audio");
+
+        let cams = parse_camera_list_response(
+            "0|back|max_size=3840x2160|flash=1|zoom=0.5..8.0\n1|front|max_size=1920x1080|flash=0|zoom=1.0..4.0\n",
+        );
+        assert_eq!(cams.len(), 2);
+        assert_eq!(cams[0].id, "0");
+        assert_eq!(cams[0].facing, "back");
+        assert_eq!((cams[0].max_width, cams[0].max_height), (3840, 2160));
+        assert!(cams[0].flash);
+        assert_eq!(cams[1].facing, "front");
+        assert!(!cams[1].flash);
     }
 
     #[test]
@@ -2424,8 +2601,8 @@ mod tests {
         assert!(!st1.video_streaming);
         assert!(st1.audio_active.is_empty());
 
-        let v06 = r#"{"ok":true,"banner":"PONG papz-helper v0.6.0","version":"0.6.0","api":38,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","uhid":true,"uhid_devices":1,"display_power":true,"screen_powered_off":false,"inject_events_denied":false,"dex_hash":"0123456789abcdef","uiauto_err":""}"#;
-        let st6: HelperStatus = serde_json::from_str(v06).expect("parse v0.6");
+        let v07 = r#"{"ok":true,"banner":"PONG papz-helper v0.7.0","version":"0.7.0","api":38,"input":true,"uiauto":true,"shell_ctx":true,"clipboard":true,"events":true,"vdisplays":2,"video_streaming":true,"audio_active":"duplex","uhid":true,"uhid_devices":1,"display_power":true,"screen_powered_off":false,"inject_events_denied":false,"dex_hash":"0123456789abcdef","uiauto_err":""}"#;
+        let st6: HelperStatus = serde_json::from_str(v07).expect("parse v0.7");
         assert_eq!(st6.version, HELPER_EXPECTED_VERSION);
         assert_eq!(st6.banner, HELPER_PROTOCOL_BANNER);
         assert!(st6.shell_ctx && st6.clipboard && st6.events && st6.uhid && st6.display_power);

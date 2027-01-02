@@ -13,6 +13,7 @@ import android.graphics.Bitmap;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.media.MediaScannerConnection;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
@@ -74,7 +75,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class Main {
     private static final String SOCKET_NAME = "papz_mobile_helper";
     private static final String DEX_PATH = "/data/local/tmp/papz-helper.dex";
-    private static final String VERSION = "0.6.0";
+    private static final String VERSION = "0.7.0";
     private static final String PROTOCOL_BANNER = "PONG papz-helper v" + VERSION;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
     private static final int WORKER_THREADS = 8;
@@ -280,6 +281,24 @@ public final class Main {
             Object cm = shellContext.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm instanceof ClipboardManager) {
                 clipboardManager = (ClipboardManager) cm;
+                // Register live OnPrimaryClipChangedListener on Main Looper for zero-polling clipboard sync.
+                try {
+                    clipboardManager.addPrimaryClipChangedListener(() -> {
+                        try {
+                            String txt = getClipboardText();
+                            if (txt != null && !txt.isEmpty()) {
+                                long now = System.currentTimeMillis();
+                                synchronized (EVENT_RING_LOCK) {
+                                    long seq = ++eventSeq;
+                                    if (EVENT_RING.size() >= EVENT_RING_CAPACITY) {
+                                        EVENT_RING.removeFirst();
+                                    }
+                                    EVENT_RING.addLast(new EventItem(seq, now, 0, "clipboard", "android", txt));
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    });
+                } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {
             clipboardManager = null;
@@ -653,6 +672,53 @@ public final class Main {
                     int dispId = parts.length >= 4 ? Integer.parseInt(parts[3]) : -1;
                     int rc = startAppInProcess(pkg, act, dispId);
                     writeResponse(out, true, ("OK rc=" + rc).getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "SCAN_FILE": {
+                    String path = line.trim().substring("SCAN_FILE".length()).trim();
+                    if (path.isEmpty()) {
+                        throw new IllegalArgumentException("usage: SCAN_FILE <remote_path>");
+                    }
+                    if (shellContext != null) {
+                        MediaScannerConnection.scanFile(shellContext, new String[] { path }, null, null);
+                    }
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "CAMERA_LIST": {
+                    String cams = CameraStreamer.listCameras(shellContext);
+                    writeResponse(out, true, cams.getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "CAMERA_START": {
+                    String sel = parts.length >= 2 ? parts[1] : "back";
+                    int maxW = parts.length >= 3 ? Integer.parseInt(parts[2]) : 1280;
+                    int maxFps = parts.length >= 4 ? Integer.parseInt(parts[3]) : 30;
+                    int bitrate = parts.length >= 5 ? Integer.parseInt(parts[4]) : 4_000_000;
+                    String codecReq = parts.length >= 6 ? parts[5] : "h264";
+                    boolean torch = parts.length >= 7 && ("1".equals(parts[6]) || "true".equalsIgnoreCase(parts[6]));
+                    float zoom = parts.length >= 8 ? Float.parseFloat(parts[7]) : 1.0f;
+                    VideoStreamer.startCamera(shellContext, sel, maxW, maxFps, bitrate, codecReq, torch, zoom);
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "CAMERA_TORCH": {
+                    boolean on = parts.length >= 2
+                        && ("1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]) || "on".equalsIgnoreCase(parts[1]));
+                    boolean ok = CameraStreamer.setTorch(shellContext, on);
+                    writeResponse(out, ok, (ok ? "OK" : "torch_unavailable").getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "CAMERA_ZOOM": {
+                    float zoom = parts.length >= 2 ? Float.parseFloat(parts[1]) : 1.0f;
+                    boolean ok = CameraStreamer.setZoom(zoom);
+                    writeResponse(out, ok, (ok ? "OK" : "zoom_unavailable").getBytes(StandardCharsets.UTF_8));
+                    break;
+                }
+                case "CAMERA_STOP": {
+                    VideoStreamer.stop();
+                    CameraStreamer.stop();
+                    writeResponse(out, true, "OK".getBytes(StandardCharsets.UTF_8));
                     break;
                 }
                 case "AUDIO_CAPTURE_START": {

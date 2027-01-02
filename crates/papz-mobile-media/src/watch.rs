@@ -2564,13 +2564,19 @@ function fallbackToWebp() {
   }
 }
 
-function configureDecoderFromSps(sps) {
-  const codecStr = `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
+function codecLabel(codecId) {
+  if (codecId === 2) return 'HEVC';
+  if (codecId === 3) return 'AV1';
+  return 'H.264';
+}
+
+function configureDecoder(codecStr, codecId) {
   if (decoder && decoder.state === 'configured' && decoderCodec === codecStr) return true;
   try {
     if (decoder) {
       try { decoder.close(); } catch (_) {}
     }
+    const label = codecLabel(codecId);
     decoder = new VideoDecoder({
       output: (frame) => {
         try {
@@ -2586,7 +2592,7 @@ function configureDecoderFromSps(sps) {
           }
           frames++;
           const dispPrefix = activeDisplayId === null ? '' : `vd:${activeDisplayId} · `;
-          statusEl.textContent = `live (H.264 · ${dispPrefix}#${frames})`;
+          statusEl.textContent = `live (${label} · ${dispPrefix}#${frames})`;
         } finally {
           frame.close();
         }
@@ -2601,6 +2607,11 @@ function configureDecoderFromSps(sps) {
     fallbackToWebp();
     return false;
   }
+}
+
+function configureDecoderFromSps(sps) {
+  const codecStr = `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
+  return configureDecoder(codecStr, 1);
 }
 
 function handlePmv1Packet(arrayBuf) {
@@ -2624,24 +2635,36 @@ function handlePmv1Packet(arrayBuf) {
   }
 
   if (webcodecsFailed || paused) return;
-  if (codec !== 1) { fallbackToWebp(); return; }
+  if (codec !== 1 && codec !== 2 && codec !== 3) { fallbackToWebp(); return; }
 
   if ((flags & 0x01) !== 0) {
     latestCodecConfig = new Uint8Array(payload);
-    const sps = extractSpsFromAnnexB(latestCodecConfig);
-    if (sps) configureDecoderFromSps(sps);
+    if (codec === 1) {
+      const sps = extractSpsFromAnnexB(latestCodecConfig);
+      if (sps) configureDecoderFromSps(sps);
+    } else if (codec === 2) {
+      configureDecoder('hvc1.1.6.L120.90', 2);
+    } else if (codec === 3) {
+      configureDecoder('av01.0.08M.08', 3);
+    }
     if ((flags & 0x02) === 0) return;
   }
 
   const isKey = (flags & 0x02) !== 0;
   if (!decoder || decoder.state !== 'configured') {
-    const inlineSps = extractSpsFromAnnexB(payload);
-    if (!inlineSps || !configureDecoderFromSps(inlineSps)) return;
+    if (codec === 1) {
+      const inlineSps = extractSpsFromAnnexB(payload);
+      if (!inlineSps || !configureDecoderFromSps(inlineSps)) return;
+    } else if (codec === 2) {
+      if (!configureDecoder('hvc1.1.6.L120.90', 2)) return;
+    } else if (codec === 3) {
+      if (!configureDecoder('av01.0.08M.08', 3)) return;
+    }
   }
   if (awaitingKeyframe && !isKey) return;
 
   let chunkBytes = payload;
-  if (isKey && latestCodecConfig && !extractSpsFromAnnexB(payload)) {
+  if (isKey && latestCodecConfig && (codec === 1 ? !extractSpsFromAnnexB(payload) : codec === 2)) {
     const merged = new Uint8Array(latestCodecConfig.length + payload.length);
     merged.set(latestCodecConfig, 0);
     merged.set(payload, latestCodecConfig.length);

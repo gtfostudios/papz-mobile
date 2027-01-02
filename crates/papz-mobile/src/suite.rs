@@ -586,6 +586,7 @@ impl SuiteTraceRecorder {
             max_width: 720,
             max_fps: 30,
             bit_rate_bps: 2_500_000,
+            codec: papz_mobile_core::VideoCodec::H264,
         };
         if dev.start_video_stream(&cfg).await.is_err() {
             return None;
